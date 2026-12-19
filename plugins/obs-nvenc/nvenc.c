@@ -674,9 +674,10 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	h264_config->sliceMode = 3;
 	h264_config->sliceModeData = 1;
 
-	if (!enc->uhq_tuning)
-	h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
-	if (enc->props.temporal_filter)
+	if (!enc->uhq_tuning) {
+		h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
 		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
@@ -783,9 +784,10 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	hevc_config->sliceMode = 3;
 	hevc_config->sliceModeData = 1;
 
-	if (!enc->uhq_tuning)
-	hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
-	if (enc->props.temporal_filter)
+	if (!enc->uhq_tuning) {
+		hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
 		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
@@ -897,9 +899,10 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 
 	av1_config->idrPeriod = config->gopLength;
 
-	if (!enc->uhq_tuning)
-	av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
-	if (enc->props.temporal_filter)
+	if (!enc->uhq_tuning) {
+		av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
 		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	av1_config->colorRange = (voi->range == VIDEO_RANGE_FULL);
