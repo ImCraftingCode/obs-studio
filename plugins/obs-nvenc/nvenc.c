@@ -397,12 +397,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		break;
 	}
 
-	if (enc->props.temporal_filter) {
+	/* UHQ enables temporal filtering through its preset configuration. */
+	if (enc->props.temporal_filter || uhq_tuning) {
 		if (!nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
 			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
 			return false;
 		}
-		if (config->frameIntervalP < 5) {
+		if (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay) {
 			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
 			return false;
 		}
