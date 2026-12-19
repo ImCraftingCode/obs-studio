@@ -201,6 +201,12 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "tune");
 	obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "multipass");
+	if (p)
+		obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "bframe_ref_mode");
+	if (p)
+		obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "aq_mode");
 	obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "lookahead");
