@@ -1144,7 +1144,10 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 
 	if (gpu_set && gpu >= devices) {
 		if (devices == 1) {
-			blog(LOG_WARNING, "[obs-nvenc] Nonzero GPU index when only one device is available, ignoring.");
+			blog(LOG_WARNING,
+			     "[obs-nvenc] Saved GPU index is invalid because only one NVENC device is available; using it instead.");
+			if (texture)
+				goto reroute;
 		} else {
 			struct dstr error_message;
 			char gpu_str[16];
