@@ -64,7 +64,10 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	/* Keep optional quality/performance features opt-in. */
 	obs_data_set_default_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
 	obs_data_set_default_int(settings, "lookahead_depth", 31 - default_bframes);
-	obs_data_set_default_int(settings, "lookahead_level", NV_ENC_LOOKAHEAD_LEVEL_3);
+	const int default_lookahead_level =
+		caps->lookahead_level < NV_ENC_LOOKAHEAD_LEVEL_0 ? NV_ENC_LOOKAHEAD_LEVEL_0 :
+		caps->lookahead_level > NV_ENC_LOOKAHEAD_LEVEL_3 ? NV_ENC_LOOKAHEAD_LEVEL_3 : caps->lookahead_level;
+	obs_data_set_default_int(settings, "lookahead_level", default_lookahead_level);
 	obs_data_set_default_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 	obs_data_set_default_int(settings, "aq_strength", 8);
 	obs_data_set_default_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
