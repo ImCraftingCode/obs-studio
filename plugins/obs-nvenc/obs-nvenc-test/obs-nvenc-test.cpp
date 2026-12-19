@@ -414,23 +414,35 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 
 			const int preset_bframes = config.frameIntervalP - 1;
-			bool preset_bframe_ref_valid =
-				bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE &&
-				(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_MIDDLE);
-#ifdef NVENC_13_1_OR_LATER
-			if (codec_name == "av1" && bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
-				const int frame_interval = config.frameIntervalP;
-				const bool power_of_two_interval =
-					frame_interval >= 2 && frame_interval <= 32 &&
-					(frame_interval & (frame_interval - 1)) == 0;
-				const bool lookahead_compatible = !config.rcParams.enableLookahead ||
-					config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
+			bool preset_bframe_ref_valid = false;
+			switch (bframe_ref_mode) {
+			case NV_ENC_BFRAME_REF_MODE_DISABLED:
+				preset_bframe_ref_valid = true;
+				break;
+			case NV_ENC_BFRAME_REF_MODE_EACH:
+			case NV_ENC_BFRAME_REF_MODE_MIDDLE:
 				preset_bframe_ref_valid =
-					(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
-					power_of_two_interval && lookahead_compatible &&
-					config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
-			}
+					(device_info.caps[codec_name]["bref"] & (int)bframe_ref_mode) != 0;
+				break;
+#ifdef NVENC_13_1_OR_LATER
+			case NV_ENC_BFRAME_REF_MODE_HIERARCHICAL:
+				if (codec_name == "av1") {
+					const int frame_interval = config.frameIntervalP;
+					const bool power_of_two_interval =
+						frame_interval >= 2 && frame_interval <= 32 &&
+						(frame_interval & (frame_interval - 1)) == 0;
+					const bool lookahead_compatible = !config.rcParams.enableLookahead ||
+						config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
+					preset_bframe_ref_valid =
+						(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
+						power_of_two_interval && lookahead_compatible &&
+						config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
+				}
+				break;
 #endif
+			default:
+				break;
+			}
 			uhq_supported = uhq_supported && config.frameIntervalP >= 5 &&
 				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
 				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
