@@ -80,7 +80,7 @@ static const vector<pair<NV_ENC_CAPS, string>> capabilities = {
 	{NV_ENC_CAPS_SUPPORT_YUV444_ENCODE, "yuv_444"},
 	{NV_ENC_CAPS_WIDTH_MAX, "max_width"},
 	{NV_ENC_CAPS_HEIGHT_MAX, "max_height"},
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 	/* SDK 12.2+ features */
 	{NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER, "temporal_filter"},
 	{NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL, "lookahead_level"},
@@ -384,7 +384,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 		}
 
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 		/* Explicitly check if UHQ tuning is supported since temporal filtering query is true for all codecs. */
 		NV_ENC_PRESET_CONFIG preset_config = {};
 		preset_config.version = NV_ENC_PRESET_CONFIG_VER;
