@@ -20,42 +20,53 @@ static HANDLE get_lib(struct nvenc_data *enc, const char *lib)
 	return mod;
 }
 
-typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
-
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
-	HMODULE dxgi = get_lib(enc, "DXGI.dll");
+	UNUSED_PARAMETER(settings);
+
 	HMODULE d3d11 = get_lib(enc, "D3D11.dll");
-	CREATEDXGIFACTORY1PROC create_dxgi;
 	PFN_D3D11_CREATE_DEVICE create_device;
-	IDXGIFactory1 *factory;
-	IDXGIAdapter *adapter;
+	IDXGIDevice *dxgi_device = NULL;
+	IDXGIAdapter *adapter = NULL;
+	ID3D11Device *obs_device;
 	ID3D11Device *device;
 	ID3D11DeviceContext *context;
 	HRESULT hr;
 
-	if (!dxgi || !d3d11) {
+	if (!d3d11)
 		return false;
-	}
 
-	create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
 	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
-
-	if (!create_dxgi || !create_device) {
-		error("Failed to load D3D11/DXGI procedures");
+	if (!create_device) {
+		error("Failed to load D3D11CreateDevice");
 		return false;
 	}
 
-	hr = create_dxgi(&IID_IDXGIFactory1, &factory);
-	if (FAILED(hr)) {
-		error_hr("CreateDXGIFactory1 failed");
+	/* Create the encoder device on the same adapter that OBS renders on. */
+	obs_enter_graphics();
+	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11) {
+		obs_leave_graphics();
+		error("OBS is not using the Direct3D 11 graphics device");
 		return false;
 	}
 
-	hr = factory->lpVtbl->EnumAdapters(factory, 0, &adapter);
-	factory->lpVtbl->Release(factory);
+	obs_device = (ID3D11Device *)gs_get_device_obj();
+	if (!obs_device) {
+		obs_leave_graphics();
+		error("Failed to retrieve the OBS Direct3D 11 device");
+		return false;
+	}
+
+	hr = obs_device->lpVtbl->QueryInterface(obs_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+	if (SUCCEEDED(hr))
+		hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+
+	if (dxgi_device)
+		dxgi_device->lpVtbl->Release(dxgi_device);
+	obs_leave_graphics();
+
 	if (FAILED(hr)) {
-		error_hr("EnumAdapters failed");
+		error_hr("Failed to retrieve the OBS rendering adapter");
 		return false;
 	}
 
