@@ -24,6 +24,12 @@ add_library(OBS::nvenc ALIAS obs-nvenc)
 
 add_subdirectory(obs-nvenc-test)
 
+# Use the pinned NVENC 13.1 API header while the prebuilt obs-deps package
+# still supplies 13.0 headers and the shared CUDA/NVENC dynamic-loader headers.
+set(NVENC_API_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party")
+target_include_directories(obs-nvenc BEFORE PRIVATE "${NVENC_API_INCLUDE_DIR}")
+target_include_directories(obs-nvenc-test BEFORE PRIVATE "${NVENC_API_INCLUDE_DIR}")
+
 target_sources(
   obs-nvenc
   PRIVATE
