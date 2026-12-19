@@ -1,5 +1,7 @@
 #include "nvenc-internal.h"
 
+#include <util/dstr.h>
+
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 {
 	props->bitrate = obs_data_get_int(settings, "bitrate");
