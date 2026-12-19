@@ -159,6 +159,8 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 
 	if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &res))) {
+		cu->cuArrayDestroy(nvsurf->tex);
+		nvsurf->tex = NULL;
 		return false;
 	}
 
@@ -183,27 +185,37 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	da_reserve(enc->surfaces, enc->buf_count);
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
+	bool success = true;
 	for (uint32_t i = 0; i < enc->buf_count; i++) {
-		struct nv_cuda_surface buf;
+		struct nv_cuda_surface buf = {0};
 		if (!cuda_surface_init(enc, &buf)) {
-			return false;
+			success = false;
+			break;
 		}
 
 		da_push_back(enc->surfaces, &buf);
 	}
-	CU_FAILED(cu->cuCtxPopCurrent(NULL))
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
 
-	return true;
+	return success;
 }
 
 static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
+	if (nvsurf->mapped_res) {
+		nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
+		nvsurf->mapped_res = NULL;
+	}
+
 	if (nvsurf->res) {
-		if (nvsurf->mapped_res) {
-			nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
-		}
 		nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+		nvsurf->res = NULL;
+	}
+
+	if (nvsurf->tex) {
 		cu->cuArrayDestroy(nvsurf->tex);
+		nvsurf->tex = NULL;
 	}
 }
 
