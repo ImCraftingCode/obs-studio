@@ -394,7 +394,33 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 								  NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY,
 								  &preset_config);
 
-		device_info.caps[codec_name]["uhq"] = res == NV_ENC_SUCCESS ? 1 : 0;
+		bool uhq_supported = res == NV_ENC_SUCCESS;
+		if (uhq_supported) {
+			const NV_ENC_CONFIG &config = preset_config.presetCfg;
+			NV_ENC_BFRAME_REF_MODE bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
+			NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+
+			if (codec_name == "h264") {
+				bframe_ref_mode = config.encodeCodecConfig.h264Config.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.h264Config.tfLevel;
+			} else if (codec_name == "hevc") {
+				bframe_ref_mode = config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.hevcConfig.tfLevel;
+			} else if (codec_name == "av1") {
+				bframe_ref_mode = config.encodeCodecConfig.av1Config.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.av1Config.tfLevel;
+			} else {
+				uhq_supported = false;
+			}
+
+			uhq_supported = uhq_supported && config.frameIntervalP > 1 && config.rcParams.enableLookahead &&
+				       config.rcParams.lookaheadDepth > 0 && config.rcParams.disableIadapt &&
+				       config.rcParams.disableBadapt &&
+				       bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE &&
+				       temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+		}
+
+		device_info.caps[codec_name]["uhq"] = uhq_supported ? 1 : 0;
 		caps[codec_name]["uhq"] = std::max(device_info.caps[codec_name]["uhq"], caps[codec_name]["uhq"]);
 #endif
 	}
