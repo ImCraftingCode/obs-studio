@@ -22,6 +22,10 @@
 #define NVENC_13_0_OR_LATER
 #endif
 
+#if NVENCAPI_MAJOR_VERSION > 13 || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION >= 1)
+#define NVENC_13_1_OR_LATER
+#endif
+
 enum codec_type {
 	CODEC_H264,
 	CODEC_HEVC,
