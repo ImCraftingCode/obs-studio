@@ -64,6 +64,7 @@ struct nvenc_properties {
 	bool disable_scenecut;
 	bool repeat_headers;
 	bool force_cuda_tex;
+	bool uhq_tuning;
 
 	struct obs_options opts;
 	obs_data_t *data;
