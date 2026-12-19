@@ -325,7 +325,12 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	const bool uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
 	const bool lookahead_supported = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD) != 0;
-	bool lookahead = lookahead_supported && (enc->props.lookahead || (uhq_tuning && config->rcParams.enableLookahead));
+	const bool lookahead_requested = enc->props.lookahead || (uhq_tuning && config->rcParams.enableLookahead);
+	if (lookahead_requested && !lookahead_supported) {
+		NV_FAIL(obs_module_text("LookAheadUnsupported"));
+		return false;
+	}
+	bool lookahead = lookahead_requested;
 
 	if (lookahead) {
 		const int max_lookahead_depth = max(0, 31 - (int)enc->props.bf);
