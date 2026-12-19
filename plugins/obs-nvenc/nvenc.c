@@ -607,14 +607,9 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		return false;
 	}
 
-	bool uhq_bframe_ref_valid = bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE;
-#ifdef NVENC_13_1_OR_LATER
-	uhq_bframe_ref_valid = uhq_bframe_ref_valid ||
-		(enc->codec == CODEC_AV1 && bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
-#endif
 	if (enc->uhq_tuning &&
 	    (!config->rcParams.enableLookahead || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
-	     !uhq_bframe_ref_valid || !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
+	     !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
 		NV_FAIL(obs_module_text("UHQPresetInvalid"));
 		return false;
 	}
