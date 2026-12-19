@@ -331,7 +331,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		const int max_lookahead_depth = max(0, 31 - (int)enc->props.bf);
 		rc_lookahead = enc->props.lookahead ? (int)enc->props.lookahead_depth
 						    : (int)config->rcParams.lookaheadDepth;
-		get_user_arg_int(enc, "lookaheadDepth", &rc_lookahead);
 
 		if (rc_lookahead < 1 || max_lookahead_depth < 1) {
 			if (enc->props.lookahead) {
