@@ -18,4 +18,4 @@ Do not modify the vendored header independently; update it from a reviewed
 upstream tag and update the provenance above.
 
 **Runtime requirement:** The NVIDIA driver must expose NVENC API 13.1 or newer.
-NVIDIA lists Windows driver 610.00 or newer for SDK 13.1.
+NVIDIA's nv-codec-headers 13.1.15.0 release notes list driver 610.0 or newer on both Linux and Windows.
