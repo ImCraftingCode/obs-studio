@@ -402,7 +402,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 	return true;
 }
 
-bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
+bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos, vector<int> &encoder_device_indices)
 {
 	/* NVENC API init */
 	if (!init_nvenc()) {
@@ -463,6 +463,7 @@ bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
 	device_infos.resize(cuda_devices);
 	for (int idx = 0; idx < cuda_devices; idx++) {
 		if (get_adapter_caps(idx, caps, device_infos[idx], nvml, session_limit)) {
+			encoder_device_indices.push_back(idx);
 			nvenc_devices++;
 		}
 	}
@@ -478,6 +479,9 @@ bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
 	}
 
 	printf("nvenc_devices=%d\n", nvenc_devices);
+	for (size_t idx = 0; idx < encoder_device_indices.size(); idx++) {
+		printf("nvenc_device_%zu_cuda_index=%d\n", idx, encoder_device_indices[idx]);
+	}
 	if (!nvenc_devices) {
 		printf("reason=no_supported_devices\n");
 		return false;
@@ -506,6 +510,7 @@ int check_thread()
 	int ret = 0;
 	codec_caps_map caps;
 	vector<device_info> device_infos;
+	vector<int> encoder_device_indices;
 
 	caps["h264"]["codec_supported"] = 0;
 	caps["hevc"]["codec_supported"] = 0;
@@ -513,7 +518,7 @@ int check_thread()
 
 	printf("[general]\n");
 
-	if (nvenc_checks(caps, device_infos)) {
+	if (nvenc_checks(caps, device_infos, encoder_device_indices)) {
 		printf("nvenc_supported=true\n");
 	} else {
 		printf("nvenc_supported=false\n");
