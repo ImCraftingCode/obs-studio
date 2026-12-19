@@ -1095,7 +1095,7 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 			return NULL;
 		}
 	} else if (gpu_set && gpu != -1 && texture && !force_tex) {
-		blog(LOG_INFO, "[obs-nvenc] different GPU selected by user, falling back to non-texture encoder");
+		blog(LOG_INFO, "[obs-nvenc] explicit GPU index selected, falling back to non-texture encoder");
 		goto reroute;
 	}
 
