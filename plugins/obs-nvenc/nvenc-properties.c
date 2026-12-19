@@ -209,6 +209,7 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 
 	lookahead_modified(ppts, NULL, settings);
 	aq_mode_modified(ppts, NULL, settings);
+	tuning_modified(ppts, NULL, settings);
 
 	return true;
 }
