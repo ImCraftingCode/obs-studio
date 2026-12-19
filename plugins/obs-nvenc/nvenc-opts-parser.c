@@ -71,27 +71,11 @@ static bool apply_rc_opt(const struct obs_option *opt, NV_ENC_RC_PARAMS *nv_conf
 	APPLY_BIT_OPT(enableMinQP, 1)
 	APPLY_BIT_OPT(enableMaxQP, 1)
 	APPLY_BIT_OPT(enableInitialRCQP, 1)
-	APPLY_BIT_OPT(enableAQ, 1)
-	APPLY_BIT_OPT(enableLookahead, 1)
 	APPLY_BIT_OPT(disableIadapt, 1)
 	APPLY_BIT_OPT(disableBadapt, 1)
-	APPLY_BIT_OPT(enableTemporalAQ, 1)
-	APPLY_BIT_OPT(aqStrength, 4)
-
-#ifdef NVENC_12_2_OR_LATER
-	APPLY_INT_OPT(lookaheadLevel, NV_ENC_LOOKAHEAD_LEVEL, PRIu32)
-#endif
 
 	/* Macros above will return true if successfully evaluated.
 	 * Otherwise, return false if option unknown/unsupported. */
-	return false;
-}
-
-static bool apply_conf_opt(const struct obs_option *opt, NV_ENC_CONFIG *nv_conf)
-{
-	APPLY_INT_OPT(gopLength, uint32_t, PRIu32)
-	APPLY_INT_OPT(frameIntervalP, int32_t, PRIi32)
-
 	return false;
 }
 
@@ -230,8 +214,6 @@ bool apply_user_args(struct nvenc_data *enc)
 			continue;
 
 		if (apply_rc_opt(opt, &enc->config.rcParams))
-			continue;
-		if (apply_conf_opt(opt, &enc->config))
 			continue;
 		if (apply_codec_opt(enc->codec, opt, &enc->config.encodeCodecConfig))
 			continue;
