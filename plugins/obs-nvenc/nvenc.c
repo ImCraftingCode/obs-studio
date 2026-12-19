@@ -1256,14 +1256,6 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 
 		/* ---------------- */
 
-		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
-		lock.outputBitstream = bs->ptr;
-		lock.doNotWait = false;
-
-		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
-			return false;
-		}
-
 		if (enc->first_packet) {
 			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
 			uint8_t buf[NV_MAX_SEQ_HDR_LEN] = {0};
@@ -1290,6 +1282,15 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			enc->header_size = size;
 			enc->first_packet = false;
 		}
+
+		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
+		lock.outputBitstream = bs->ptr;
+		lock.doNotWait = false;
+
+		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
+			return false;
+		}
+
 
 		da_copy_array(enc->packet_data, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
 
