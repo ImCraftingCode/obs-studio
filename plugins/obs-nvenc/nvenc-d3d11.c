@@ -29,8 +29,8 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	IDXGIDevice *dxgi_device = NULL;
 	IDXGIAdapter *adapter = NULL;
 	ID3D11Device *obs_device;
-	ID3D11Device *device;
-	ID3D11DeviceContext *context;
+	ID3D11Device *device = NULL;
+	ID3D11DeviceContext *context = NULL;
 	HRESULT hr;
 
 	if (!d3d11)
