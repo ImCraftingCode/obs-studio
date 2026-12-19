@@ -601,6 +601,14 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		}
 	}
 
+	if (enc->uhq_tuning &&
+	    (!config->rcParams.enableLookahead || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
+	     bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_MIDDLE || !config->rcParams.disableIadapt ||
+	     !config->rcParams.disableBadapt)) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
+
 	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
 		const int frame_interval = config->frameIntervalP;
 		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
