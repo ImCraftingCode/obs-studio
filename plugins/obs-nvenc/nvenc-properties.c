@@ -155,6 +155,29 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 	return true;
 }
 
+static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const bool uhq = astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	static const char *const preset_managed_properties[] = {
+		"bf",
+		"bframe_ref_mode",
+		"lookahead",
+		"lookahead_depth",
+		"lookahead_level",
+		"temporal_filter",
+	};
+
+	for (size_t i = 0; i < sizeof(preset_managed_properties) / sizeof(preset_managed_properties[0]); i++) {
+		obs_property_t *property = obs_properties_get(ppts, preset_managed_properties[i]);
+		if (property)
+			obs_property_set_enabled(property, !uhq);
+	}
+
+	return true;
+}
+
 static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
@@ -241,6 +264,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 
 	p = obs_properties_add_list(props, "tune", obs_module_text("Tuning"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
+	obs_property_set_modified_callback(p, tuning_modified);
 
 #define add_tune(val) obs_property_list_add_string(p, obs_module_text("Tuning." val), val)
 	/* UHQ tuning is supported only for HEVC and AV1 on Turing or later. */
