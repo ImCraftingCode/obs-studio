@@ -267,6 +267,12 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		nv_tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
 	}
 
+#ifdef NVENC_12_2_OR_LATER
+	enc->uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
+#else
+	enc->uhq_tuning = false;
+#endif
+
 	if (lossless) {
 		nv_tuning = NV_ENC_TUNING_INFO_LOSSLESS;
 		nv_multipass = NV_ENC_MULTI_PASS_DISABLED;
@@ -304,17 +310,17 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	initialize_params(enc, &nv_preset, nv_tuning, voi->width, voi->height, voi->fps_num, voi->fps_den);
 
-#ifdef NVENC_12_2_OR_LATER
-	/* UHQ's temporal filtering requires at least four B-frames. Do not
-	 * silently rewrite the user's configured frame structure. */
-	if (nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY && enc->props.bf < 4) {
-		NV_FAIL(obs_module_text("UHQRequiresBFrames"));
-		return false;
-	}
-#endif
-
 	config->gopLength = gop_size;
-	config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+	if (enc->uhq_tuning) {
+		/* UHQ selects a codec- and GPU-specific B-frame structure in the preset. */
+		if (config->frameIntervalP <= 1) {
+			NV_FAIL(obs_module_text("UHQPresetInvalid"));
+			return false;
+		}
+		enc->props.bf = config->frameIntervalP - 1;
+	} else {
+		config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+	}
 
 	/* Look-ahead */
 
@@ -324,9 +330,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	const bool uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
 	const bool lookahead_supported = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD) != 0;
-	const bool lookahead_requested = enc->props.lookahead || (uhq_tuning && config->rcParams.enableLookahead);
+	const bool lookahead_requested = enc->uhq_tuning ? config->rcParams.enableLookahead != 0
+							 : enc->props.lookahead;
+	if (enc->uhq_tuning && !lookahead_requested) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
 	if (lookahead_requested && !lookahead_supported) {
 		NV_FAIL(obs_module_text("LookAheadUnsupported"));
 		return false;
@@ -335,23 +345,17 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	if (lookahead) {
 		const int max_lookahead_depth = max(0, 31 - (int)enc->props.bf);
-		rc_lookahead = enc->props.lookahead ? (int)enc->props.lookahead_depth
-						    : (int)config->rcParams.lookaheadDepth;
+		rc_lookahead = enc->uhq_tuning ? (int)config->rcParams.lookaheadDepth
+					       : (int)enc->props.lookahead_depth;
 
-		if (rc_lookahead < 1 || max_lookahead_depth < 1) {
-			if (enc->props.lookahead) {
-				NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
+		if (rc_lookahead < 1 || max_lookahead_depth < 1 ||
+		    rc_lookahead > max_lookahead_depth) {
+			if (enc->uhq_tuning) {
+				NV_FAIL(obs_module_text("UHQPresetInvalid"));
 				return false;
 			}
-			lookahead = false;
-		} else if (rc_lookahead > max_lookahead_depth) {
-			if (enc->props.lookahead) {
-				NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
-				return false;
-			}
-			warn("UHQ preset look-ahead depth %d exceeds the SDK limit for %ld B-frames; reducing it to %d.",
-			     rc_lookahead, enc->props.bf, max_lookahead_depth);
-			rc_lookahead = max_lookahead_depth;
+			NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
+			return false;
 		}
 	}
 
@@ -366,27 +370,43 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->output_delay = output_delay;
 
 	if (lookahead) {
-		config->rcParams.enableLookahead = 1;
-		config->rcParams.lookaheadDepth = rc_lookahead;
+		if (!enc->uhq_tuning) {
+			config->rcParams.enableLookahead = 1;
+			config->rcParams.lookaheadDepth = rc_lookahead;
 #ifdef NVENC_12_2_OR_LATER
-		if (enc->props.lookahead) {
-			const int requested_level = (int)enc->props.lookahead_level;
+			if (enc->props.lookahead) {
+				const int requested_level = (int)enc->props.lookahead_level;
+				const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
+				if (requested_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
+				    requested_level > NV_ENC_LOOKAHEAD_LEVEL_3 || requested_level > max_level) {
+					NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
+					return false;
+				}
+				config->rcParams.lookaheadLevel = (NV_ENC_LOOKAHEAD_LEVEL)requested_level;
+			}
+#endif
+			config->rcParams.disableIadapt = 0;
+			config->rcParams.disableBadapt = 0;
+		} else {
+			const int preset_level = (int)config->rcParams.lookaheadLevel;
 			const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
-			if (requested_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
-			    requested_level > NV_ENC_LOOKAHEAD_LEVEL_3 || requested_level > max_level) {
+			if (preset_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
+			    preset_level > NV_ENC_LOOKAHEAD_LEVEL_3 || preset_level > max_level) {
 				NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
 				return false;
 			}
-			config->rcParams.lookaheadLevel = (NV_ENC_LOOKAHEAD_LEVEL)requested_level;
 		}
-#endif
-		config->rcParams.disableIadapt = 0;
-		config->rcParams.disableBadapt = 0;
-	} else {
+	} else if (!enc->uhq_tuning) {
 		config->rcParams.enableLookahead = 0;
 	}
 
-	config->rcParams.disableIadapt = enc->props.disable_scenecut;
+	if (enc->uhq_tuning) {
+		/* UHQ uses a fixed GOP structure with no adaptive I/B-frame decisions. */
+		config->rcParams.disableIadapt = 1;
+		config->rcParams.disableBadapt = 1;
+	} else {
+		config->rcParams.disableIadapt = enc->props.disable_scenecut;
+	}
 
 	/* Spatial and Temporal AQ are alternatives, not simultaneous switches. */
 	config->rcParams.enableAQ = 0;
@@ -636,6 +656,7 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	h264_config->sliceMode = 3;
 	h264_config->sliceModeData = 1;
 
+	if (!enc->uhq_tuning)
 	h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	if (enc->props.temporal_filter)
 		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
@@ -744,6 +765,7 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	hevc_config->sliceMode = 3;
 	hevc_config->sliceModeData = 1;
 
+	if (!enc->uhq_tuning)
 	hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	if (enc->props.temporal_filter)
 		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
@@ -857,6 +879,7 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 
 	av1_config->idrPeriod = config->gopLength;
 
+	if (!enc->uhq_tuning)
 	av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	if (enc->props.temporal_filter)
 		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
