@@ -116,7 +116,7 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	desc.Width = enc->cx;
 	desc.Height = enc->cy;
 	desc.Depth = 0;
-	desc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
+	desc.Flags = CUDA_ARRAY3D_SURFACE_LDST | CUDA_ARRAY3D_VIDEO_ENCODE_DECODE;
 	desc.NumChannels = 1;
 
 	if (!enc->non_texture) {
