@@ -19,8 +19,9 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	CUdevice device;
 
 	int gpu = (int)obs_data_get_int(settings, "device");
-	/* Ignore invalid GPU indices */
-	if (gpu >= num_encoder_devices()) {
+	/* The UI index addresses NVENC-capable devices, not raw CUDA ordinals. */
+	if (gpu < -1 || gpu >= num_encoder_devices()) {
+		info("Ignoring invalid NVENC device index %d; using the first supported device.", gpu);
 		gpu = 0;
 	}
 #ifndef _WIN32
@@ -38,11 +39,21 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 		NV_FAIL("No CUDA devices found");
 		return false;
 	}
+
+	if (gpu == -1)
+		gpu = 0;
+
+	const int cuda_device_index = encoder_cuda_device_index(gpu);
+	if (cuda_device_index < 0 || cuda_device_index >= count) {
+		NV_FAIL("No CUDA device mapping found for NVENC device %d", gpu);
+		return false;
+	}
+
 #ifdef _WIN32
-	CU_FAILED(cu->cuDeviceGet(&device, gpu))
+	CU_FAILED(cu->cuDeviceGet(&device, cuda_device_index))
 #else
 	if (!texture || force_cuda_tex) {
-		CU_FAILED(cu->cuDeviceGet(&device, gpu))
+		CU_FAILED(cu->cuDeviceGet(&device, cuda_device_index))
 	} else {
 		unsigned int ctx_count = 0;
 		CUdevice devices[2];
