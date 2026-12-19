@@ -388,6 +388,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			config->rcParams.disableIadapt = 0;
 			config->rcParams.disableBadapt = 0;
 		} else {
+#ifdef NVENC_12_2_OR_LATER
 			const int preset_level = (int)config->rcParams.lookaheadLevel;
 			const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
 			if (preset_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
@@ -395,6 +396,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 				NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
 				return false;
 			}
+#else
+			NV_FAIL(obs_module_text("UHQPresetInvalid"));
+			return false;
+#endif
 		}
 	} else if (!enc->uhq_tuning) {
 		config->rcParams.enableLookahead = 0;
