@@ -376,7 +376,12 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 
 			device_info.caps[codec_name][name] = v;
-			caps[codec_name][name] = std::max(v, caps[codec_name][name]);
+			if (cap == NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) {
+				/* This capability is a bitmask: preserve each supported mode across GPUs. */
+				caps[codec_name][name] |= v;
+			} else {
+				caps[codec_name][name] = std::max(v, caps[codec_name][name]);
+			}
 		}
 
 #if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
