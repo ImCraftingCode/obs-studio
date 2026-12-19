@@ -602,6 +602,12 @@ static bool validate_codec_options(struct nvenc_data *enc)
 	}
 
 	if (enc->uhq_tuning &&
+	    config->frameIntervalP - 1 > nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES)) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
+
+	if (enc->uhq_tuning &&
 	    (!config->rcParams.enableLookahead || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
 	     bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_MIDDLE || !config->rcParams.disableIadapt ||
 	     !config->rcParams.disableBadapt)) {
