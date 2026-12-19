@@ -6,6 +6,7 @@
 #include <util/config-file.h>
 #include <util/dstr.h>
 #include <util/pipe.h>
+#include <stdio.h>
 
 static void *nvenc_lib = NULL;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
