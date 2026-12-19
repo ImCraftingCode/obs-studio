@@ -319,7 +319,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	/* Look-ahead */
 
 	const int max_bframes = nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES);
-	if (enc->props.bf > max_bframes) {
+	if (enc->props.bf < 0 || enc->props.bf > max_bframes) {
 		NV_FAIL(obs_module_text("BFramesUnsupported"));
 		return false;
 	}
@@ -345,7 +345,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			}
 			lookahead = false;
 		} else if (rc_lookahead > max_lookahead_depth) {
-			warn("Look-ahead depth %d exceeds the SDK limit for %ld B-frames; reducing it to %d.",
+			if (enc->props.lookahead) {
+				NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
+				return false;
+			}
+			warn("UHQ preset look-ahead depth %d exceeds the SDK limit for %ld B-frames; reducing it to %d.",
 			     rc_lookahead, enc->props.bf, max_lookahead_depth);
 			rc_lookahead = max_lookahead_depth;
 		}
@@ -366,13 +370,14 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.lookaheadDepth = rc_lookahead;
 #ifdef NVENC_12_2_OR_LATER
 		if (enc->props.lookahead) {
+			const int requested_level = (int)enc->props.lookahead_level;
 			const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
-			if (enc->props.lookahead_level > max_level) {
-				warn("Look-ahead level %ld is not supported by this GPU; using level %d.",
-				     enc->props.lookahead_level, max_level);
+			if (requested_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
+			    requested_level > NV_ENC_LOOKAHEAD_LEVEL_3 || requested_level > max_level) {
+				NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
+				return false;
 			}
-			config->rcParams.lookaheadLevel = (NV_ENC_LOOKAHEAD_LEVEL)min((int)enc->props.lookahead_level,
-											  max_level);
+			config->rcParams.lookaheadLevel = (NV_ENC_LOOKAHEAD_LEVEL)requested_level;
 		}
 #endif
 		config->rcParams.disableIadapt = 0;
@@ -387,7 +392,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	config->rcParams.enableAQ = 0;
 	config->rcParams.enableTemporalAQ = 0;
 	switch (enc->props.aq_mode) {
+	case NVENC_AQ_DISABLED:
+		break;
 	case NVENC_AQ_SPATIAL:
+		if (enc->props.aq_strength < 1 || enc->props.aq_strength > 15) {
+			NV_FAIL(obs_module_text("AQStrengthInvalid"));
+			return false;
+		}
 		config->rcParams.enableAQ = 1;
 		config->rcParams.aqStrength = (uint32_t)enc->props.aq_strength;
 		break;
@@ -399,7 +410,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.enableTemporalAQ = 1;
 		break;
 	default:
-		break;
+		NV_FAIL(obs_module_text("AQModeInvalid"));
+		return false;
 	}
 
 	/* -------------------------- */
