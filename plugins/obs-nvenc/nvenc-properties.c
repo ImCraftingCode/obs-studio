@@ -46,6 +46,12 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "device", -1);
 	obs_data_set_default_int(settings, "bf", caps->bframes > 0 ? 2 : 0);
 
+	/* NVIDIA recommends B-frame references when multiple B-frames are enabled.
+	 * Keep H.264 unchanged because some decoders have compatibility issues. */
+	if (codec != CODEC_H264 && (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE)) {
+		obs_data_set_default_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE);
+	}
+
 	obs_data_set_default_string(settings, "rate_control", "cbr");
 	obs_data_set_default_string(settings, "preset", "p5");
 	obs_data_set_default_string(settings, "multipass", "qres");
