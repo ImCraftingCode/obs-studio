@@ -1,12 +1,13 @@
 #include "obs-nvenc.h"
 #include "nvenc-helpers.h"
 
-#include <util/platform.h>
-#include <util/threading.h>
+#include <stdio.h>
+
 #include <util/config-file.h>
 #include <util/dstr.h>
+#include <util/platform.h>
 #include <util/pipe.h>
-#include <stdio.h>
+#include <util/threading.h>
 
 static void *nvenc_lib = NULL;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
