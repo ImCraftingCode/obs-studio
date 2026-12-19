@@ -418,6 +418,8 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
 				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
 				       config.rcParams.lookaheadDepth <= 31 - preset_bframes &&
+				       config.rcParams.lookaheadLevel >= NV_ENC_LOOKAHEAD_LEVEL_0 &&
+				       config.rcParams.lookaheadLevel <= NV_ENC_LOOKAHEAD_LEVEL_3 &&
 				       config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
 				       device_info.caps[codec_name]["lookahead"] &&
 				       config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
