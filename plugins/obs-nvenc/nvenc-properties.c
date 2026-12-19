@@ -106,6 +106,8 @@ void av1_nvenc_defaults(obs_data_t *settings)
 	nvenc_defaults_base(CODEC_AV1, settings);
 }
 
+static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings);
+
 static bool lookahead_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(p);
@@ -118,6 +120,9 @@ static bool lookahead_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		obs_property_set_visible(depth, visible);
 	if (level)
 		obs_property_set_visible(level, visible);
+
+	/* Recalculate the legal depth when look-ahead is enabled or disabled. */
+	bframes_modified(ppts, NULL, settings);
 	return true;
 }
 
@@ -136,11 +141,15 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 	UNUSED_PARAMETER(p);
 
 	const int bframes = (int)obs_data_get_int(settings, "bf");
-	const int max_lookahead_depth = 31 - bframes;
+	const int max_lookahead_depth = max(0, 31 - bframes);
 	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
 	if (depth) {
-		obs_property_int_set_limits(depth, max_lookahead_depth > 0 ? 1 : 0,
-					    max_lookahead_depth > 0 ? max_lookahead_depth : 0, 1);
+		obs_property_int_set_limits(depth, max_lookahead_depth > 0 ? 1 : 0, max_lookahead_depth, 1);
+
+		/* Keep the displayed value within the limit after the B-frame count changes. */
+		const int current_depth = (int)obs_data_get_int(settings, "lookahead_depth");
+		if (max_lookahead_depth > 0 && current_depth > max_lookahead_depth)
+			obs_data_set_int(settings, "lookahead_depth", max_lookahead_depth);
 	}
 	return true;
 }
