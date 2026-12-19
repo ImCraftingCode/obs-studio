@@ -40,9 +40,6 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 		return false;
 	}
 
-	if (gpu == -1)
-		gpu = 0;
-
 	const int cuda_device_index = encoder_cuda_device_index(gpu);
 	if (cuda_device_index < 0 || cuda_device_index >= count) {
 		NV_FAIL("No CUDA device mapping found for NVENC device %d", gpu);
