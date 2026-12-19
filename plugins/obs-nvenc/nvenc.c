@@ -1597,6 +1597,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		return false;
 	}
 
+	/* Track only frames accepted by NVENC; input setup can fail before this point. */
+	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	enc->encode_started = true;
 	enc->buffers_queued++;
 
