@@ -1182,8 +1182,8 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 	const bool force_tex = false;
 #endif
 
-	if (gpu_set && gpu >= devices) {
-		if (devices == 1) {
+	if (gpu_set && (gpu < -1 || gpu >= devices)) {
+		if (gpu >= devices && devices == 1) {
 			blog(LOG_WARNING,
 			     "[obs-nvenc] Saved GPU index is invalid because only one NVENC device is available; using it instead.");
 			if (texture)
@@ -1203,7 +1203,7 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 			obs_encoder_set_last_error(encoder, error_message.array);
 			dstr_free(&error_message);
 
-			blog(LOG_ERROR, "[obs-nvenc] User has set invalid GPU index (%d >= %d)", gpu, devices);
+			blog(LOG_ERROR, "[obs-nvenc] User has set invalid GPU index (%d; valid range is -1..%d)", gpu, devices - 1);
 			return NULL;
 		}
 	} else if (gpu_set && gpu != -1 && texture && !force_tex) {
