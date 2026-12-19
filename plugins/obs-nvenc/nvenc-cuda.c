@@ -101,8 +101,9 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 void cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (enc->cu_ctx) {
-		cu->cuCtxPopCurrent(NULL);
+		/* The context was popped after creation; do not pop another context from this thread. */
 		cu->cuCtxDestroy(enc->cu_ctx);
+		enc->cu_ctx = NULL;
 	}
 }
 
