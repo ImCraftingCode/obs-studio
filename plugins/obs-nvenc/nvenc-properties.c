@@ -21,7 +21,9 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	if (!obs_data_has_user_value(settings, "aq_mode") &&
 	    obs_data_has_user_value(settings, "adaptive_quantization") &&
 	    obs_data_get_bool(settings, "adaptive_quantization")) {
+		/* Persist the migration so the displayed setting matches the encoder configuration. */
 		props->aq_mode = NVENC_AQ_SPATIAL;
+		obs_data_set_int(settings, "aq_mode", NVENC_AQ_SPATIAL);
 	}
 
 	props->rate_control = obs_data_get_string(settings, "rate_control");
