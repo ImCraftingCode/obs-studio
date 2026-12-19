@@ -267,12 +267,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		nv_tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
 	}
 
-#ifdef NVENC_12_2_OR_LATER
-	enc->uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
-#else
-	enc->uhq_tuning = false;
-#endif
-
 	if (lossless) {
 		nv_tuning = NV_ENC_TUNING_INFO_LOSSLESS;
 		nv_multipass = NV_ENC_MULTI_PASS_DISABLED;
@@ -283,6 +277,12 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		enc->props.cqp = 0;
 		enc->props.rate_control = "Lossless";
 	}
+
+#ifdef NVENC_12_2_OR_LATER
+	enc->uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
+#else
+	enc->uhq_tuning = false;
+#endif
 
 	/* -------------------------- */
 	/* get preset default config  */
