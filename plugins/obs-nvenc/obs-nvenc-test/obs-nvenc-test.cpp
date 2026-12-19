@@ -413,9 +413,15 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 				uhq_supported = false;
 			}
 
-			uhq_supported = uhq_supported && config.frameIntervalP > 1 && config.rcParams.enableLookahead &&
-				       config.rcParams.lookaheadDepth > 0 && config.rcParams.disableIadapt &&
-				       config.rcParams.disableBadapt &&
+			const int preset_bframes = config.frameIntervalP - 1;
+			uhq_supported = uhq_supported && config.frameIntervalP > 1 &&
+				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
+				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
+				       config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
+				       device_info.caps[codec_name]["lookahead"] &&
+				       config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
+				       (device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_MIDDLE) &&
+				       device_info.caps[codec_name]["temporal_filter"] &&
 				       bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE &&
 				       temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 		}
