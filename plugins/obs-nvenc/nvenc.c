@@ -566,17 +566,23 @@ static bool validate_codec_options(struct nvenc_data *enc)
 	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
 		const int frame_interval = config->frameIntervalP;
 		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
-		    (frame_interval & (frame_interval - 1)) != 0 ||
-		    (enc->params.enablePTD != 1) ||
+		    (frame_interval & (frame_interval - 1)) != 0 || enc->params.enablePTD != 1 ||
 		    (config->rcParams.enableLookahead &&
-		     (config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0 ||
-		      !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) ||
+		     config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
 		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
 		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
 		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
 			NV_FAIL(obs_module_text("HierarchicalBFrameSettingsConflict"));
 			return false;
 		}
+
+		/* The SDK requires both adaptive decisions disabled for this mode. */
+		if (config->rcParams.enableLookahead &&
+		    (!config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
+			warn("Disabling adaptive I/B-frame decisions for hierarchical B-frame references.");
+		}
+		config->rcParams.disableIadapt = 1;
+		config->rcParams.disableBadapt = 1;
 	}
 
 	enc->props.bframe_ref_mode = bframe_ref_mode;
