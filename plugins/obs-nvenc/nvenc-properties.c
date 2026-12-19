@@ -141,7 +141,8 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 	UNUSED_PARAMETER(p);
 
 	const int bframes = (int)obs_data_get_int(settings, "bf");
-	const int max_lookahead_depth = max(0, 31 - bframes);
+	const int depth_limit = 31 - bframes;
+	const int max_lookahead_depth = depth_limit > 0 ? depth_limit : 0;
 	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
 	if (depth) {
 		obs_property_int_set_limits(depth, max_lookahead_depth > 0 ? 1 : 0, max_lookahead_depth, 1);
