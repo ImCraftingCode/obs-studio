@@ -268,10 +268,13 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	if (hr != S_OK) {
 		if (hr == WAIT_ABANDONED) {
 			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAbandoned"));
 		} else if (hr == WAIT_TIMEOUT) {
 			error("AcquireSync timed out while waiting for the shared-texture mutex.");
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
 		} else {
 			error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
 		}
 		*next_key = lock_key;
 		return false;
@@ -283,6 +286,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	if (hr != S_OK) {
 		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
 		      (unsigned long)hr);
+		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
 		return false;
 	}
 
