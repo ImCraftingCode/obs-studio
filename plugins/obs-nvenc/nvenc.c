@@ -260,6 +260,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	NV_ENC_TUNING_INFO nv_tuning = get_nv_tuning(enc->props.tune);
 	NV_ENC_MULTI_PASS nv_multipass = get_nv_multipass(enc->props.multipass);
 
+	if (nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY && enc->codec == CODEC_H264) {
+		warn("UHQ tuning is supported only for HEVC and AV1; using High Quality tuning for H.264.");
+		nv_tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+	}
+
 	if (lossless) {
 		nv_tuning = NV_ENC_TUNING_INFO_LOSSLESS;
 		nv_multipass = NV_ENC_MULTI_PASS_DISABLED;
@@ -303,6 +308,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 #endif
 
 	config->gopLength = gop_size;
+
+	const int max_bframes = nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES);
+	if (enc->props.bf > max_bframes) {
+		NV_FAIL(obs_module_text("BFramesUnsupported"));
+		return false;
+	}
+
 	config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
 
 	/* Look-ahead */
@@ -431,7 +443,41 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
 			return false;
 		}
+		if (enc->props.bf == 0) {
+			NV_FAIL(obs_module_text("BFrameRefRequiresBFrames"));
+			return false;
+		}
 	}
+
+#ifdef NVENC_12_1_OR_LATER
+	if (enc->codec != CODEC_H264) {
+		int required_engines = 0;
+		switch (enc->props.split_encode) {
+		case NV_ENC_SPLIT_TWO_FORCED_MODE:
+			required_engines = 2;
+			break;
+		case NV_ENC_SPLIT_THREE_FORCED_MODE:
+			required_engines = 3;
+			break;
+		case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+			required_engines = 4;
+			break;
+		case NV_ENC_SPLIT_AUTO_FORCED_MODE:
+			required_engines = 2;
+			break;
+		default:
+			break;
+		}
+
+		if (required_engines) {
+			const int available_engines = nv_get_cap(enc, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+			if (available_engines < required_engines || has_broken_split_encoding()) {
+				NV_FAIL(obs_module_text("SplitEncodeInsufficientEngines"));
+				return false;
+			}
+		}
+	}
+#endif
 
 	if (enc->props.bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
 		const int frame_interval = config->frameIntervalP;
