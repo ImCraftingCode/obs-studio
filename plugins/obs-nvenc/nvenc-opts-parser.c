@@ -186,6 +186,30 @@ static bool apply_codec_opt(enum codec_type codec, struct obs_option *opt, NV_EN
 	return false;
 }
 
+/* These fields are controlled by OBS settings and participate in
+ * capability validation or internal buffer/timestamp sizing. Applying them
+ * after init_encoder_base() would invalidate those checks. */
+static bool is_obs_managed_option(const char *name)
+{
+	static const char *const managed_options[] = {
+		"frameIntervalP",
+		"gopLength",
+		"enableAQ",
+		"enableTemporalAQ",
+		"aqStrength",
+		"enableLookahead",
+		"lookaheadDepth",
+		"lookaheadLevel",
+	};
+
+	for (size_t i = 0; i < sizeof(managed_options) / sizeof(managed_options[0]); i++) {
+		if (strcmp(name, managed_options[i]) == 0)
+			return true;
+	}
+
+	return false;
+}
+
 bool apply_user_args(struct nvenc_data *enc)
 {
 	bool success = true;
@@ -193,8 +217,16 @@ bool apply_user_args(struct nvenc_data *enc)
 	for (size_t idx = 0; idx < enc->props.opts.count; idx++) {
 		struct obs_option *opt = &enc->props.opts.options[idx];
 
+		/* These options are validated and applied by the dedicated OBS controls. */
+		if (is_obs_managed_option(opt->name)) {
+			warn("Custom option \"%s\" is managed by OBS settings and cannot be overridden here.",
+			     opt->name);
+			success = false;
+			continue;
+		}
+
 		/* Special options handled elsewhere */
-		if (strcmp(opt->name, "lookaheadDepth") == 0 || strcmp(opt->name, "keyint") == 0)
+		if (strcmp(opt->name, "keyint") == 0)
 			continue;
 
 		if (apply_rc_opt(opt, &enc->config.rcParams))
