@@ -107,8 +107,12 @@ static bool lookahead_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 
 	const bool visible = obs_data_get_bool(settings, "lookahead") &&
 			     strcmp(obs_data_get_string(settings, "rate_control"), "lossless") != 0;
-	obs_property_set_visible(obs_properties_get(ppts, "lookahead_depth"), visible);
-	obs_property_set_visible(obs_properties_get(ppts, "lookahead_level"), visible);
+	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
+	obs_property_t *level = obs_properties_get(ppts, "lookahead_level");
+	if (depth)
+		obs_property_set_visible(depth, visible);
+	if (level)
+		obs_property_set_visible(level, visible);
 	return true;
 }
 
@@ -128,9 +132,11 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 
 	const int bframes = (int)obs_data_get_int(settings, "bf");
 	const int max_lookahead_depth = 31 - bframes;
-	obs_property_int_set_limits(obs_properties_get(ppts, "lookahead_depth"),
-				    max_lookahead_depth > 0 ? 1 : 0,
-				    max_lookahead_depth > 0 ? max_lookahead_depth : 0, 1);
+	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
+	if (depth) {
+		obs_property_int_set_limits(depth, max_lookahead_depth > 0 ? 1 : 0,
+					    max_lookahead_depth > 0 ? max_lookahead_depth : 0, 1);
+	}
 	return true;
 }
 
@@ -157,7 +163,8 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	p = obs_properties_get(ppts, "aq_mode");
 	obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "lookahead");
-	obs_property_set_visible(p, !lossless);
+	if (p)
+		obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "temporal_filter");
 	if (p)
 		obs_property_set_visible(p, !lossless);
@@ -221,9 +228,10 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 				    OBS_COMBO_FORMAT_STRING);
 
 #define add_tune(val) obs_property_list_add_string(p, obs_module_text("Tuning." val), val)
-	/* The UHQ tune is only supported on Turing or later. */
-	if (caps->uhq)
+	/* UHQ tuning is supported only for HEVC and AV1 on Turing or later. */
+	if (caps->uhq && (codec == CODEC_HEVC || codec == CODEC_AV1))
 		add_tune("uhq");
+	obs_property_set_long_description(p, obs_module_text("Tuning.ToolTip"));
 
 	add_tune("hq");
 	add_tune("ll");
