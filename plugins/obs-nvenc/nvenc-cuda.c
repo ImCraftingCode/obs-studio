@@ -237,6 +237,7 @@ void cuda_free_surfaces(struct nvenc_data *enc)
 static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surf)
 {
 	bool success = true;
+	bool host_registered[3] = {false};
 	size_t height = enc->cy;
 	size_t width = enc->cx;
 	CUDA_MEMCPY2D m = {0};
@@ -254,62 +255,71 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 		 * rather than CUDA doing an internal copy to page-locked
 		 * memory before actually DMA-ing to the GPU. */
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
+		host_registered[1] = true;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
 		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
+		host_registered[1] = true;
 
 		// P010 lines are double the size (16 bit per pixel)
 		m.WidthInBytes *= 2;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
 		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else { // I444
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height, 0))
+		host_registered[1] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[2], frame->linesize[2] * height, 0))
+		host_registered[2] = true;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[2];
 		m.srcHost = frame->data[2];
 		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	}
 
 unmap:
-	if (frame->data[0])
-		cu->cuMemHostUnregister(frame->data[0]);
-	if (frame->data[1])
-		cu->cuMemHostUnregister(frame->data[1]);
-	if (frame->data[2])
-		cu->cuMemHostUnregister(frame->data[2]);
+	for (size_t i = 0; i < 3; i++) {
+		if (host_registered[i] &&
+		    !cuda_error_check(enc, cu->cuMemHostUnregister(frame->data[i]), __FUNCTION__,
+				      "cuMemHostUnregister")) {
+			success = false;
+		}
+	}
 
-	CU_FAILED(cu->cuCtxPopCurrent(NULL))
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
 
 	return success;
 }
