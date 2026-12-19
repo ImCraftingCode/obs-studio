@@ -66,6 +66,8 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	obs_leave_graphics();
 
 	if (FAILED(hr)) {
+		if (adapter)
+			adapter->lpVtbl->Release(adapter);
 		error_hr("Failed to retrieve the OBS rendering adapter");
 		return false;
 	}
@@ -74,6 +76,10 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 			   &context);
 	adapter->lpVtbl->Release(adapter);
 	if (FAILED(hr)) {
+		if (context)
+			context->lpVtbl->Release(context);
+		if (device)
+			device->lpVtbl->Release(device);
 		error_hr("D3D11CreateDevice failed");
 		return false;
 	}
