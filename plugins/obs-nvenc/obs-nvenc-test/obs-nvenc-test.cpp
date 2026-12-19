@@ -414,6 +414,23 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 
 			const int preset_bframes = config.frameIntervalP - 1;
+			bool preset_bframe_ref_valid =
+				bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE &&
+				(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_MIDDLE);
+#ifdef NVENC_13_1_OR_LATER
+			if (codec_name == "av1" && bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
+				const int frame_interval = config.frameIntervalP;
+				const bool power_of_two_interval =
+					frame_interval >= 2 && frame_interval <= 32 &&
+					(frame_interval & (frame_interval - 1)) == 0;
+				const bool lookahead_compatible = !config.rcParams.enableLookahead ||
+					config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
+				preset_bframe_ref_valid =
+					(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
+					power_of_two_interval && lookahead_compatible &&
+					config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
+			}
+#endif
 			uhq_supported = uhq_supported && config.frameIntervalP >= 5 &&
 				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
 				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
@@ -423,10 +440,8 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 				       config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
 				       device_info.caps[codec_name]["lookahead"] &&
 				       config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
-				       !config.rcParams.zeroReorderDelay &&
-				       (device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_MIDDLE) &&
+				       !config.rcParams.zeroReorderDelay && preset_bframe_ref_valid &&
 				       device_info.caps[codec_name]["temporal_filter"] &&
-				       bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE &&
 				       temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 		}
 
