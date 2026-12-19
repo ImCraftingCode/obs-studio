@@ -128,7 +128,8 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 
 	const int bframes = (int)obs_data_get_int(settings, "bf");
 	const int max_lookahead_depth = 31 - bframes;
-	obs_property_int_set_limits(obs_properties_get(ppts, "lookahead_depth"), 0,
+	obs_property_int_set_limits(obs_properties_get(ppts, "lookahead_depth"),
+				    max_lookahead_depth > 0 ? 1 : 0,
 				    max_lookahead_depth > 0 ? max_lookahead_depth : 0, 1);
 	return true;
 }
@@ -260,24 +261,29 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	}
 #undef add_profile
 
-	p = obs_properties_add_bool(props, "lookahead", obs_module_text("LookAhead"));
-	obs_property_set_long_description(p, obs_module_text("LookAhead.ToolTip"));
-	obs_property_set_modified_callback(p, lookahead_modified);
+	if (caps->lookahead) {
+		p = obs_properties_add_bool(props, "lookahead", obs_module_text("LookAhead"));
+		obs_property_set_long_description(p, obs_module_text("LookAhead.ToolTip"));
+		obs_property_set_modified_callback(p, lookahead_modified);
 
-	p = obs_properties_add_int(props, "lookahead_depth", obs_module_text("LookAheadDepth"), 0,
-				   31, 1);
-	obs_property_int_set_suffix(p, " frames");
-	obs_property_set_long_description(p, obs_module_text("LookAheadDepth.ToolTip"));
+		p = obs_properties_add_int(props, "lookahead_depth", obs_module_text("LookAheadDepth"), 1,
+					   31, 1);
+		obs_property_int_set_suffix(p, " frames");
+		obs_property_set_visible(p, false);
+		obs_property_set_long_description(p, obs_module_text("LookAheadDepth.ToolTip"));
 
-	p = obs_properties_add_list(props, "lookahead_level", obs_module_text("LookAheadLevel"),
-				    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	for (int level = NV_ENC_LOOKAHEAD_LEVEL_0; level <= NV_ENC_LOOKAHEAD_LEVEL_3 &&
-		     level <= caps->lookahead_level; level++) {
-		char key[32];
-		snprintf(key, sizeof(key), "LookAheadLevel.%d", level);
-		obs_property_list_add_int(p, obs_module_text(key), level);
+		p = obs_properties_add_list(props, "lookahead_level", obs_module_text("LookAheadLevel"),
+					    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(p, obs_module_text("LookAheadLevel.0"), NV_ENC_LOOKAHEAD_LEVEL_0);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_1)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.1"), NV_ENC_LOOKAHEAD_LEVEL_1);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_2)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.2"), NV_ENC_LOOKAHEAD_LEVEL_2);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_3)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.3"), NV_ENC_LOOKAHEAD_LEVEL_3);
+		obs_property_set_visible(p, false);
+		obs_property_set_long_description(p, obs_module_text("LookAheadLevel.ToolTip"));
 	}
-	obs_property_set_long_description(p, obs_module_text("LookAheadLevel.ToolTip"));
 
 	p = obs_properties_add_list(props, "aq_mode", obs_module_text("AQMode"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_INT);
@@ -291,6 +297,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	p = obs_properties_add_int(props, "aq_strength", obs_module_text("AQStrength"), 1, 15, 1);
 	obs_property_int_set_suffix(p, " / 15");
 	obs_property_set_long_description(p, obs_module_text("AQStrength.ToolTip"));
+	obs_property_set_visible(p, false);
 
 	if (caps->temporal_filter) {
 		p = obs_properties_add_bool(props, "temporal_filter", obs_module_text("TemporalFilter"));
