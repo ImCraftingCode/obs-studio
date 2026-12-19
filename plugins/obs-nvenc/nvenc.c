@@ -396,17 +396,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		break;
 	}
 
-	/* UHQ enables temporal filtering through its preset configuration. */
-	if (enc->props.temporal_filter || uhq_tuning) {
-		if (!nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
-			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
-			return false;
-		}
-		if (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay) {
-			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
-			return false;
-		}
-	}
 	/* -------------------------- */
 	/* rate control               */
 
@@ -440,17 +429,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	config->rcParams.multiPass = nv_multipass;
 	config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
-	if (enc->props.bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED) {
-		const int supported_ref_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE);
-		if ((supported_ref_modes & (int)enc->props.bframe_ref_mode) == 0) {
-			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
-			return false;
-		}
-		if (enc->props.bf == 0) {
-			NV_FAIL(obs_module_text("BFrameRefRequiresBFrames"));
-			return false;
-		}
-	}
 
 #ifdef NVENC_12_1_OR_LATER
 	if (enc->codec != CODEC_H264) {
@@ -482,23 +460,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	}
 #endif
 
-	if (enc->props.bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
-		const int frame_interval = config->frameIntervalP;
-		if (enc->codec != CODEC_AV1 || frame_interval < 1 ||
-		    (frame_interval & (frame_interval - 1)) != 0 ||
-		    (config->rcParams.enableLookahead &&
-		     config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
-		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
-		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
-		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
-			NV_FAIL(obs_module_text("HierarchicalBFrameSettingsConflict"));
-			return false;
-		}
-
-		/* The SDK requires adaptive I/B-frame decisions to be disabled in this mode. */
-		config->rcParams.disableIadapt = 1;
-		config->rcParams.disableBadapt = 1;
-	}
 
 	/* -------------------------- */
 	/* log settings	              */
@@ -545,6 +506,81 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	info("settings:\n%s", log.array);
 	dstr_free(&log);
 
+	return true;
+}
+
+static bool validate_codec_options(struct nvenc_data *enc)
+{
+	NV_ENC_BFRAME_REF_MODE bframe_ref_mode;
+	NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level;
+	NV_ENC_CONFIG *config = &enc->config;
+
+	switch (enc->codec) {
+	case CODEC_H264:
+		bframe_ref_mode = enc->config.encodeCodecConfig.h264Config.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.h264Config.tfLevel;
+		break;
+	case CODEC_HEVC:
+		bframe_ref_mode = enc->config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.hevcConfig.tfLevel;
+		break;
+	case CODEC_AV1:
+		bframe_ref_mode = enc->config.encodeCodecConfig.av1Config.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.av1Config.tfLevel;
+		break;
+	default:
+		return false;
+	}
+
+	if (bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED) {
+		if (bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_EACH &&
+		    bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_MIDDLE &&
+		    bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
+			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
+			return false;
+		}
+
+		const int supported_ref_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE);
+		if ((supported_ref_modes & (int)bframe_ref_mode) != (int)bframe_ref_mode) {
+			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
+			return false;
+		}
+		if (config->frameIntervalP <= 1) {
+			NV_FAIL(obs_module_text("BFrameRefRequiresBFrames"));
+			return false;
+		}
+	}
+
+	if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0) {
+		if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
+		    !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
+			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
+			return false;
+		}
+		if (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay) {
+			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
+			return false;
+		}
+	}
+
+	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
+		const int frame_interval = config->frameIntervalP;
+		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
+		    (frame_interval & (frame_interval - 1)) != 0 ||
+		    (enc->params.enablePTD != 1) ||
+		    (config->rcParams.enableLookahead &&
+		     (config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0 ||
+		      !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) ||
+		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
+		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
+		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameSettingsConflict"));
+			return false;
+		}
+	}
+
+	enc->props.bframe_ref_mode = bframe_ref_mode;
+	enc->props.temporal_filter = temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0;
 	return true;
 }
 
@@ -648,6 +684,8 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
@@ -769,6 +807,8 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
@@ -865,6 +905,8 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
