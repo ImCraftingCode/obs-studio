@@ -161,7 +161,8 @@ static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_
 {
 	UNUSED_PARAMETER(p);
 
-	const bool uhq = astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
 	static const char *const preset_managed_properties[] = {
 		"bf",
 		"bframe_ref_mode",
