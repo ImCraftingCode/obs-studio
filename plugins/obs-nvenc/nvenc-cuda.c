@@ -333,8 +333,6 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 	bs = &enc->bitstreams.array[enc->next_bitstream];
 	surf = &enc->surfaces.array[enc->next_bitstream];
 
-	deque_push_back(&enc->dts_list, &frame->pts, sizeof(frame->pts));
-
 	/* ------------------------------------ */
 	/* copy to CUDA surface                 */
 
