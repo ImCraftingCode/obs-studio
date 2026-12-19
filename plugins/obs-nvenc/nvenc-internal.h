@@ -64,7 +64,6 @@ struct nvenc_properties {
 	bool disable_scenecut;
 	bool repeat_headers;
 	bool force_cuda_tex;
-	bool uhq_tuning;
 
 	struct obs_options opts;
 	obs_data_t *data;
@@ -87,6 +86,7 @@ struct nvenc_data {
 	bool first_packet;
 	bool can_change_bitrate;
 	bool non_texture;
+	bool uhq_tuning;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;
