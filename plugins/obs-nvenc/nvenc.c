@@ -447,7 +447,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	config->rcParams.multiPass = nv_multipass;
 	config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
-
 #ifdef NVENC_12_1_OR_LATER
 	if (enc->codec != CODEC_H264) {
 		int required_engines = 0;
@@ -477,7 +476,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		}
 	}
 #endif
-
 
 	/* -------------------------- */
 	/* log settings	              */
@@ -1363,7 +1361,6 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
 			return false;
 		}
-
 
 		da_copy_array(enc->packet_data, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
 
