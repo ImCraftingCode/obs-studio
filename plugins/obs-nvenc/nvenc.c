@@ -82,10 +82,12 @@ static inline int nv_get_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
 		return 0;
 
 	NV_ENC_CAPS_PARAM param = {NV_ENC_CAPS_PARAM_VER};
-	int v;
+	int v = 0;
 
 	param.capsToQuery = cap;
-	nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &v);
+	if (NV_FAILED(nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &v)))
+		return 0;
+
 	return v;
 }
 
@@ -1103,6 +1105,34 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		struct nv_cuda_surface *surf = &enc->surfaces.array[cur_bs_idx];
 #endif
 
+		/* Retrieve the sequence header before locking the output buffer. */
+		if (enc->first_packet) {
+			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
+			uint8_t buf[NV_MAX_SEQ_HDR_LEN] = {0};
+			uint32_t size = 0;
+
+			payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+			payload.spsppsBuffer = buf;
+			payload.inBufferSize = sizeof(buf);
+			payload.outSPSPPSPayloadSize = &size;
+
+			if (NV_FAILED(nv.nvEncGetSequenceParams(s, &payload)))
+				return false;
+
+			if (!size || size > sizeof(buf)) {
+				error("Invalid sequence header size returned by NVENC: %u (maximum %zu)", size,
+				      sizeof(buf));
+				return false;
+			}
+
+			enc->header = bmemdup(buf, size);
+			if (!enc->header)
+				return false;
+
+			enc->header_size = size;
+			enc->first_packet = false;
+		}
+
 		/* ---------------- */
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
@@ -1111,22 +1141,6 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 
 		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
 			return false;
-		}
-
-		if (enc->first_packet) {
-			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
-			uint8_t buf[256];
-			uint32_t size = 0;
-
-			payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
-			payload.spsppsBuffer = buf;
-			payload.inBufferSize = sizeof(buf);
-			payload.outSPSPPSPayloadSize = &size;
-
-			nv.nvEncGetSequenceParams(s, &payload);
-			enc->header = bmemdup(buf, size);
-			enc->header_size = size;
-			enc->first_packet = false;
 		}
 
 		da_copy_array(enc->packet_data, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
