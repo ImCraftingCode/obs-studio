@@ -242,6 +242,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	IDXGIKeyedMutex *km;
 	struct nv_texture *nvtex;
 	struct nv_bitstream *bs;
+	HRESULT hr;
 
 	if (texture->handle == GS_INVALID_HANDLE) {
 		error("Encode failed: bad texture handle");
@@ -263,11 +264,27 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	hr = km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	if (hr != S_OK) {
+		if (hr == WAIT_ABANDONED) {
+			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
+		} else if (hr == WAIT_TIMEOUT) {
+			error("AcquireSync timed out while waiting for the shared-texture mutex.");
+		} else {
+			error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
+		}
+		*next_key = lock_key;
+		return false;
+	}
 
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 
-	km->lpVtbl->ReleaseSync(km, *next_key);
+	hr = km->lpVtbl->ReleaseSync(km, *next_key);
+	if (hr != S_OK) {
+		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
+		      (unsigned long)hr);
+		return false;
+	}
 
 	/* ------------------------------------ */
 	/* map output tex so nvenc can use it   */
