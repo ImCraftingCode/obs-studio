@@ -82,6 +82,7 @@ bool nv_failed2(obs_encoder_t *encoder, void *session, NVENCSTATUS err, const ch
 
 struct encoder_caps *get_encoder_caps(enum codec_type codec);
 int num_encoder_devices(void);
+int encoder_cuda_device_index(int encoder_device_index);
 bool is_codec_supported(enum codec_type codec);
 bool has_broken_split_encoding(void);
 
