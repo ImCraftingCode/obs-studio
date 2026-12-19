@@ -394,7 +394,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 								  NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY,
 								  &preset_config);
 
-		bool uhq_supported = res == NV_ENC_SUCCESS;
+		bool uhq_supported = res == NV_ENC_SUCCESS && codec_name != "h264";
 		if (uhq_supported) {
 			const NV_ENC_CONFIG &config = preset_config.presetCfg;
 			NV_ENC_BFRAME_REF_MODE bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
