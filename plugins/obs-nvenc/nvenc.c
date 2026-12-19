@@ -268,7 +268,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	if (lossless) {
 		nv_tuning = NV_ENC_TUNING_INFO_LOSSLESS;
 		nv_multipass = NV_ENC_MULTI_PASS_DISABLED;
-		enc->props.adaptive_quantization = false;
+		enc->props.aq_mode = NVENC_AQ_DISABLED;
+		enc->props.lookahead = false;
+		enc->props.temporal_filter = false;
+		enc->props.bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
 		enc->props.cqp = 0;
 		enc->props.rate_control = "Lossless";
 	}
