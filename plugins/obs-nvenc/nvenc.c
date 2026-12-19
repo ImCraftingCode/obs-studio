@@ -487,15 +487,12 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\twidth:        %d\n", enc->cx);
 	dstr_catf(&log, "\theight:       %d\n", enc->cy);
 	dstr_catf(&log, "\tb-frames:     %ld\n", enc->props.bf);
-	dstr_catf(&log, "\tb-ref-mode:   %ld\n", enc->props.bframe_ref_mode);
 	dstr_catf(&log, "\tlookahead:    %s (%d frames, level %d)\n", lookahead ? "true" : "false",
 		  config->rcParams.lookaheadDepth,
 		  (int)config->rcParams.lookaheadLevel);
 	dstr_catf(&log, "\taq:           %s\n",
 		  enc->props.aq_mode == NVENC_AQ_SPATIAL ? "spatial" :
 		  (enc->props.aq_mode == NVENC_AQ_TEMPORAL ? "temporal" : "disabled"));
-	dstr_catf(&log, "\ttemporal filter: %s\n",
-		  enc->props.temporal_filter || uhq_tuning ? "enabled" : "disabled");
 
 	if (enc->props.split_encode) {
 		dstr_catf(&log, "\tsplit encode: %ld\n", enc->props.split_encode);
@@ -587,6 +584,13 @@ static bool validate_codec_options(struct nvenc_data *enc)
 
 	enc->props.bframe_ref_mode = bframe_ref_mode;
 	enc->props.temporal_filter = temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+
+	info("final codec options:\n"
+	     "\tb-frame reference mode: %d\n"
+	     "\ttemporal filter: %s (level %d)",
+	     (int)bframe_ref_mode,
+	     enc->props.temporal_filter ? "enabled" : "disabled",
+	     (int)temporal_filter_level);
 	return true;
 }
 
