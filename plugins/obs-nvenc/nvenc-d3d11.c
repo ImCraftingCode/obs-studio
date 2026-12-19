@@ -58,29 +58,37 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	hr = obs_device->lpVtbl->QueryInterface(obs_device, &IID_IDXGIDevice, (void **)&dxgi_device);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && dxgi_device)
 		hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+	else if (SUCCEEDED(hr))
+		hr = E_NOINTERFACE;
 
 	if (dxgi_device)
 		dxgi_device->lpVtbl->Release(dxgi_device);
 	obs_leave_graphics();
 
-	if (FAILED(hr)) {
+	if (FAILED(hr) || !adapter) {
 		if (adapter)
 			adapter->lpVtbl->Release(adapter);
-		error_hr("Failed to retrieve the OBS rendering adapter");
+		if (FAILED(hr))
+			error_hr("Failed to retrieve the OBS rendering adapter");
+		else
+			error("OBS rendering adapter query returned no adapter");
 		return false;
 	}
 
 	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
 			   &context);
 	adapter->lpVtbl->Release(adapter);
-	if (FAILED(hr)) {
+	if (FAILED(hr) || !device || !context) {
 		if (context)
 			context->lpVtbl->Release(context);
 		if (device)
 			device->lpVtbl->Release(device);
-		error_hr("D3D11CreateDevice failed");
+		if (FAILED(hr))
+			error_hr("D3D11CreateDevice failed");
+		else
+			error("D3D11CreateDevice returned incomplete device interfaces");
 		return false;
 	}
 
