@@ -313,7 +313,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	}
 
 	if (num_encoder_devices() > 1) {
-		obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices(), 1);
+		obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices() - 1, 1);
 	}
 
 	if (caps->bframes > 0) {
