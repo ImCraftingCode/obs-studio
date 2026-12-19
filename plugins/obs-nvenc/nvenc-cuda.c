@@ -222,14 +222,16 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 
 void cuda_free_surfaces(struct nvenc_data *enc)
 {
-	if (!enc->cu_ctx)
+	if (!enc->cu_ctx || !enc->surfaces.num)
 		return;
 
-	cu->cuCtxPushCurrent(enc->cu_ctx);
-	for (size_t i = 0; i < enc->surfaces.num; i++) {
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return;
+
+	for (size_t i = 0; i < enc->surfaces.num; i++)
 		cuda_surface_free(enc, &enc->surfaces.array[i]);
-	}
-	cu->cuCtxPopCurrent(NULL);
+
+	cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent");
 }
 
 /* ------------------------------------------------------------------------- */
