@@ -2112,6 +2112,8 @@ static bool nvenc_iterative_pack_hidden_frames(struct nvenc_data *enc,
 			return false;
 		}
 
+		show_frame->best_packet.dts = nvenc_iterative_packed_packet_dts(
+			show_frame->best_packet.dts, hidden->committed_dts, true);
 		bfree(hidden->best_packet.data);
 		hidden->best_packet.data = NULL;
 		hidden->best_packet.size = 0;

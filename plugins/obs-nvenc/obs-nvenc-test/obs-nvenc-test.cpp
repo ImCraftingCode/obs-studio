@@ -798,6 +798,13 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
 		return false;
 
+	/* A packed AV1 hidden frame carries the earlier decode timestamp; a
+	 * skipped hidden frame has no bitstream and must not change the show DTS. */
+	if (nvenc_iterative_packed_packet_dts(20, 18, true) != 18 ||
+	    nvenc_iterative_packed_packet_dts(20, 18, false) != 20 ||
+	    nvenc_iterative_packed_packet_dts(18, 20, true) != 18)
+		return false;
+
 	/* AV1 overlay decode timestamp follows the most recently committed DTS. */
 	int64_t overlay_dts = 0;
 	if (!nvenc_iterative_overlay_dts(100, 2, &overlay_dts) || overlay_dts != 102 ||

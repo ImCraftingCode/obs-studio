@@ -112,6 +112,12 @@ static inline bool nvenc_iterative_overlay_dts(int64_t last_dts, uint64_t durati
 	return true;
 }
 
+static inline int64_t nvenc_iterative_packed_packet_dts(int64_t show_frame_dts, int64_t hidden_frame_dts,
+							 bool hidden_bitstream_present)
+{
+	return hidden_bitstream_present && hidden_frame_dts < show_frame_dts ? hidden_frame_dts : show_frame_dts;
+}
+
 static inline bool nvenc_iterative_overlay_targets_frame(bool needs_overlay, bool state_restored,
 						     bool overlay_pending, bool hidden_packed,
 						     uint32_t target_frame_idx, uint32_t show_frame_idx)
