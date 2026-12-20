@@ -1,4 +1,5 @@
 #include "nvenc-internal.h"
+#include "nvenc-capability-helpers.h"
 
 #include <errno.h>
 #include <stdlib.h>
