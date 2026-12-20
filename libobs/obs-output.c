@@ -2333,7 +2333,7 @@ static void default_raw_video_callback(void *param, struct video_data *frame)
 	if (video_pause_check(&output->pause, frame->timestamp))
 		return;
 
-	if (data_active(output))
+	if (data_active(output) && !os_atomic_load_bool(&output->draining))
 		output->info.raw_video(output->context.data, frame);
 	output->total_frames++;
 }
@@ -2385,7 +2385,7 @@ static void default_raw_audio_callback(void *param, size_t mix_idx, struct audio
 	struct audio_data out;
 	size_t frame_size_bytes;
 
-	if (!data_active(output))
+	if (!data_active(output) || os_atomic_load_bool(&output->draining))
 		return;
 
 	/* -------------- */
@@ -2871,6 +2871,9 @@ static void *end_data_capture_thread(void *data)
 			stop_video_encoders(output, encoded_callback);
 		if (has_audio)
 			stop_audio_encoders(output, encoded_callback);
+		/* Drain complete; now stop delivering packets. */
+		os_atomic_set_bool(&output->data_active, false);
+		os_atomic_set_bool(&output->draining, false);
 	} else {
 		if (has_video)
 			stop_raw_video(output->video, default_raw_video_callback, output);
@@ -2899,7 +2902,7 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 	if (!obs_output_valid(output, "obs_output_end_data_capture"))
 		return;
 
-	if (!active(output) || !data_active(output)) {
+	if (!active(output) || !data_active(output) || os_atomic_load_bool(&output->draining)) {
 		if (signal) {
 			signal_stop(output);
 			output->stop_code = OBS_OUTPUT_SUCCESS;
@@ -2919,7 +2922,9 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		}
 	}
 
-	os_atomic_set_bool(&output->data_active, false);
+	/* Keep data_active true until the encoder drain finishes so flush
+	 * packets are still delivered. New input is rejected via draining. */
+	os_atomic_set_bool(&output->draining, true);
 
 	if (flag_video(output))
 		log_frame_info(output);

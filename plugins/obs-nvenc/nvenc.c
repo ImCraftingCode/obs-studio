@@ -2174,16 +2174,24 @@ static bool nvenc_iterative_bframes_are_references(const struct nvenc_data *enc)
 	if (!enc)
 		return false;
 
+	NV_ENC_BFRAME_REF_MODE mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
 	switch (enc->codec) {
 	case CODEC_H264:
-		return enc->config.encodeCodecConfig.h264Config.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+		mode = enc->config.encodeCodecConfig.h264Config.useBFramesAsRef;
+		break;
 	case CODEC_HEVC:
-		return enc->config.encodeCodecConfig.hevcConfig.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+		mode = enc->config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+		break;
 	case CODEC_AV1:
-		return enc->config.encodeCodecConfig.av1Config.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+		mode = enc->config.encodeCodecConfig.av1Config.useBFramesAsRef;
+		break;
 	}
 
-	return false;
+	/* Only EACH guarantees every B-frame is a reference. MIDDLE and
+	 * HIERARCHICAL use only a subset; without per-picture ref status
+	 * from the lock, treat those as disposable to avoid over-promoting
+	 * leaf frames. */
+	return mode == NV_ENC_BFRAME_REF_MODE_EACH;
 }
 
 static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_PIC_TYPE picture_type)
@@ -2300,6 +2308,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 
 	struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[output_index];
 	if (!cuda_map_recon_surface(enc, recon)) {
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
 		error("Failed to map reconstructed-frame surface %zu for frame %u.", output_index, frame->frame_idx);
@@ -2339,6 +2348,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 
 	if (!add_roi(enc, &params) || !params.qpDeltaMap || !params.qpDeltaMapSize) {
 		cuda_unmap_recon_surface(enc, recon);
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
 		error("Failed to allocate the iterative NVENC QP delta map.");
@@ -2348,6 +2358,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	int8_t *candidate_map = bmalloc(params.qpDeltaMapSize);
 	if (!candidate_map) {
 		cuda_unmap_recon_surface(enc, recon);
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
 		error("Failed to allocate QP delta map for iterative frame %u.", frame->frame_idx);
@@ -2370,6 +2381,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	const uint32_t candidate_index = frame->candidate_submitted;
 	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 		cuda_unmap_recon_surface(enc, recon);
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
 		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(iterative candidate)");
