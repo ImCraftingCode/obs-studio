@@ -1504,9 +1504,11 @@ static void nvenc_destroy(void *data)
 		bool received_packet = false;
 		do {
 			const bool flush_succeeded = nvenc_flush(enc, &discarded_packet, &received_packet);
-			bfree(discarded_packet.data);
-			discarded_packet.data = NULL;
-			discarded_packet.size = 0;
+			/*
+			 * nvenc_flush() transfers the current_packet view to the caller.
+			 * current_packet remains the owner and is released by the next
+			 * nvenc_take_packet() or by the common teardown path below.
+			 */
 			if (!flush_succeeded) {
 				force_session_teardown = true;
 				error("Failed to drain iterative NVENC output during encoder destruction.");
