@@ -83,8 +83,6 @@ struct nvenc_packet {
 	int priority;
 };
 
-#define NVENC_ITERATIVE_MAX_CANDIDATES 32
-
 struct nvenc_iterative_frame {
 	size_t input_surface_idx;
 	uint32_t frame_idx;

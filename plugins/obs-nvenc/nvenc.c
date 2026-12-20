@@ -1941,7 +1941,7 @@ static struct nvenc_iterative_frame *nvenc_iterative_find_frame(struct nvenc_dat
 {
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
-		if (frame && frame->frame_idx == frame_idx)
+		if (frame && nvenc_iterative_frame_idx_matches(frame->frame_idx, frame_idx))
 			return frame;
 	}
 
@@ -2069,13 +2069,10 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
 	if (!enc->iterative_reconfigure_pending)
 		return true;
 
-	if (enc->buffers_queued || enc->iterative_ready_outputs || enc->iterative_deferred_count)
+	if (!nvenc_iterative_reconfigure_safe(enc->iterative_state_slots, enc->iterative_state_buffer_count,
+					      (uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
+					      enc->iterative_deferred_count))
 		return true;
-
-	for (uint32_t i = 0; i < enc->iterative_state_buffer_count; i++) {
-		if (enc->iterative_state_slots[i])
-			return true;
-	}
 
 	return nvenc_apply_reconfigure(enc);
 }
@@ -2234,7 +2231,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 		frame->deferred = true;
 		enc->iterative_deferred_count++;
 	} else {
-		enc->iterative_ready_outputs++;
+		enc->iterative_ready_outputs += nvenc_iterative_outputs_ready_after_encode(true);
 	}
 
 	return true;
@@ -2242,12 +2239,24 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 
 static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
 {
-	if (!enc || !frame || frame->state_restored ||
-	    !frame->best_measurement.valid || !frame->best_packet.data)
+	if (!enc || !frame || frame->state_restored || !frame->candidate_submitted ||
+	    frame->candidate_completed != frame->candidate_submitted)
 		return false;
 
+	/*
+	 * A rate-control SKIPPED result has no packet and no selectable quality
+	 * measurement. If every candidate was skipped, restore the final candidate
+	 * state and emit no packet rather than treating an empty output as a valid
+	 * zero-byte quality winner.
+	 */
+	const bool have_selected_packet = frame->best_measurement.valid && frame->best_packet.data &&
+					  frame->best_packet.size;
+	const uint32_t selected_state_idx = have_selected_packet
+						? frame->best_measurement.state_buffer_idx
+						: frame->candidate_state_idx[frame->candidate_submitted - 1];
+
 	NV_ENC_RESTORE_ENCODER_STATE_PARAMS restore = {NV_ENC_RESTORE_ENCODER_STATE_PARAMS_VER};
-	restore.bufferIdx = frame->best_measurement.state_buffer_idx;
+	restore.bufferIdx = selected_state_idx;
 	restore.state = NV_ENC_STATE_RESTORE_FULL;
 
 	NVENCSTATUS status = nv.nvEncRestoreEncoderState(enc->session, &restore);
@@ -2311,14 +2320,15 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	 * the deferred B-frames. Its overlay is a later output in decode order
 	 * and is emitted as a separate packet when NVENC returns that buffer.
 	 */
-	nvenc_iterative_queue_packet(enc, &frame->best_packet);
+	if (have_selected_packet)
+		nvenc_iterative_queue_packet(enc, &frame->best_packet);
 	if (!frame->overlay_pending && !nvenc_iterative_remove_frame(enc, frame))
 		return false;
 
 	/* PTD releases one previously deferred frame per state restore. If no
 	 * deferred frame remains, an AV1 overlay may be the next output instead. */
-	if (enc->iterative_deferred_count || nvenc_iterative_has_overlay_pending(enc))
-		enc->iterative_ready_outputs++;
+	enc->iterative_ready_outputs += nvenc_iterative_outputs_ready_after_restore(
+		enc->iterative_deferred_count != 0, nvenc_iterative_has_overlay_pending(enc));
 
 	return true;
 }
@@ -2392,7 +2402,12 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			 * display timestamp of the frame it makes visible.
 			 */
 			output.pts = frame->pts;
-			output.dts = enc->iterative_last_dts + (int64_t)(frame->duration ? frame->duration : 1);
+			if (!nvenc_iterative_overlay_dts(enc->iterative_last_dts,
+						 frame->duration ? frame->duration : 1, &output.dts)) {
+				bfree(output.data);
+				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
+				return false;
+			}
 			nvenc_iterative_queue_packet(enc, &output);
 			frame->overlay_pending = false;
 			if (!nvenc_iterative_remove_frame(enc, frame))
@@ -2407,20 +2422,24 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			return false;
 		}
 
-		if (lock.outputTimeStamp != (uint64_t)frame->pts || !output.data || !output.size) {
+		const bool skipped_output = lock.pictureType == NV_ENC_PIC_TYPE_SKIPPED &&
+					     (!output.data || !output.size);
+		if (lock.outputTimeStamp != (uint64_t)frame->pts ||
+		    ((!output.data || !output.size) && !skipped_output)) {
 			bfree(output.data);
 			error("NVENC returned invalid iterative output metadata for display frame %u.", frame->frame_idx);
 			return false;
 		}
 
 		const uint32_t candidate_index = frame->candidate_completed;
-		if (candidate_index == 0 && enc->codec == CODEC_AV1) {
+		if (candidate_index == 0 && enc->codec == CODEC_AV1 && !skipped_output) {
 			/* A non-displayable reference is identified by its display index
 			 * overtaking an older input that PTD deferred. Determine it from
 			 * actual frame association rather than the configured B-frame count. */
 			for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 				const struct nvenc_iterative_frame *older = enc->iterative_frames.array[i];
-				if (older && older != frame && older->deferred && older->frame_idx < frame->frame_idx) {
+				if (older && older != frame &&
+				    nvenc_iterative_is_av1_non_displayable(frame->frame_idx, older->frame_idx, older->deferred)) {
 					frame->needs_overlay = true;
 					break;
 				}
@@ -2468,23 +2487,31 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			return false;
 		}
 
-		if (!cuda_unmap_recon_surface(enc, recon) ||
-		    !cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
+		double psnr = 0.0;
+		if (!cuda_unmap_recon_surface(enc, recon)) {
 			bfree(output.data);
 			bfree(reconstructed);
-			error("Failed to read reconstructed luma for display frame %u.", frame->frame_idx);
+			error("Failed to unmap reconstructed luma for display frame %u.", frame->frame_idx);
 			return false;
 		}
+		if (!skipped_output) {
+			if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
+				bfree(output.data);
+				bfree(reconstructed);
+				error("Failed to read reconstructed luma for display frame %u.", frame->frame_idx);
+				return false;
+			}
 
-		struct encoder_frame source = {0};
-		source.data[0] = frame->source_luma;
-		source.linesize[0] = frame->source_luma_pitch;
-		source.pts = frame->pts;
-		const double psnr = nvenc_measure_luma_psnr(&source, reconstructed, reconstructed_pitch,
-						   enc->cx, enc->cy, ten_bit);
+			struct encoder_frame source = {0};
+			source.data[0] = frame->source_luma;
+			source.linesize[0] = frame->source_luma_pitch;
+			source.pts = frame->pts;
+			psnr = nvenc_measure_luma_psnr(&source, reconstructed, reconstructed_pitch,
+						       enc->cx, enc->cy, ten_bit);
+		}
 		bfree(reconstructed);
 
-		if (psnr < 0.0) {
+		if (!skipped_output && psnr < 0.0) {
 			bfree(output.data);
 			error("Unable to calculate luma PSNR for display frame %u candidate %u.",
 			      frame->frame_idx, candidate_index);
@@ -2552,7 +2579,10 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			if (*received_packet)
 				return true;
 		} else {
-			frame->frame_idx = enc->iterative_frame_idx++;
+			if (!nvenc_iterative_take_frame_index(&enc->iterative_frame_idx, &frame->frame_idx)) {
+				error("NVENC iterative frame index exhausted; refusing to wrap the monotonic frame index.");
+				return false;
+			}
 
 			if (!nvenc_iterative_submit_candidate(enc, frame))
 				return false;
@@ -2597,7 +2627,8 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 		}
 		/* EOS drains the lookahead queue. Replace (do not add to) the
 		 * pre-EOS ready count so repeated flush callbacks cannot double count. */
-		enc->iterative_lookahead_ready_count = ready_frames;
+		enc->iterative_lookahead_ready_count =
+			nvenc_iterative_ready_frames_after_lookahead_eos(ready_frames);
 #else
 		NV_FAIL("External lookahead requires NVENC SDK 12.1 or later.");
 		return false;

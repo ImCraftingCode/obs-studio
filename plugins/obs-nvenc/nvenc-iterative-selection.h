@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <math.h>
 
+#ifndef NVENC_ITERATIVE_MAX_CANDIDATES
+#define NVENC_ITERATIVE_MAX_CANDIDATES 32
+#endif
+
 /*
  * Pure candidate-quality policy shared by the NVENC implementation and the
  * hardware-independent logic checks in obs-nvenc-test.
