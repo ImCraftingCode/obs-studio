@@ -133,6 +133,57 @@ static inline uint32_t nvenc_iterative_ready_frames_after_lookahead_eos(uint32_t
 	return unsubmitted_frames;
 }
 
+/* EOS markers are terminal events: record the attempt before calling NVENC so
+ * a failed flush or encoder teardown can never submit the same marker again. */
+static inline bool nvenc_iterative_mark_eos_submitted(bool *eos_submitted)
+{
+	if (!eos_submitted || *eos_submitted)
+		return false;
+
+	*eos_submitted = true;
+	return true;
+}
+
+static inline bool nvenc_iterative_eos_status_supported(int status, int success_status,
+							int need_more_input_status)
+{
+	return status == success_status || status == need_more_input_status;
+}
+
+/* EOS can release one deferred PTD output or one pending AV1 overlay. */
+static inline uint32_t nvenc_iterative_outputs_ready_after_eos(uint32_t deferred_frames,
+							       bool overlay_pending)
+{
+	return deferred_frames || overlay_pending ? 1U : 0U;
+}
+
+/* NEED_MORE_INPUT after the final encode EOS is only recoverable when the
+ * iterative state machine has a known output/restore operation to perform. */
+static inline bool nvenc_iterative_eos_can_progress(uint32_t ready_outputs, uint32_t deferred_frames,
+						    bool overlay_pending)
+{
+	return ready_outputs || deferred_frames || overlay_pending;
+}
+
+/* OBS treats received_packet == false as the end of its flush loop. */
+static inline bool nvenc_iterative_flush_is_drained(uint32_t queued_buffers, uint32_t ready_outputs,
+						    uint32_t deferred_frames, uint32_t lookahead_ready_frames,
+						    size_t retained_frames, size_t pending_packets, const bool *state_slots,
+						    uint32_t state_slot_count, bool overlay_pending)
+{
+	if (queued_buffers || ready_outputs || deferred_frames || lookahead_ready_frames || retained_frames ||
+	    pending_packets || !state_slots || !state_slot_count ||
+	    state_slot_count > NVENC_ITERATIVE_MAX_CANDIDATES || overlay_pending)
+		return false;
+
+	for (uint32_t i = 0; i < state_slot_count; i++) {
+		if (state_slots[i])
+			return false;
+	}
+
+	return true;
+}
+
 static inline bool nvenc_iterative_initial_decode_dts(int64_t pts, bool av1, uint32_t bframes,
 						    uint64_t duration, int64_t *dts)
 {

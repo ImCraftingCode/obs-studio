@@ -995,6 +995,59 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 
+	/* Both external-lookahead and encode EOS markers are submitted once only. */
+	bool lookahead_eos_submitted = false;
+	bool encode_eos_submitted = false;
+	if (!nvenc_iterative_mark_eos_submitted(&lookahead_eos_submitted) ||
+	    nvenc_iterative_mark_eos_submitted(&lookahead_eos_submitted) ||
+	    !nvenc_iterative_mark_eos_submitted(&encode_eos_submitted) ||
+	    nvenc_iterative_mark_eos_submitted(&encode_eos_submitted) ||
+	    nvenc_iterative_mark_eos_submitted(NULL))
+		return false;
+
+	/* The two documented non-fatal EOS statuses are distinct from all errors. */
+	if (!nvenc_iterative_eos_status_supported(0, 0, 1) ||
+	    !nvenc_iterative_eos_status_supported(1, 0, 1) ||
+	    nvenc_iterative_eos_status_supported(2, 0, 1))
+		return false;
+
+	/* A single EOS can start draining deferred PTD/AV1 output, but it cannot
+	 * manufacture progress when no ready, deferred or overlay output exists. */
+	if (nvenc_iterative_outputs_ready_after_eos(0, false) != 0 ||
+	    nvenc_iterative_outputs_ready_after_eos(1, false) != 1 ||
+	    nvenc_iterative_outputs_ready_after_eos(0, true) != 1 ||
+	    nvenc_iterative_outputs_ready_after_eos(3, true) != 1 ||
+	    nvenc_iterative_eos_can_progress(0, 0, false) ||
+	    !nvenc_iterative_eos_can_progress(1, 0, false) ||
+	    !nvenc_iterative_eos_can_progress(0, 1, false) ||
+	    !nvenc_iterative_eos_can_progress(0, 0, true))
+		return false;
+
+	/* A stream shorter than external lookahead still releases every retained
+	 * input after its one lookahead EOS; includes the one-frame case. */
+	if (nvenc_iterative_ready_frames_after_lookahead_eos(0) != 0 ||
+	    nvenc_iterative_ready_frames_after_lookahead_eos(1) != 1 ||
+	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
+		return false;
+
+	/* OBS may only stop its flush loop when every iterative output and owner is
+	 * drained, including state slots, AV1 overlays and queued OBS packets. */
+	bool empty_state_slots[3] = {false, false, false};
+	if (!nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(1, 0, 0, 0, 0, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 1, 0, 0, 0, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 1, 0, 0, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 1, 0, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 1, 0, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 1, empty_state_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 0, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, NULL, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, true))
+		return false;
+	empty_state_slots[1] = true;
+	if (nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, false))
+		return false;
+
 	/* Only encoder-submitted frames block a rate change; frames retained solely
 	 * by external lookahead may be encoded with the new rate-control config. */
 	bool safe_slots[3] = {false, false, false};
