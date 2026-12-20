@@ -384,8 +384,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("IterativeUnsupported"));
 			return false;
 		}
-		if ((uint64_t)enc->iterative_max_iterations + (uint64_t)enc->props.bf >
-		    (uint64_t)enc->iterative_state_buffer_count) {
+		if (enc->props.bf < 0 ||
+		    (uint64_t)enc->iterative_max_iterations + (uint64_t)enc->props.bf >
+			    (uint64_t)enc->iterative_state_buffer_count) {
 			NV_FAIL(obs_module_text("IterativeStateBuffersInsufficient"));
 			return false;
 		}
@@ -1458,7 +1459,6 @@ static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_s
 static void nvenc_destroy(void *data)
 {
 	struct nvenc_data *enc = data;
-	bool iterative_drain_succeeded = true;
 
 	/* The normal OBS stop path invokes flush before destroy. Also drain here
 	 * so initialization/runtime error paths cannot abandon frames retained
@@ -1470,7 +1470,6 @@ static void nvenc_destroy(void *data)
 		bool received_packet = false;
 		do {
 			if (!nvenc_flush(enc, &discarded_packet, &received_packet)) {
-				iterative_drain_succeeded = false;
 				error("Failed to drain iterative NVENC output during encoder destruction.");
 				break;
 			}
@@ -2549,11 +2548,15 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 			return false;
 		}
 		enc->iterative_lookahead_eos_sent = true;
+		uint32_t ready_frames = 0;
 		for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 			struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
 			if (frame && !frame->encode_submitted && !frame->state_restored)
-				enc->iterative_lookahead_ready_count++;
+				ready_frames++;
 		}
+		/* EOS drains the lookahead queue. Replace (do not add to) the
+		 * pre-EOS ready count so repeated flush callbacks cannot double count. */
+		enc->iterative_lookahead_ready_count = ready_frames;
 #else
 		NV_FAIL("External lookahead requires NVENC SDK 12.1 or later.");
 		return false;
