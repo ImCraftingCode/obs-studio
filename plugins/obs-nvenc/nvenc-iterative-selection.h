@@ -10,6 +10,10 @@
 #define NVENC_ITERATIVE_MAX_CANDIDATES 32
 #endif
 
+#ifndef NVENC_ITERATIVE_MAX_RING_SLOTS
+#define NVENC_ITERATIVE_MAX_RING_SLOTS 64
+#endif
+
 /*
  * Pure candidate-quality policy shared by the NVENC implementation and the
  * hardware-independent logic checks in obs-nvenc-test.
@@ -19,6 +23,19 @@
  * State-buffer ownership is session-wide, not per-frame. Candidate states
  * remain occupied until a selected state is restored for that source frame.
  */
+static inline bool nvenc_iterative_slots_clear(const bool *slots, uint32_t slot_count, uint32_t max_slot_count)
+{
+	if (!slots || !slot_count || slot_count > max_slot_count)
+		return false;
+
+	for (uint32_t i = 0; i < slot_count; i++) {
+		if (slots[i])
+			return false;
+	}
+
+	return true;
+}
+
 static inline bool nvenc_iterative_state_slot_acquire(bool slots[NVENC_ITERATIVE_MAX_CANDIDATES],
 						      uint32_t slot_count, uint32_t *slot_index)
 {
@@ -166,19 +183,13 @@ static inline uint32_t nvenc_iterative_outputs_ready_after_eos(uint32_t deferred
 static inline bool nvenc_iterative_flush_is_drained(uint32_t queued_buffers, uint32_t ready_outputs,
 						    uint32_t deferred_frames, uint32_t lookahead_ready_frames,
 						    size_t retained_frames, size_t pending_packets, const bool *state_slots,
-						    uint32_t state_slot_count, bool overlay_pending)
+						    uint32_t state_slot_count, const bool *ring_slots,
+						    uint32_t ring_slot_count, bool overlay_pending)
 {
-	if (queued_buffers || ready_outputs || deferred_frames || lookahead_ready_frames || retained_frames ||
-	    pending_packets || !state_slots || !state_slot_count ||
-	    state_slot_count > NVENC_ITERATIVE_MAX_CANDIDATES || overlay_pending)
-		return false;
-
-	for (uint32_t i = 0; i < state_slot_count; i++) {
-		if (state_slots[i])
-			return false;
-	}
-
-	return true;
+	return !queued_buffers && !ready_outputs && !deferred_frames && !lookahead_ready_frames &&
+	       !retained_frames && !pending_packets && !overlay_pending &&
+	       nvenc_iterative_slots_clear(state_slots, state_slot_count, NVENC_ITERATIVE_MAX_CANDIDATES) &&
+	       nvenc_iterative_slots_clear(ring_slots, ring_slot_count, NVENC_ITERATIVE_MAX_RING_SLOTS);
 }
 
 static inline bool nvenc_iterative_initial_decode_dts(int64_t pts, bool av1, uint32_t bframes,

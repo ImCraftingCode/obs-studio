@@ -1036,19 +1036,26 @@ static bool iterative_selection_logic_tests()
 	/* OBS may only stop its flush loop when every iterative output and owner is
 	 * drained, including state slots, AV1 overlays and queued OBS packets. */
 	bool empty_state_slots[3] = {false, false, false};
-	if (!nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(1, 0, 0, 0, 0, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 1, 0, 0, 0, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 1, 0, 0, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 1, 0, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 1, 0, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 1, empty_state_slots, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 0, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, NULL, 3, false) ||
-	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, true))
+	bool empty_ring_slots[3] = {false, false, false};
+	if (!nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(1, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 1, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 1, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 1, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 1, 0, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 1, empty_state_slots, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 0, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, NULL, 3, empty_ring_slots, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, NULL, 3, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 0, false) ||
+	    nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, true))
 		return false;
 	empty_state_slots[1] = true;
-	if (nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, false))
+	if (nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false))
+		return false;
+	empty_state_slots[1] = false;
+	empty_ring_slots[2] = true;
+	if (nvenc_iterative_flush_is_drained(0, 0, 0, 0, 0, 0, empty_state_slots, 3, empty_ring_slots, 3, false))
 		return false;
 
 	/* Only encoder-submitted frames block a rate change; frames retained solely

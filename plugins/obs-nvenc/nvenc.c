@@ -2842,6 +2842,22 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 	return true;
 }
 
+static bool nvenc_iterative_surfaces_released(const struct nvenc_data *enc)
+{
+	for (size_t i = 0; i < enc->surfaces.num; i++) {
+		const struct nv_cuda_surface *surface = &enc->surfaces.array[i];
+		if (surface->mapped_res || surface->iterative_busy)
+			return false;
+	}
+
+	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
+		if (enc->recon_surfaces.array[i].mapped_res)
+			return false;
+	}
+
+	return true;
+}
+
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet)
 {
@@ -2897,11 +2913,14 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 
 		/*
-		 * SDK 13.1 specifies one encode EOS after every frame released by
-		 * external lookahead has been submitted. NEED_MORE_INPUT is not a
-		 * request to repeat EOS: the API requires further real input, while
-		 * iterative PTD can progress only through its documented restore path.
-		 * Keep the marker one-shot even when the API reports an error.
+		 * SDK 13.1 §8.22 prescribes one final encode EOS after all frames
+		 * released by external lookahead have been submitted. §5.1 permits EOS
+		 * notifications multiple times per session, but the pinned 13.1.15
+		 * header says NEED_MORE_INPUT requires the next input frame before
+		 * synchronous output can be locked. An EOS-only retry supplies no
+		 * picture; iterative PTD's deferred frames progress through restore.
+		 * This is the final source-stream EOS, so never mark NEED_MORE_INPUT
+		 * as success or use another EOS in place of a missing input frame.
 		 */
 		if (!nvenc_iterative_mark_eos_submitted(&enc->iterative_eos_submitted)) {
 			error("Iterative NVENC encode EOS marker was already submitted.");
@@ -2941,11 +2960,13 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	}
 
 	if (enc->eos_sent &&
-	    !nvenc_iterative_flush_is_drained((uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
-					      enc->iterative_deferred_count, enc->iterative_lookahead_ready_count,
-					      enc->iterative_frames.num, enc->packets.num, enc->iterative_state_slots,
-					      enc->iterative_state_buffer_count, nvenc_iterative_has_overlay_pending(enc))) {
-		error("NVENC iterative EOS was submitted but the encoder still owns queued output, retained frames, overlays or state slots.");
+	    (!nvenc_iterative_flush_is_drained((uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
+					       enc->iterative_deferred_count, enc->iterative_lookahead_ready_count,
+					       enc->iterative_frames.num, enc->packets.num, enc->iterative_state_slots,
+					       enc->iterative_state_buffer_count, enc->iterative_ring_in_use,
+					       enc->buf_count, nvenc_iterative_has_overlay_pending(enc)) ||
+	     !nvenc_iterative_surfaces_released(enc))) {
+		error("NVENC iterative EOS was submitted but the encoder still owns queued output, retained frames, mapped surfaces, ring slots, overlays or state slots.");
 		return false;
 	}
 
