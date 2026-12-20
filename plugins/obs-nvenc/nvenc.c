@@ -323,11 +323,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->uhq_tuning = false;
 #endif
 
-	if (enc->iterative_enabled && enc->uhq_tuning) {
-		NV_FAIL(obs_module_text("IterativeUHQConflict"));
-		return false;
-	}
-
 	/* -------------------------- */
 	/* get preset default config  */
 
@@ -344,6 +339,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	/* main configuration         */
 
 	enc->config = preset_config.presetCfg;
+	const bool preset_lookahead_enabled = enc->config.rcParams.enableLookahead != 0;
+	const int preset_lookahead_depth = (int)enc->config.rcParams.lookaheadDepth;
 
 	int keyint = (int)enc->props.keyint_sec * voi->fps_num / voi->fps_den;
 	if (!obs_data_has_user_value(settings, "keyint_sec")) {
@@ -382,9 +379,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->frameIntervalP = 1;
 		enc->props.bf = 0;
 		enc->props.bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
-		enc->props.lookahead = false;
-		enc->props.temporal_filter = false;
 		enc->props.aq_mode = enc->props.aq_mode == NVENC_AQ_TEMPORAL ? NVENC_AQ_DISABLED : enc->props.aq_mode;
+		/* Iterative mode uses external lookahead; internal lookahead is incompatible. */
 		config->rcParams.enableLookahead = 0;
 #ifdef NVENC_12_1_OR_LATER
 		config->rcParams.enableExtLookahead = 0;
@@ -408,8 +404,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	const bool lookahead_supported = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD);
-	const bool lookahead_requested = enc->uhq_tuning ? config->rcParams.enableLookahead != 0
-							 : enc->props.lookahead;
+	const bool lookahead_requested =
+		enc->iterative_enabled
+			? (enc->uhq_tuning ? preset_lookahead_enabled : (enc->props.lookahead || enc->props.temporal_filter))
+			: (enc->uhq_tuning ? preset_lookahead_enabled : enc->props.lookahead);
 	if (enc->uhq_tuning && !lookahead_requested) {
 		NV_FAIL(obs_module_text("UHQPresetInvalid"));
 		return false;
@@ -422,8 +420,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	if (lookahead) {
 		const int max_lookahead_depth = max(0, 31 - (int)enc->props.bf);
-		rc_lookahead = enc->uhq_tuning ? (int)config->rcParams.lookaheadDepth
-					       : (int)enc->props.lookahead_depth;
+		rc_lookahead = enc->uhq_tuning ? preset_lookahead_depth : (int)enc->props.lookahead_depth;
 
 		if (rc_lookahead < 1 || max_lookahead_depth < 1 ||
 		    rc_lookahead > max_lookahead_depth) {
@@ -434,6 +431,27 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
 			return false;
 		}
+	}
+
+	if (enc->iterative_enabled && lookahead) {
+		/* SDK 13.1 requires external lookahead for iterative temporal filtering/level. */
+		config->rcParams.enableLookahead = 0;
+#ifdef NVENC_12_1_OR_LATER
+		config->rcParams.enableExtLookahead = 1;
+		config->rcParams.lookaheadDepth = (uint32_t)rc_lookahead;
+		enc->iterative_external_lookahead = true;
+		enc->iterative_lookahead_depth = (uint32_t)rc_lookahead;
+#else
+		NV_FAIL("Iterative external lookahead requires NVENC SDK 12.1 or later.");
+		return false;
+#endif
+	} else if (enc->iterative_enabled) {
+		config->rcParams.enableLookahead = 0;
+#ifdef NVENC_12_1_OR_LATER
+		config->rcParams.enableExtLookahead = 0;
+#endif
+		enc->iterative_external_lookahead = false;
+		enc->iterative_lookahead_depth = 0;
 	}
 
 	int buf_count = max(4, config->frameIntervalP * 2 * 2);
@@ -448,10 +466,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	if (lookahead) {
 		if (!enc->uhq_tuning) {
-			config->rcParams.enableLookahead = 1;
+			/* Iterative mode configured external lookahead above. Do not
+			 * re-enable the incompatible internal lookahead path here. */
+			if (!enc->iterative_enabled)
+				config->rcParams.enableLookahead = 1;
 			config->rcParams.lookaheadDepth = rc_lookahead;
 #ifdef NVENC_12_2_OR_LATER
-			if (enc->props.lookahead) {
+			if (enc->props.lookahead || (enc->iterative_enabled && enc->props.temporal_filter)) {
 				const int requested_level = (int)enc->props.lookahead_level;
 				const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
 				if (requested_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
@@ -752,10 +773,9 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (enc->iterative_enabled)
-		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
-	else if (!enc->uhq_tuning && enc->props.temporal_filter)
-		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+	if (!enc->uhq_tuning && (enc->iterative_enabled || enc->props.temporal_filter))
+		h264_config->tfLevel = enc->props.temporal_filter ? NV_ENC_TEMPORAL_FILTER_LEVEL_4
+							     : NV_ENC_TEMPORAL_FILTER_LEVEL_0;
 
 	/* Enable CBR padding */
 	if (config->rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
@@ -864,10 +884,9 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (enc->iterative_enabled)
-		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
-	else if (!enc->uhq_tuning && enc->props.temporal_filter)
-		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+	if (!enc->uhq_tuning && (enc->iterative_enabled || enc->props.temporal_filter))
+		hevc_config->tfLevel = enc->props.temporal_filter ? NV_ENC_TEMPORAL_FILTER_LEVEL_4
+							      : NV_ENC_TEMPORAL_FILTER_LEVEL_0;
 
 	/* Enable CBR padding */
 	if (config->rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
@@ -981,10 +1000,9 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (enc->iterative_enabled)
-		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
-	else if (!enc->uhq_tuning && enc->props.temporal_filter)
-		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+	if (!enc->uhq_tuning && (enc->iterative_enabled || enc->props.temporal_filter))
+		av1_config->tfLevel = enc->props.temporal_filter ? NV_ENC_TEMPORAL_FILTER_LEVEL_4
+							    : NV_ENC_TEMPORAL_FILTER_LEVEL_0;
 
 	av1_config->colorRange = (voi->range == VIDEO_RANGE_FULL);
 

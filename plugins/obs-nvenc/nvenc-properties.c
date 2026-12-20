@@ -293,7 +293,10 @@ static bool lookahead_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 {
 	UNUSED_PARAMETER(p);
 
-	const bool visible = obs_data_get_bool(settings, "lookahead") &&
+	const bool uhq = astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	const bool iterative = obs_data_get_bool(settings, "iterative_encoding");
+	const bool temporal_filter = obs_data_get_bool(settings, "temporal_filter");
+	const bool visible = !uhq && (obs_data_get_bool(settings, "lookahead") || (iterative && temporal_filter)) &&
 			     strcmp(obs_data_get_string(settings, "rate_control"), "lossless") != 0;
 	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
 	obs_property_t *level = obs_properties_get(ppts, "lookahead_level");
@@ -347,14 +350,14 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
 	bool enabled = obs_data_get_bool(settings, "iterative_encoding");
 
-	if (enabled && (lossless || uhq)) {
+	if (enabled && lossless) {
 		obs_data_set_bool(settings, "iterative_encoding", false);
 		enabled = false;
 	}
 
 	p = obs_properties_get(ppts, "iterative_encoding");
 	if (p)
-		obs_property_set_enabled(p, !lossless && !uhq);
+		obs_property_set_enabled(p, !lossless);
 
 	p = obs_properties_get(ppts, "iterative_target_psnr");
 	if (p)
@@ -364,13 +367,17 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 	if (p)
 		obs_property_set_enabled(p, enabled);
 
+	if (enabled) {
+		/* Iterative mode uses the IP-only PTD path; keep the UI state consistent. */
+		obs_data_set_int(settings, "bf", 0);
+		obs_data_set_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
+		obs_data_set_int(settings, "frame_interval_p_override", -1);
+		bframes_modified(ppts, NULL, settings);
+	}
+
 	static const char *const constrained_properties[] = {
 		"bf",
 		"bframe_ref_mode",
-		"lookahead",
-		"lookahead_depth",
-		"lookahead_level",
-		"temporal_filter",
 		"multipass",
 		"split_encode",
 	};
@@ -385,6 +392,7 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 
 	aq_mode_modified(ppts, NULL, settings);
+	lookahead_modified(ppts, NULL, settings);
 	return true;
 }
 
@@ -394,19 +402,26 @@ static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_
 
 	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
 	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
-	static const char *const preset_managed_properties[] = {
+	static const char *const preset_frame_properties[] = {
 		"bf",
 		"bframe_ref_mode",
+	};
+	for (size_t i = 0; i < sizeof(preset_frame_properties) / sizeof(preset_frame_properties[0]); i++) {
+		obs_property_t *property = obs_properties_get(ppts, preset_frame_properties[i]);
+		if (property)
+			obs_property_set_enabled(property, !uhq && !obs_data_get_bool(settings, "iterative_encoding"));
+	}
+
+	static const char *const lookahead_properties[] = {
 		"lookahead",
 		"lookahead_depth",
 		"lookahead_level",
 		"temporal_filter",
 	};
-
-	for (size_t i = 0; i < sizeof(preset_managed_properties) / sizeof(preset_managed_properties[0]); i++) {
-		obs_property_t *property = obs_properties_get(ppts, preset_managed_properties[i]);
+	for (size_t i = 0; i < sizeof(lookahead_properties) / sizeof(lookahead_properties[0]); i++) {
+		obs_property_t *property = obs_properties_get(ppts, lookahead_properties[i]);
 		if (property)
-			obs_property_set_enabled(property, !uhq && !obs_data_get_bool(settings, "iterative_encoding"));
+			obs_property_set_enabled(property, !uhq);
 	}
 
 	iterative_modified(ppts, NULL, settings);
