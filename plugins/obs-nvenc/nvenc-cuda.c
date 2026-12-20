@@ -513,35 +513,65 @@ unmap:
 bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
 {
 	struct nvenc_data *enc = data;
-	struct nv_cuda_surface *surf;
-	struct nv_bitstream *bs;
+	struct nv_cuda_surface *surf = NULL;
+	struct nv_bitstream *bs = NULL;
 
-	bs = &enc->bitstreams.array[enc->next_bitstream];
-	surf = &enc->surfaces.array[enc->next_bitstream];
+	if (enc->iterative_enabled) {
+		if (!enc->surfaces.num)
+			return false;
+
+		for (size_t offset = 0; offset < enc->surfaces.num; offset++) {
+			const size_t index = (enc->iterative_next_surface + offset) % enc->surfaces.num;
+			if (enc->surfaces.array[index].iterative_busy)
+				continue;
+
+			surf = &enc->surfaces.array[index];
+			surf->iterative_busy = true;
+			enc->iterative_next_surface = (index + 1) % enc->surfaces.num;
+			break;
+		}
+
+		if (!surf) {
+			error("No free CUDA input surface is available for iterative encoding.");
+			return false;
+		}
+	} else {
+		bs = &enc->bitstreams.array[enc->next_bitstream];
+		surf = &enc->surfaces.array[enc->next_bitstream];
+	}
 
 	/* ------------------------------------ */
 	/* copy to CUDA surface                 */
 
-	if (!copy_frame(enc, frame, surf))
+	if (!copy_frame(enc, frame, surf)) {
+		surf->iterative_busy = false;
 		return false;
+	}
 
 	/* ------------------------------------ */
-	/* map output tex so nvenc can use it   */
+	/* map input surface so NVENC can use it */
 
 	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
 	map.registeredResource = surf->res;
 	map.mappedBufferFmt = enc->surface_format;
 
-	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
+	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+		surf->iterative_busy = false;
 		return false;
+	}
 
 	surf->mapped_res = map.mappedResource;
 
 	/* ------------------------------------ */
 	/* do actual encode call                */
 
-	if (enc->iterative_enabled)
-		return nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
+	if (enc->iterative_enabled) {
+		const bool success = nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
+		/* A retained surface remains busy until its queued frame is encoded. */
+		if (success && !surf->mapped_res)
+			surf->iterative_busy = false;
+		return success;
+	}
 
 	return nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, packet, received_packet);
 }

@@ -256,6 +256,12 @@ static bool is_hdr(const enum video_colorspace space)
 	return space == VIDEO_CS_2100_HLG || space == VIDEO_CS_2100_PQ;
 }
 
+/* NVENC inputPitch is a byte count; P010 rows contain two bytes per luma sample. */
+static uint32_t nvenc_input_pitch(const struct nvenc_data *enc)
+{
+	return enc->cx * (is_10_bit(enc) ? 2U : 1U);
+}
+
 static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
@@ -1389,6 +1395,8 @@ static void *av1_nvenc_soft_create(obs_data_t *settings, obs_encoder_t *encoder)
 
 static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
 static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet);
+static bool nvenc_process_iterative_pending(struct nvenc_data *enc, struct encoder_packet *packet,
+					   bool *received_packet);
 
 static void nvenc_destroy(void *data)
 {
@@ -1415,6 +1423,27 @@ static void nvenc_destroy(void *data)
 #else
 	cuda_opengl_free(enc);
 #endif
+	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
+		if (!frame)
+			continue;
+
+		if (frame->input_surface_idx < enc->surfaces.num) {
+			struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
+			if (surface->mapped_res && enc->session) {
+				NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+				if (NV_FAILED(status))
+					nv_failed(enc->encoder, status, __FUNCTION__,
+						  "nvEncUnmapInputResource(pending iterative frame destroy)");
+				else
+					surface->mapped_res = NULL;
+			}
+			surface->iterative_busy = false;
+		}
+		bfree(frame->source_luma);
+		bfree(frame);
+	}
+	da_free(enc->iterative_frames);
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
 
@@ -1636,6 +1665,27 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 	struct nvenc_data *enc = data;
 	enc->packet_timebase_num = packet->timebase_num;
 
+	if (enc->iterative_enabled) {
+		if (enc->iterative_external_lookahead && !enc->iterative_lookahead_eos_sent) {
+#ifdef NVENC_12_1_OR_LATER
+			NV_ENC_LOOKAHEAD_PIC_PARAMS lookahead = {NV_ENC_LOOKAHEAD_PIC_PARAMS_VER};
+			lookahead.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+			NVENCSTATUS lookahead_status = nv.nvEncLookaheadPicture(enc->session, &lookahead);
+			if (lookahead_status != NV_ENC_SUCCESS && lookahead_status != NV_ENC_ERR_NEED_MORE_INPUT) {
+				nv_failed(enc->encoder, lookahead_status, __FUNCTION__, "nvEncLookaheadPicture(EOS)");
+				return false;
+			}
+			enc->iterative_lookahead_eos_sent = true;
+#else
+			NV_FAIL("External lookahead requires NVENC SDK 12.1 or later.");
+			return false;
+#endif
+		}
+
+		if (enc->iterative_frames.num)
+			return nvenc_process_iterative_pending(enc, packet, received_packet);
+	}
+
 	if (!enc->eos_sent && enc->encode_started) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
@@ -1794,8 +1844,9 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 	return 10.0 * log10((peak * peak) / mse);
 }
 
-bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
-			    struct encoder_packet *packet, bool *received_packet)
+static bool nvenc_encode_iterative_frame(struct nvenc_data *enc, struct encoder_frame *frame,
+					 struct nv_cuda_surface *surface, struct encoder_packet *packet,
+					 bool *received_packet)
 {
 	if (!enc || !frame || !surface || !surface->mapped_res || !packet || !received_packet ||
 	    !enc->recon_surfaces.num || !enc->iterative_max_iterations)
@@ -1873,7 +1924,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	base_params.inputTimeStamp = (uint64_t)frame->pts;
 	base_params.inputWidth = enc->cx;
 	base_params.inputHeight = enc->cy;
-	base_params.inputPitch = enc->cx;
+	base_params.inputPitch = nvenc_input_pitch(enc);
 	base_params.bufferFmt = enc->surface_format;
 	base_params.frameIdx = enc->iterative_frame_idx;
 	base_params.encodePicFlags = NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
@@ -2123,6 +2174,122 @@ cleanup:
 	return success;
 }
 
+static void nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *queued)
+{
+	if (!queued)
+		return;
+
+	if (queued->input_surface_idx < enc->surfaces.num) {
+		struct nv_cuda_surface *surface = &enc->surfaces.array[queued->input_surface_idx];
+		if (surface->mapped_res && enc->session) {
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+			if (NV_FAILED(status))
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(iterative frame release)");
+			else
+				surface->mapped_res = NULL;
+		}
+		surface->iterative_busy = false;
+	}
+
+	bfree(queued->source_luma);
+	bfree(queued);
+}
+
+static bool nvenc_process_iterative_pending(struct nvenc_data *enc, struct encoder_packet *packet,
+					   bool *received_packet)
+{
+	*received_packet = false;
+	if (!enc->iterative_frames.num)
+		return true;
+
+	struct nvenc_iterative_frame *queued = enc->iterative_frames.array[0];
+	da_erase(enc->iterative_frames, 0);
+	if (!queued || queued->input_surface_idx >= enc->surfaces.num) {
+		error("Iterative lookahead queue contains an invalid input-surface reference.");
+		nvenc_iterative_release_frame(enc, queued);
+		return false;
+	}
+
+	struct encoder_frame retained_frame = {0};
+	retained_frame.data[0] = queued->source_luma;
+	retained_frame.linesize[0] = queued->source_luma_pitch;
+	retained_frame.pts = queued->pts;
+
+	struct nv_cuda_surface *surface = &enc->surfaces.array[queued->input_surface_idx];
+	const bool success = nvenc_encode_iterative_frame(enc, &retained_frame, surface, packet, received_packet);
+	nvenc_iterative_release_frame(enc, queued);
+	return success;
+}
+
+bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
+			    struct encoder_packet *packet, bool *received_packet)
+{
+	if (!enc || !frame || !surface || !surface->mapped_res || !packet || !received_packet)
+		return false;
+
+	*received_packet = false;
+	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+						? sizeof(uint16_t)
+						: sizeof(uint8_t);
+	if (!frame->data[0] || !frame->linesize[0] || !enc->cx || !enc->cy ||
+	    (size_t)enc->cx > SIZE_MAX / bytes_per_sample) {
+		error("Invalid source luma plane for iterative encoding.");
+		return false;
+	}
+
+	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
+	if (row_bytes > UINT32_MAX || (size_t)frame->linesize[0] < row_bytes ||
+	    (size_t)enc->cy > SIZE_MAX / row_bytes) {
+		error("Source luma pitch or dimensions are invalid for iterative encoding.");
+		return false;
+	}
+
+	struct nvenc_iterative_frame *queued = bzalloc(sizeof(*queued));
+	if (!queued)
+		return false;
+	queued->source_luma_pitch = (uint32_t)row_bytes;
+	queued->pts = frame->pts;
+	queued->input_surface_idx = (size_t)(surface - enc->surfaces.array);
+	queued->source_luma = bmalloc(row_bytes * (size_t)enc->cy);
+	if (!queued->source_luma) {
+		bfree(queued);
+		return false;
+	}
+
+	for (uint32_t y = 0; y < enc->cy; y++) {
+		memcpy(queued->source_luma + (size_t)y * row_bytes,
+		       frame->data[0] + (size_t)y * frame->linesize[0], row_bytes);
+	}
+
+	bool lookahead_ready = true;
+	if (enc->iterative_external_lookahead) {
+#ifdef NVENC_12_1_OR_LATER
+		NV_ENC_LOOKAHEAD_PIC_PARAMS lookahead = {NV_ENC_LOOKAHEAD_PIC_PARAMS_VER};
+		lookahead.inputBuffer = surface->mapped_res;
+		lookahead.bufferFmt = enc->surface_format;
+		NVENCSTATUS status = nv.nvEncLookaheadPicture(enc->session, &lookahead);
+		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncLookaheadPicture");
+			bfree(queued->source_luma);
+			bfree(queued);
+			return false;
+		}
+		lookahead_ready = status == NV_ENC_SUCCESS;
+#else
+		error("External lookahead requires NVENC SDK 12.1 or later.");
+		bfree(queued->source_luma);
+		bfree(queued);
+		return false;
+#endif
+	}
+
+	da_push_back(enc->iterative_frames, &queued);
+	if (!lookahead_ready)
+		return true;
+
+	return nvenc_process_iterative_pending(enc, packet, received_packet);
+}
+
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet)
 {
@@ -2135,7 +2302,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.inputTimeStamp = (uint64_t)pts;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
-	params.inputPitch = enc->cx;
+	params.inputPitch = nvenc_input_pitch(enc);
 	params.outputBitstream = bs->ptr;
 	params.frameIdx = enc->iterative_enabled ? enc->iterative_frame_idx : (uint32_t)pts;
 

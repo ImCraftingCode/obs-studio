@@ -82,6 +82,13 @@ struct nvenc_packet {
 	int priority;
 };
 
+struct nvenc_iterative_frame {
+	size_t input_surface_idx;
+	int64_t pts;
+	uint8_t *source_luma;
+	uint32_t source_luma_pitch;
+};
+
 struct nvenc_data {
 	obs_encoder_t *encoder;
 	enum codec_type codec;
@@ -105,6 +112,13 @@ struct nvenc_data {
 	uint32_t iterative_max_iterations;
 	bool eos_sent;
 	int64_t packet_timebase_num;
+
+	/* Frames retained while external lookahead is priming or draining. */
+	DARRAY(struct nvenc_iterative_frame *) iterative_frames;
+	size_t iterative_next_surface;
+	bool iterative_lookahead_eos_sent;
+	bool iterative_external_lookahead;
+	uint32_t iterative_lookahead_depth;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;
