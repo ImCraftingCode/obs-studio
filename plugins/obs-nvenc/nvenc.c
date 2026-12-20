@@ -385,22 +385,21 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("IterativeUnsupported"));
 			return false;
 		}
-		config->frameIntervalP = 1;
-		enc->props.bf = 0;
-		enc->props.bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
-		enc->props.aq_mode = enc->props.aq_mode == NVENC_AQ_TEMPORAL ? NVENC_AQ_DISABLED : enc->props.aq_mode;
-		/* Iterative mode uses external lookahead; internal lookahead is incompatible. */
-		config->rcParams.enableLookahead = 0;
+
+		/*
+		 * PTD iterative encoding preserves the selected GOP structure. NVENC
+		 * saves each candidate state independently while it reorders bitstream
+		 * and reconstruction outputs into decode order. Reserve the SDK maximum
+		 * state-buffer pool so B-frame reordering does not consume the user's
+		 * per-frame candidate budget.
+		 */
 #ifdef NVENC_12_1_OR_LATER
-		config->rcParams.enableExtLookahead = 0;
-		enc->params.numStateBuffers = enc->iterative_max_iterations;
+		enc->params.numStateBuffers = enc->iterative_state_buffer_count;
 		enc->params.enableReconFrameOutput = 1;
 #endif
-		config->rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+		/* Internal lookahead cannot be combined with iterative encoding. */
+		config->rcParams.enableLookahead = 0;
 		config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
-#ifdef NVENC_12_1_OR_LATER
-		enc->params.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
-#endif
 		enc->output_delay = 0;
 	}
 
@@ -1245,6 +1244,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	else if ((uint64_t)configured_iterations > max_iterative_iterations)
 		configured_iterations = max_iterative_iterations;
 	enc->iterative_max_iterations = (uint32_t)configured_iterations;
+	enc->iterative_state_buffer_count = codec == CODEC_AV1 ? 32U : 16U;
 
 	if (!isfinite(enc->props.iterative_target_psnr))
 		enc->props.iterative_target_psnr = 40.0;
