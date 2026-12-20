@@ -404,6 +404,7 @@ static bool nvenc_check(void)
 		if (cuda_index < 0 || cuda_index >= cuda_devices) {
 			error("NVENC test reported an invalid CUDA index (%d) for supported device %d.", cuda_index, idx);
 			bfree(device_indices);
+			bfree(device_capabilities);
 			success = false;
 			goto fail;
 		}

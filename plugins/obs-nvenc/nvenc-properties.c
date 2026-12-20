@@ -568,30 +568,42 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE));
+#ifdef NVENC_13_1_OR_LATER
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_HIERARCHICAL,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL));
+#endif
 	}
 
-	set_property_enabled(props, "iterative_encoding", caps->iterative_encoding && caps->recon_output);
-	if (caps->iterative_encoding && caps->recon_output) {
-		const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
-		const int configured_bframes = (int)obs_data_get_int(settings, "bf");
-		const int available_iterations = state_buffer_count - max(0, configured_bframes);
+	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
+	const int configured_bframes = (int)obs_data_get_int(settings, "bf");
+	const int available_iterations = state_buffer_count - max(0, configured_bframes);
+	const bool iterative_available = caps->iterative_encoding && caps->recon_output &&
+					 available_iterations >= 2;
+	set_property_enabled(props, "iterative_encoding", iterative_available);
+	if (iterative_available) {
 		obs_property_t *iterations = obs_properties_get(props, "iterative_max_iterations");
-		if (iterations && available_iterations >= 2)
+		if (iterations)
 			obs_property_int_set_limits(iterations, 2, available_iterations, 1);
-		set_property_enabled(props, "iterative_target_psnr", available_iterations >= 2);
-		set_property_enabled(props, "iterative_max_iterations", available_iterations >= 2);
 	}
+	set_property_enabled(props, "iterative_target_psnr", iterative_available);
+	set_property_enabled(props, "iterative_max_iterations", iterative_available);
 
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
 		const int engines = caps->engines;
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, engines < 2);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, engines < 2);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, engines < 2);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE, engines < 3);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE, engines < 4);
+		const bool split_supported = engines > 1 && !has_broken_split_encoding() &&
+					     is_codec_supported_for_device(CODEC_AV1, device);
+#ifdef NVENC_12_1_OR_LATER
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, !split_supported);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, !split_supported);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE,
+					   !split_supported || engines < 3);
+#ifdef NVENC_13_0_OR_LATER
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE,
+					   !split_supported || engines < 4);
+#endif
+#endif
 	}
 }
 
@@ -804,7 +816,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->temporal_filter) {
 		p = obs_properties_add_bool(props, "temporal_filter", obs_module_text("TemporalFilter"));
 		obs_property_set_long_description(p, obs_module_text("TemporalFilter.ToolTip"));
-		obs_property_set_modified_callback(p, lookahead_modified);
+		obs_property_set_modified_callback2(p, lookahead_modified_device, (void *)&property_codec_contexts[codec]);
 	}
 
 	if (num_encoder_devices() > 1) {
