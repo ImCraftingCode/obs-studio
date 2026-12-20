@@ -222,9 +222,10 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 
 bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 {
-	if (enc->surface_format != NV_ENC_BUFFER_FORMAT_NV12 &&
+	const bool yuv444 = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
+	if (!yuv444 && enc->surface_format != NV_ENC_BUFFER_FORMAT_NV12 &&
 	    enc->surface_format != NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-		NV_FAIL("Iterative encoding requires NV12 or P010 input.");
+		NV_FAIL("Iterative encoding requires NV12, P010 or CUDA YUV444 reconstructed output.");
 		return false;
 	}
 	if (!enc->cx || !enc->cy || !enc->buf_count) {
@@ -234,9 +235,20 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 
 	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1;
 	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
-	const size_t height = (size_t)enc->cy + enc->cy / 2;
-	if (row_bytes > UINT32_MAX || height > SIZE_MAX / row_bytes) {
+	if (row_bytes > UINT32_MAX || (size_t)enc->cy > SIZE_MAX / row_bytes) {
 		NV_FAIL("Iterative reconstructed-frame allocation dimensions overflow the CUDA/NVENC limits.");
+		return false;
+	}
+
+	const size_t plane_count = yuv444 ? 3 : 1;
+	if ((size_t)enc->cy > SIZE_MAX / plane_count) {
+		NV_FAIL("Iterative reconstructed-frame plane height overflows size_t.");
+		return false;
+	}
+	const size_t height = yuv444 ? (size_t)enc->cy * plane_count
+				     : (size_t)enc->cy + enc->cy / 2;
+	if (height > SIZE_MAX / row_bytes) {
+		NV_FAIL("Iterative reconstructed-frame allocation size overflows size_t.");
 		return false;
 	}
 
@@ -249,7 +261,7 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 
 		/* CUDA Driver API requires ElementSizeBytes to be 4, 8, or 16.
 		 * The recon buffer is accessed as pitched 2D memory, so use the
-		 * smallest supported transaction size for both NV12 and P010. */
+		 * smallest supported transaction size for 4:2:0 and 4:4:4 formats. */
 		if (!cuda_error_check(enc,
 				      cu->cuMemAllocPitch(&surface.ptr, &surface.pitch, row_bytes, height, 4),
 				      __FUNCTION__, "cuMemAllocPitch")) {
