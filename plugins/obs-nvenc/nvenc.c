@@ -118,9 +118,9 @@ static inline bool nv_has_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
 
 static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
 {
-	int state_advance_disabled = 1;
-	return nv_query_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE, &state_advance_disabled) &&
-	       state_advance_disabled == 0;
+	int iterative_encoding_supported = 0;
+	return nv_query_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE, &iterative_encoding_supported) &&
+	       iterative_encoding_supported != 0;
 }
 
 static bool nvenc_update(void *data, obs_data_t *settings)

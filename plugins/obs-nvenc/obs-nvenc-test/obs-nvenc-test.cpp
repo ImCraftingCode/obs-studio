@@ -404,11 +404,9 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 				continue;
 			}
 
-			/* NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE is negative-polarity:
-			 * zero means iterative encoding is supported. Normalize the feature
-			 * state before storing either per-device or aggregate capability data. */
-			const int capability_value =
-				cap == NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE ? (v == 0 ? 1 : 0) : v;
+			/* NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE is a positive capability
+			 * query: nonzero means encoding without advancing state is supported. */
+			const int capability_value = v;
 
 			device_info.caps[codec_name][name] = capability_value;
 			if (cap == NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) {
