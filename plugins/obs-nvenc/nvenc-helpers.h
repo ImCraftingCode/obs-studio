@@ -61,6 +61,8 @@ struct encoder_caps {
 	bool lookahead;
 	bool lossless;
 	bool temporal_aq;
+	bool iterative_encoding;
+	bool recon_output;
 	bool uhq;
 
 	/* Yeah... */

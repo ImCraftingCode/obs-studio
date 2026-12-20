@@ -91,6 +91,11 @@ static const vector<pair<NV_ENC_CAPS, string>> capabilities = {
 	{NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL, "lookahead_level"},
 	{NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B, "unidirectional_b"},
 #endif
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
+	/* SDK 12.1+ iterative-encoding/reconstruction support. */
+	{NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE, "iterative_encoding"},
+	{NV_ENC_CAPS_OUTPUT_RECON_SURFACE, "recon_output"},
+#endif
 #if NVENCAPI_MAJOR_VERSION >= 13
 	/* SDK 13.0+ features */
 	{NV_ENC_CAPS_SUPPORT_YUV422_ENCODE, "yuv_422"},

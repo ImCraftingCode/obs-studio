@@ -292,6 +292,8 @@ static void read_codec_caps(config_t *config, enum codec_type codec, const char 
 	caps->lookahead = config_get_bool(config, section, "lookahead");
 	caps->lossless = config_get_bool(config, section, "lossless");
 	caps->temporal_aq = config_get_bool(config, section, "temporal_aq");
+	caps->iterative_encoding = config_get_bool(config, section, "iterative_encoding");
+	caps->recon_output = config_get_bool(config, section, "recon_output");
 	caps->ten_bit = config_get_bool(config, section, "10bit");
 	caps->four_four_four = config_get_bool(config, section, "yuv_444");
 	caps->four_two_two = config_get_bool(config, section, "yuv_422");
