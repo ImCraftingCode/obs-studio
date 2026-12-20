@@ -1484,11 +1484,14 @@ static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_s
 static void nvenc_destroy(void *data)
 {
 	struct nvenc_data *enc = data;
+	bool force_session_teardown = false;
 
-	/* The normal OBS stop path invokes flush before destroy. Also drain here
-	 * so initialization/runtime error paths cannot abandon frames retained
-	 * by the external-lookahead pipeline. */
-	bool iterative_drain_succeeded = true;
+	/*
+	 * Drain the encoder while its output buffers and registered resources are
+	 * still valid. If draining or explicit buffer destruction fails, destroy
+	 * the NVENC session first; session teardown releases any resources that
+	 * could not be safely released individually.
+	 */
 	if (enc->iterative_enabled && (enc->encode_started || enc->iterative_frames.num)) {
 		struct encoder_packet discarded_packet = {0};
 		discarded_packet.timebase_num = (int32_t)enc->packet_timebase_num;
@@ -1500,7 +1503,7 @@ static void nvenc_destroy(void *data)
 			discarded_packet.data = NULL;
 			discarded_packet.size = 0;
 			if (!flush_succeeded) {
-				iterative_drain_succeeded = false;
+				force_session_teardown = true;
 				error("Failed to drain iterative NVENC output during encoder destruction.");
 				break;
 			}
@@ -1512,11 +1515,10 @@ static void nvenc_destroy(void *data)
 		for (uint32_t i = 0; i < enc->iterative_state_buffer_count; i++)
 			state_slots_clear = state_slots_clear && !enc->iterative_state_slots[i];
 
-		if (!iterative_drain_succeeded || enc->buffers_queued || enc->iterative_ready_outputs ||
-		    enc->iterative_deferred_count || enc->iterative_frames.num || enc->dts_list.size ||
-		    !state_slots_clear) {
-			error("Retaining iterative NVENC resources because encoder output did not drain completely.");
-			return;
+		if (enc->buffers_queued || enc->iterative_ready_outputs || enc->iterative_deferred_count ||
+		    enc->iterative_frames.num || enc->dts_list.size || !state_slots_clear) {
+			force_session_teardown = true;
+			error("Iterative NVENC output did not drain completely; forcing session teardown.");
 		}
 	}
 
@@ -1524,23 +1526,54 @@ static void nvenc_destroy(void *data)
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
-		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT)
+		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
-		else
+			force_session_teardown = true;
+		} else {
 			enc->eos_sent = true;
-
-		if (enc->eos_sent && !get_encoded_packet(enc, true))
-			error("Failed to retrieve pending NVENC output during encoder destruction.");
-	}
-
-	for (size_t i = 0; i < enc->bitstreams.num; i++) {
-		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
-			/* NVENC may still reference this output buffer. Keep the
-			 * session and all encoder-owned resources alive. */
-			error("NVENC bitstream-buffer destruction failed; retaining encoder resources.");
-			return;
+			if (!get_encoded_packet(enc, true)) {
+				error("Failed to retrieve pending NVENC output during encoder destruction.");
+				force_session_teardown = true;
+			}
 		}
 	}
+
+	if (!force_session_teardown) {
+		for (size_t i = 0; i < enc->bitstreams.num; i++) {
+			if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
+				error("NVENC bitstream-buffer destruction failed; forcing session teardown.");
+				force_session_teardown = true;
+				break;
+			}
+		}
+	}
+
+	if (force_session_teardown) {
+		if (enc->session) {
+			NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder(forced teardown)");
+				error("NVENC session destruction failed; retaining encoder and CUDA resources to avoid use-after-free.");
+				return;
+			}
+			enc->session = NULL;
+		}
+
+		/* The destroyed session owns any output buffers or registrations that
+		 * could not be released through their individual API calls. */
+		for (size_t i = 0; i < enc->bitstreams.num; i++)
+			enc->bitstreams.array[i].ptr = NULL;
+		for (size_t i = 0; i < enc->surfaces.num; i++) {
+			enc->surfaces.array[i].mapped_res = NULL;
+			enc->surfaces.array[i].res = NULL;
+			enc->surfaces.array[i].iterative_busy = false;
+		}
+		for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
+			enc->recon_surfaces.array[i].mapped_res = NULL;
+			enc->recon_surfaces.array[i].res = NULL;
+		}
+	}
+
 #ifdef _WIN32
 	d3d11_free_textures(enc);
 #else
@@ -1555,9 +1588,8 @@ static void nvenc_destroy(void *data)
 	if (enc->session) {
 		NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
 		if (NV_FAILED(status)) {
-			/* The driver may still own CUDA registrations and mapped
-			 * resources. Deliberately retain the encoder context and its
-			 * allocations rather than free memory still reachable by NVENC. */
+			/* Registered resources have already been released where possible.
+			 * Retain the remaining context if the driver refuses session teardown. */
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
 			error("NVENC session destruction failed; retaining encoder and CUDA resources to avoid use-after-free.");
 			return;
@@ -1565,8 +1597,7 @@ static void nvenc_destroy(void *data)
 		enc->session = NULL;
 	}
 
-	/* Retry CUDA resource release after NVENC has dropped all registrations.
-	 * This covers failures from the first unmap/unregister pass. */
+	/* Retry CUDA resource release after NVENC has dropped all registrations. */
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
 
