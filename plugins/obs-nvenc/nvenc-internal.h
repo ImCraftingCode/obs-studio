@@ -98,7 +98,6 @@ struct nvenc_iterative_frame {
 	struct nvenc_iterative_measurement measurements[NVENC_ITERATIVE_MAX_CANDIDATES];
 	struct nvenc_iterative_measurement best_measurement;
 	struct nvenc_packet best_packet;
-	int64_t committed_dts;
 	bool seed;
 	bool encode_submitted;
 	bool state_restored;
@@ -151,6 +150,7 @@ struct nvenc_data {
 	DARRAY(struct nvenc_packet) packets;
 	struct nvenc_packet current_packet;
 	bool current_packet_valid;
+	DARRAY(struct nvenc_packet) iterative_hidden_packets;
 	DARRAY(struct nv_cuda_surface) surfaces;
 	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
 	NV_ENC_BUFFER_FORMAT surface_format;

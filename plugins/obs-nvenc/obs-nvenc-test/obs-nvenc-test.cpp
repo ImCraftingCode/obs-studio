@@ -777,6 +777,13 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
+	/* AV1 no-show frame fragments must fit in one output packet. */
+	size_t packed_size = 0;
+	if (!nvenc_iterative_size_add(100, 40, &packed_size) || packed_size != 140 ||
+	    !nvenc_iterative_size_add(packed_size, 60, &packed_size) || packed_size != 200 ||
+	    nvenc_iterative_size_add(SIZE_MAX, 1, &packed_size))
+		return false;
+
 	/* H.264/HEVC recon buffers follow the reordered bitstream output ring;
 	 * AV1 recon buffers stay associated with the candidate's own surface. */
 	const size_t candidate_recon_indices[] = {2, 4};

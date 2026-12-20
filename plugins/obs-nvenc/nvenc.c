@@ -1521,7 +1521,8 @@ static void nvenc_destroy(void *data)
 			state_slots_clear = state_slots_clear && !enc->iterative_state_slots[i];
 
 		if (enc->buffers_queued || enc->iterative_ready_outputs || enc->iterative_deferred_count ||
-		    enc->iterative_frames.num || enc->dts_list.size || !state_slots_clear) {
+		    enc->iterative_frames.num || enc->iterative_hidden_packets.num ||
+		    enc->dts_list.size || !state_slots_clear) {
 			force_session_teardown = true;
 			error("Iterative NVENC output did not drain completely; forcing session teardown.");
 		}
@@ -1632,6 +1633,9 @@ static void nvenc_destroy(void *data)
 	for (size_t i = 0; i < enc->packets.num; i++)
 		bfree(enc->packets.array[i].data);
 	da_free(enc->packets);
+	for (size_t i = 0; i < enc->iterative_hidden_packets.num; i++)
+		bfree(enc->iterative_hidden_packets.array[i].data);
+	da_free(enc->iterative_hidden_packets);
 
 	da_free(enc->recon_surfaces);
 	da_free(enc->surfaces);
@@ -2117,7 +2121,7 @@ static bool nvenc_iterative_release_candidate_states(struct nvenc_data *enc,
 }
 
 
-/* Queues one NVENC output buffer without merging independent AV1 frame outputs. */
+/* Queues one completed display packet for OBS. */
 static void nvenc_iterative_queue_packet(struct nvenc_data *enc, struct nvenc_packet *packet)
 {
 	if (!packet || !packet->data || !packet->size) {
@@ -2130,6 +2134,74 @@ static void nvenc_iterative_queue_packet(struct nvenc_data *enc, struct nvenc_pa
 
 	da_push_back(enc->packets, packet);
 	memset(packet, 0, sizeof(*packet));
+}
+
+/* Retains a selected AV1 non-displayable frame until its next show frame. */
+static void nvenc_iterative_queue_hidden_packet(struct nvenc_data *enc, struct nvenc_packet *packet)
+{
+	if (!packet || !packet->data || !packet->size) {
+		if (packet) {
+			bfree(packet->data);
+			memset(packet, 0, sizeof(*packet));
+		}
+		return;
+	}
+
+	da_push_back(enc->iterative_hidden_packets, packet);
+	memset(packet, 0, sizeof(*packet));
+}
+
+/*
+ * AV1 output packets contain the first showable frame and all preceding
+ * no-show frames since the previous showable frame. Iterative PTD exposes a
+ * selected no-show candidate and its later OVERLAY output separately, so join
+ * retained no-show bitstreams to the first showable output before giving it
+ * to OBS. The pending fragments are already in NVENC decode order.
+ */
+static bool nvenc_iterative_pack_hidden_packets(struct nvenc_data *enc, struct nvenc_packet *show_packet,
+						 int64_t decode_timestamp)
+{
+	if (!enc || !show_packet || !show_packet->data || !show_packet->size)
+		return false;
+
+	show_packet->dts = decode_timestamp;
+	if (!enc->iterative_hidden_packets.num)
+		return true;
+
+	size_t packed_size = show_packet->size;
+	for (size_t i = 0; i < enc->iterative_hidden_packets.num; i++) {
+		const struct nvenc_packet *hidden = &enc->iterative_hidden_packets.array[i];
+		if (!hidden->data || !hidden->size ||
+		    !nvenc_iterative_size_add(packed_size, hidden->size, &packed_size)) {
+			error("Invalid or overflowing AV1 hidden-frame packet while assembling display output.");
+			return false;
+		}
+	}
+
+	uint8_t *packed_data = bmalloc(packed_size);
+	if (!packed_data) {
+		error("Failed to allocate %zu bytes for packed AV1 display output.", packed_size);
+		return false;
+	}
+
+	size_t offset = 0;
+	for (size_t i = 0; i < enc->iterative_hidden_packets.num; i++) {
+		const struct nvenc_packet *hidden = &enc->iterative_hidden_packets.array[i];
+		memcpy(packed_data + offset, hidden->data, hidden->size);
+		offset += hidden->size;
+		if (hidden->priority > show_packet->priority)
+			show_packet->priority = hidden->priority;
+		show_packet->keyframe = show_packet->keyframe || hidden->keyframe;
+	}
+	memcpy(packed_data + offset, show_packet->data, show_packet->size);
+
+	bfree(show_packet->data);
+	show_packet->data = packed_data;
+	show_packet->size = packed_size;
+	for (size_t i = 0; i < enc->iterative_hidden_packets.num; i++)
+		bfree(enc->iterative_hidden_packets.array[i].data);
+	enc->iterative_hidden_packets.num = 0;
+	return true;
 }
 
 static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
@@ -2401,32 +2473,36 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	if (!nvenc_iterative_release_candidate_states(enc, frame))
 		return false;
 
-	int64_t dts = enc->iterative_last_dts;
-	const uint64_t duration = frame->duration ? frame->duration : 1;
-	if (!enc->iterative_has_last_dts ||
-	    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts, duration, &dts)) {
-		error("Cannot assign decode timestamp for iterative frame %u.", frame->frame_idx);
-		return false;
-	}
-
-	frame->committed_dts = dts;
-	enc->iterative_last_dts = dts;
-	if (have_selected_packet)
-		frame->best_packet.dts = dts;
 	if (!nvenc_iterative_release_frame(enc, frame, true))
 		return false;
 
 	frame->state_restored = true;
 	frame->overlay_pending = frame->needs_overlay;
 
-	/*
-	 * Emit the selected no-show frame now. NVENC emits its corresponding
-	 * OVERLAY only after the deferred frames have been encoded; retain this
-	 * record until that separate output is returned.
-	 */
-	if (have_selected_packet)
-		nvenc_iterative_queue_packet(enc, &frame->best_packet);
-
+	if (have_selected_packet) {
+		if (frame->needs_overlay) {
+			/* No-show candidates have no independent display timestamp or
+			 * OBS packet. Retain them for the next showable temporal unit. */
+			nvenc_iterative_queue_hidden_packet(enc, &frame->best_packet);
+		} else {
+			int64_t dts = 0;
+			const uint64_t duration = frame->duration ? frame->duration : 1;
+			if (!enc->iterative_has_last_dts ||
+			    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts, duration, &dts)) {
+				error("Cannot assign decode timestamp for iterative frame %u.", frame->frame_idx);
+				return false;
+			}
+			if (enc->codec == CODEC_AV1) {
+				if (!nvenc_iterative_pack_hidden_packets(enc, &frame->best_packet, dts))
+					return false;
+			} else {
+				frame->best_packet.dts = dts;
+			}
+			enc->iterative_last_dts = dts;
+			enc->iterative_has_last_dts = true;
+			nvenc_iterative_queue_packet(enc, &frame->best_packet);
+		}
+	}
 	if (!frame->needs_overlay && !nvenc_iterative_remove_frame(enc, frame))
 		return false;
 
@@ -2506,14 +2582,17 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			 * display timestamp of the frame it makes visible.
 			 */
 			output.pts = frame->pts;
-			if (!nvenc_iterative_next_decode_dts(enc->iterative_last_dts,
+			if (!enc->iterative_has_last_dts ||
+			    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts,
 						 frame->duration ? frame->duration : 1, &output.dts)) {
 				bfree(output.data);
 				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
 				return false;
 			}
-			/* NVENC emits the AV1 OVERLAY as a separate output after the
-			 * deferred frames. Advance the decode clock before the next frame. */
+			if (!nvenc_iterative_pack_hidden_packets(enc, &output, output.dts)) {
+				bfree(output.data);
+				return false;
+			}
 			enc->iterative_last_dts = output.dts;
 			nvenc_iterative_queue_packet(enc, &output);
 			frame->overlay_pending = false;
@@ -2815,6 +2894,11 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	}
 
 	if (enc->eos_sent && !enc->buffers_queued) {
+		if (enc->iterative_hidden_packets.num) {
+			error("NVENC EOS completed with %zu unpaired AV1 no-show frames.",
+			      enc->iterative_hidden_packets.num);
+			return false;
+		}
 		if (nvenc_iterative_has_overlay_pending(enc)) {
 			error("NVENC EOS completed without returning a pending AV1 overlay output.");
 			return false;
