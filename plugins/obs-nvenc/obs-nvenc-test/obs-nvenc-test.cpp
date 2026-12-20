@@ -825,10 +825,15 @@ static bool iterative_selection_logic_tests()
 	return true;
 }
 
-int main(int, char **)
+int main(int argc, char **argv)
 {
 	if (!iterative_selection_logic_tests())
 		return 1;
+
+	/* Run the pure iterative state/selection tests without requiring an NVENC
+	 * device, CUDA driver or NVML installation. */
+	if (argc == 2 && string_view(argv[1]) == "--logic-only")
+		return 0;
 
 	future<int> f = async(launch::async, check_thread);
 	future_status status = f.wait_for(2.5s);
