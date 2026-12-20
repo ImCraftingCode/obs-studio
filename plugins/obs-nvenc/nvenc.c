@@ -2519,7 +2519,8 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			enc->iterative_deferred_count--;
 		}
 
-		const size_t recon_index = frame->candidate_recon_index[candidate_index];
+		const size_t recon_index = nvenc_iterative_recon_index(
+			enc->codec == CODEC_AV1, output_index, frame->candidate_recon_index[candidate_index]);
 		if (recon_index >= enc->recon_surfaces.num) {
 			bfree(output.data);
 			error("Iterative display frame %u references invalid reconstruction surface %zu.",
