@@ -227,10 +227,18 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 		NV_FAIL("Iterative encoding requires NV12 or P010 input.");
 		return false;
 	}
+	if (!enc->cx || !enc->cy || !enc->buf_count) {
+		NV_FAIL("Iterative encoding received invalid reconstructed-frame dimensions or buffer count.");
+		return false;
+	}
 
 	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1;
 	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
 	const size_t height = (size_t)enc->cy + enc->cy / 2;
+	if (row_bytes > UINT32_MAX || height > SIZE_MAX / row_bytes) {
+		NV_FAIL("Iterative reconstructed-frame allocation dimensions overflow the CUDA/NVENC limits.");
+		return false;
+	}
 
 	da_reserve(enc->recon_surfaces, enc->buf_count);
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
@@ -239,10 +247,23 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 	for (uint32_t i = 0; i < enc->buf_count; i++) {
 		struct nv_cuda_recon_surface surface = {0};
 
+		/* CUDA Driver API requires ElementSizeBytes to be 4, 8, or 16.
+		 * The recon buffer is accessed as pitched 2D memory, so use the
+		 * smallest supported transaction size for both NV12 and P010. */
 		if (!cuda_error_check(enc,
-				      cu->cuMemAllocPitch(&surface.ptr, &surface.pitch, row_bytes, height,
-							  (unsigned int)bytes_per_sample),
+				      cu->cuMemAllocPitch(&surface.ptr, &surface.pitch, row_bytes, height, 4),
 				      __FUNCTION__, "cuMemAllocPitch")) {
+			success = false;
+			break;
+		}
+
+		if (!surface.ptr || surface.pitch < row_bytes || surface.pitch > UINT32_MAX ||
+		    height > SIZE_MAX / surface.pitch) {
+			error("CUDA returned an invalid pitch (%zu) for reconstructed-frame row size %zu.", surface.pitch,
+			      row_bytes);
+			if (surface.ptr &&
+			    !cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(invalid recon pitch)"))
+				error("Failed to release reconstructed-frame allocation with an invalid pitch.");
 			success = false;
 			break;
 		}
@@ -258,7 +279,8 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 		reg.bufferUsage = NV_ENC_OUTPUT_RECON;
 
 		if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &reg))) {
-			cu->cuMemFree(surface.ptr);
+			if (!cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(unregistered recon)"))
+				error("Failed to release reconstructed-frame allocation after NVENC registration failed.");
 			success = false;
 			break;
 		}
@@ -310,11 +332,14 @@ bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surfa
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
 			  size_t destination_pitch)
 {
-	if (!surface || !surface->ptr || !destination)
+	if (!surface || !surface->ptr || !destination || !enc->cx || !enc->cy)
 		return false;
 
 	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1;
 	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
+	if (row_bytes > SIZE_MAX / enc->cy || destination_pitch < row_bytes || surface->pitch < row_bytes)
+		return false;
+
 	CUDA_MEMCPY2D copy = {0};
 	copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
 	copy.srcDevice = surface->ptr;
@@ -336,26 +361,46 @@ bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *
 
 void cuda_free_recon_surfaces(struct nvenc_data *enc)
 {
-	if (!enc->cu_ctx || !enc->recon_surfaces.num)
+	if (!enc || !enc->recon_surfaces.num)
 		return;
 
-	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
-		return;
+	const bool can_free_device_memory =
+		enc->cu_ctx && cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent");
 
 	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
 		struct nv_cuda_recon_surface *surface = &enc->recon_surfaces.array[i];
-		cuda_unmap_recon_surface(enc, surface);
-		if (surface->res) {
-			nv.nvEncUnregisterResource(enc->session, surface->res);
-			surface->res = NULL;
+
+		/* NVENC resource teardown does not require the CUDA context to be
+		 * current. Always try it, even if pushing the context failed. */
+		if (surface->mapped_res && enc->session) {
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(recon destroy)");
+			} else {
+				surface->mapped_res = NULL;
+			}
 		}
-		if (surface->ptr) {
-			cu->cuMemFree(surface->ptr);
-			surface->ptr = 0;
+
+		if (surface->res && enc->session) {
+			NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, surface->res);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(recon destroy)");
+			} else {
+				surface->res = NULL;
+			}
+		}
+
+		if (surface->ptr && can_free_device_memory) {
+			if (!cuda_error_check(enc, cu->cuMemFree(surface->ptr), __FUNCTION__, "cuMemFree(recon destroy)"))
+				error("CUDA reconstructed-frame allocation will remain owned by the encoder context until context destruction.");
+			else
+				surface->ptr = 0;
 		}
 	}
 
-	cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent");
+	if (can_free_device_memory &&
+	    !cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		error("Failed to restore the previous CUDA context while releasing reconstructed-frame surfaces.");
 }
 
 void cuda_free_surfaces(struct nvenc_data *enc)
