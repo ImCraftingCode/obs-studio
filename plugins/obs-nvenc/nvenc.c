@@ -1495,7 +1495,11 @@ static void nvenc_destroy(void *data)
 
 		bool received_packet = false;
 		do {
-			if (!nvenc_flush(enc, &discarded_packet, &received_packet)) {
+			const bool flush_succeeded = nvenc_flush(enc, &discarded_packet, &received_packet);
+			bfree(discarded_packet.data);
+			discarded_packet.data = NULL;
+			discarded_packet.size = 0;
+			if (!flush_succeeded) {
 				iterative_drain_succeeded = false;
 				error("Failed to drain iterative NVENC output during encoder destruction.");
 				break;
