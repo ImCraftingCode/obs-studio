@@ -25,6 +25,7 @@
 #define get_weak(encoder) ((obs_weak_encoder_t *)encoder->context.control)
 
 static void encoder_set_video(obs_encoder_t *encoder, video_t *video);
+static void obs_encoder_shutdown_internal(struct obs_encoder *encoder);
 
 struct obs_encoder_info *find_encoder(const char *id)
 {
