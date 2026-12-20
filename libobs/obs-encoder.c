@@ -763,9 +763,8 @@ static void maybe_clear_encoder_core_video_mix(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 }
 
-void obs_encoder_shutdown(obs_encoder_t *encoder)
+static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 {
-	pthread_mutex_lock(&encoder->init_mutex);
 	if (encoder->context.data) {
 		encoder->info.destroy(encoder->context.data);
 		encoder->context.data = NULL;
@@ -781,6 +780,12 @@ void obs_encoder_shutdown(obs_encoder_t *encoder)
 		da_free(encoder->paired_encoders);
 	}
 	obs_encoder_set_last_error(encoder, NULL);
+}
+
+void obs_encoder_shutdown(obs_encoder_t *encoder)
+{
+	pthread_mutex_lock(&encoder->init_mutex);
+	obs_encoder_shutdown_internal(encoder);
 	pthread_mutex_unlock(&encoder->init_mutex);
 }
 
@@ -884,7 +889,7 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
 
 		encoder->encoder_packet_times.num = 0;
-		obs_encoder_shutdown(encoder);
+		obs_encoder_shutdown_internal(encoder);
 		pthread_mutex_unlock(&encoder->init_mutex);
 
 		struct obs_encoder_group *group = encoder->encoder_group;
