@@ -32,11 +32,19 @@ static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 	return true;
 }
 
-static void nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
+static bool nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
-	if (bs->ptr) {
-		nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+	if (!bs->ptr)
+		return true;
+
+	NVENCSTATUS status = nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyBitstreamBuffer");
+		return false;
 	}
+
+	bs->ptr = NULL;
+	return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1454,7 +1462,12 @@ static void nvenc_destroy(void *data)
 	}
 
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
-		nv_bitstream_free(enc, &enc->bitstreams.array[i]);
+		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
+			/* NVENC may still reference this output buffer. Keep the
+			 * session and all encoder-owned resources alive. */
+			error("NVENC bitstream-buffer destruction failed; retaining encoder resources.");
+			return;
+		}
 	}
 #ifdef _WIN32
 	d3d11_free_textures(enc);
