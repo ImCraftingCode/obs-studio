@@ -103,7 +103,9 @@ struct nvenc_iterative_frame {
 	bool lookahead_ready;
 	bool encode_submitted;
 	bool state_restored;
-	bool hidden;
+	bool deferred;
+	bool overlay_pending;
+	bool overlay_emitted;
 };
 
 struct nvenc_data {
@@ -136,6 +138,9 @@ struct nvenc_data {
 	bool iterative_state_slots[NVENC_ITERATIVE_MAX_CANDIDATES];
 	uint32_t iterative_state_buffer_count;
 	uint32_t iterative_ready_outputs;
+	uint32_t iterative_deferred_count;
+	uint32_t iterative_lookahead_ready_count;
+	uint64_t iterative_output_sequence;
 	size_t iterative_next_surface;
 	size_t iterative_next_recon_surface;
 	uint32_t iterative_next_display_frame_idx;

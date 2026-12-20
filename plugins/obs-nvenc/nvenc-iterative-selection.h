@@ -9,6 +9,40 @@
  * Pure candidate-quality policy shared by the NVENC implementation and the
  * hardware-independent logic checks in obs-nvenc-test.
  */
+
+/*
+ * State-buffer ownership is session-wide, not per-frame. Candidate states
+ * remain occupied until a selected state is restored for that source frame.
+ */
+static inline bool nvenc_iterative_state_slot_acquire(bool slots[NVENC_ITERATIVE_MAX_CANDIDATES],
+						      uint32_t slot_count, uint32_t *slot_index)
+{
+	if (!slots || !slot_index || slot_count == 0 || slot_count > NVENC_ITERATIVE_MAX_CANDIDATES)
+		return false;
+
+	for (uint32_t index = 0; index < slot_count; index++) {
+		if (slots[index])
+			continue;
+
+		slots[index] = true;
+		*slot_index = index;
+		return true;
+	}
+
+	return false;
+}
+
+static inline bool nvenc_iterative_state_slot_release(bool slots[NVENC_ITERATIVE_MAX_CANDIDATES],
+						      uint32_t slot_count, uint32_t slot_index)
+{
+	if (!slots || slot_count == 0 || slot_count > NVENC_ITERATIVE_MAX_CANDIDATES ||
+	    slot_index >= slot_count || !slots[slot_index])
+		return false;
+
+	slots[slot_index] = false;
+	return true;
+}
+
 struct nvenc_iterative_measurement {
 	double luma_psnr;
 	uint64_t bitstream_size;

@@ -716,6 +716,31 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_next_qp_delta(above, 1, target, -51, 51, &next_delta) || next_delta <= 0)
 		return false;
 
+
+	/* State slots are pooled across in-flight frames, not reset per frame. */
+	bool state_slots[NVENC_ITERATIVE_MAX_CANDIDATES] = {0};
+	uint32_t state_slot_a = UINT32_MAX, state_slot_b = UINT32_MAX;
+	if (!nvenc_iterative_state_slot_acquire(state_slots, 3, &state_slot_a) || state_slot_a != 0)
+		return false;
+	if (!nvenc_iterative_state_slot_acquire(state_slots, 3, &state_slot_b) || state_slot_b != 1)
+		return false;
+	uint32_t state_slot_c = UINT32_MAX;
+	if (!nvenc_iterative_state_slot_acquire(state_slots, 3, &state_slot_c) || state_slot_c != 2)
+		return false;
+	uint32_t unavailable_slot = UINT32_MAX;
+	if (nvenc_iterative_state_slot_acquire(state_slots, 3, &unavailable_slot))
+		return false;
+	if (!nvenc_iterative_state_slot_release(state_slots, 3, state_slot_b))
+		return false;
+	if (nvenc_iterative_state_slot_release(state_slots, 3, state_slot_b))
+		return false;
+	if (!nvenc_iterative_state_slot_acquire(state_slots, 3, &unavailable_slot) || unavailable_slot != state_slot_b)
+		return false;
+	if (nvenc_iterative_state_slot_acquire(state_slots, 33, &unavailable_slot))
+		return false;
+	if (nvenc_iterative_state_slot_release(state_slots, 3, 3))
+		return false;
+
 	/* A bracket proposal must be legal and must not repeat an evaluated delta. */
 	struct nvenc_iterative_measurement bracket[] = {
 		{38.0, 180, -4, 0, true},
