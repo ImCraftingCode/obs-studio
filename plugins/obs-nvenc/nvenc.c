@@ -2538,7 +2538,10 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		if (lock.bitstreamSizeInBytes) {
 			output.data = bmemdup(lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
 			if (!output.data) {
-				nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+				NVENCSTATUS unlock_status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+				if (NV_FAILED(unlock_status))
+					nv_failed(enc->encoder, unlock_status, __FUNCTION__,
+						  "nvEncUnlockBitstream(iterative allocation failure)");
 				error("Failed to copy iterative NVENC bitstream buffer %zu.", output_index);
 				return false;
 			}
