@@ -1795,6 +1795,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	struct nvenc_packet best_packet = {0};
 	double best_psnr = -1.0;
 	uint32_t best_state = 0;
+	uint32_t candidate_display_idx = UINT32_MAX;
 	bool best_meets_target = false;
 	size_t output_index = enc->next_bitstream;
 	bool success = false;
@@ -1927,9 +1928,17 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		locked_bitstream = bitstream;
 		bitstream_locked = true;
 
-		if (lock.frameIdxDisplay != base_params.frameIdx) {
-			error("Iterative NVENC returned display frame %u for candidate frame %u; this IP-only mode requires synchronous display order.",
-			      lock.frameIdxDisplay, base_params.frameIdx);
+		if (candidate_display_idx == UINT32_MAX)
+			candidate_display_idx = lock.frameIdxDisplay;
+		else if (lock.frameIdxDisplay != candidate_display_idx) {
+			error("Iterative NVENC candidate output changed display frame from %u to %u.",
+			      candidate_display_idx, lock.frameIdxDisplay);
+			goto cleanup;
+		}
+
+		if (lock.outputTimeStamp != (uint64_t)frame->pts) {
+			error("Iterative NVENC returned timestamp %llu for input timestamp %llu.",
+			      (unsigned long long)lock.outputTimeStamp, (unsigned long long)frame->pts);
 			goto cleanup;
 		}
 

@@ -339,6 +339,55 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 	return true;
 }
 
+static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	bool enabled = obs_data_get_bool(settings, "iterative_encoding");
+
+	if (enabled && (lossless || uhq)) {
+		obs_data_set_bool(settings, "iterative_encoding", false);
+		enabled = false;
+	}
+
+	p = obs_properties_get(ppts, "iterative_encoding");
+	if (p)
+		obs_property_set_enabled(p, !lossless && !uhq);
+
+	p = obs_properties_get(ppts, "iterative_target_psnr");
+	if (p)
+		obs_property_set_enabled(p, enabled);
+
+	p = obs_properties_get(ppts, "iterative_max_iterations");
+	if (p)
+		obs_property_set_enabled(p, enabled);
+
+	static const char *const constrained_properties[] = {
+		"bf",
+		"bframe_ref_mode",
+		"lookahead",
+		"lookahead_depth",
+		"lookahead_level",
+		"temporal_filter",
+		"multipass",
+		"split_encode",
+	};
+
+	for (size_t i = 0; i < sizeof(constrained_properties) / sizeof(constrained_properties[0]); i++) {
+		p = obs_properties_get(ppts, constrained_properties[i]);
+		if (p)
+			obs_property_set_enabled(p, !enabled && !uhq && !lossless);
+	}
+
+	if (enabled && obs_data_get_int(settings, "aq_mode") == NVENC_AQ_TEMPORAL)
+		obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
+
+	aq_mode_modified(ppts, NULL, settings);
+	return true;
+}
+
 static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(p);
@@ -357,9 +406,10 @@ static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_
 	for (size_t i = 0; i < sizeof(preset_managed_properties) / sizeof(preset_managed_properties[0]); i++) {
 		obs_property_t *property = obs_properties_get(ppts, preset_managed_properties[i]);
 		if (property)
-			obs_property_set_enabled(property, !uhq);
+			obs_property_set_enabled(property, !uhq && !obs_data_get_bool(settings, "iterative_encoding"));
 	}
 
+	iterative_modified(ppts, NULL, settings);
 	return true;
 }
 
@@ -401,6 +451,7 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	lookahead_modified(ppts, NULL, settings);
 	aq_mode_modified(ppts, NULL, settings);
 	tuning_modified(ppts, NULL, settings);
+	iterative_modified(ppts, NULL, settings);
 
 	return true;
 }
@@ -472,6 +523,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->iterative_encoding && caps->recon_output) {
 		p = obs_properties_add_bool(props, "iterative_encoding", obs_module_text("IterativeEncoding"));
 		obs_property_set_long_description(p, obs_module_text("IterativeEncoding.ToolTip"));
+		obs_property_set_modified_callback(p, iterative_modified);
 		p = obs_properties_add_float(props, "iterative_target_psnr", obs_module_text("IterativeTargetPSNR"),
 					     25.0, 55.0, 0.1);
 		obs_property_float_set_suffix(p, " dB");
