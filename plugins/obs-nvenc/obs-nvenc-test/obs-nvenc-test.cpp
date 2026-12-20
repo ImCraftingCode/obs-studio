@@ -783,6 +783,33 @@ static bool iterative_selection_logic_tests()
 		return false;
 
 
+
+	/* HEVC iterative UHQ requires external lookahead; internal stays disabled. */
+	if (!nvenc_hevc_iterative_uhq_requires_ext_lookahead(true, true, true) ||
+	    nvenc_hevc_iterative_uhq_requires_ext_lookahead(true, true, false) ||
+	    nvenc_hevc_iterative_uhq_requires_ext_lookahead(false, true, true) ||
+	    !nvenc_iterative_internal_lookahead_disabled(true) ||
+	    nvenc_iterative_internal_lookahead_disabled(false))
+		return false;
+
+	/* HEVC 16-state-buffer budget. */
+	if (!nvenc_hevc_state_budget_ok(3, 4) || nvenc_hevc_state_budget_ok(14, 4) ||
+	    nvenc_hevc_state_budget_ok(1, 0))
+		return false;
+
+	/* HEVC recon follows decode-order output index; AV1 does not. */
+	if (!nvenc_hevc_recon_follows_decode_order(true, false) ||
+	    nvenc_hevc_recon_follows_decode_order(false, true) ||
+	    nvenc_hevc_recon_follows_decode_order(true, true))
+		return false;
+
+	size_t recon = SIZE_MAX;
+	size_t candidate_recon[2] = {3, 7};
+	if (!nvenc_iterative_recon_index(false, candidate_recon, 2, 0, 5, &recon) || recon != 5)
+		return false;
+	if (!nvenc_iterative_recon_index(true, candidate_recon, 2, 1, 5, &recon) || recon != 7)
+		return false;
+
 	/* Shared production helpers: activation and soft-encoder reroute. */
 	if (nvenc_codec_supports_iterative(CODEC_H264) ||
 	    !nvenc_codec_supports_iterative(CODEC_HEVC) ||

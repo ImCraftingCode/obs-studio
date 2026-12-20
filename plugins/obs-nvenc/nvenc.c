@@ -445,6 +445,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("IterativeUnsupported"));
 			return false;
 		}
+		if (enc->codec == CODEC_HEVC &&
+		    !nvenc_hevc_state_budget_ok(enc->iterative_max_iterations, (uint32_t)enc->props.bf)) {
+			NV_FAIL(obs_module_text("IterativeStateBuffersInsufficient"));
+			return false;
+		}
 		if (enc->props.bf < 0 ||
 		    (uint64_t)enc->iterative_max_iterations + (uint64_t)enc->props.bf >
 			    (uint64_t)enc->iterative_state_buffer_count) {
@@ -508,7 +513,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	if (enc->iterative_enabled && lookahead) {
-		/* SDK 13.1 requires external lookahead for iterative temporal filtering/level. */
+		/* SDK 13.1 requires external lookahead for iterative temporal filtering/level.
+		 * HEVC iterative UHQ always takes this path when lookahead is required. */
 		config->rcParams.enableLookahead = 0;
 #ifdef NVENC_12_1_OR_LATER
 		config->rcParams.enableExtLookahead = 1;

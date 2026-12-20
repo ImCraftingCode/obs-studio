@@ -452,3 +452,27 @@ static inline bool nvenc_iterative_ring_release(bool *in_use, uint32_t ring_size
 	return true;
 }
 
+
+/* HEVC iterative + UHQ decisions. Used by production config and tests. */
+static inline bool nvenc_hevc_iterative_uhq_requires_ext_lookahead(bool hevc, bool iterative, bool uhq)
+{
+	return hevc && iterative && uhq;
+}
+
+static inline bool nvenc_iterative_internal_lookahead_disabled(bool iterative)
+{
+	return iterative;
+}
+
+static inline bool nvenc_hevc_state_budget_ok(uint32_t max_iterations, uint32_t bframes)
+{
+	/* HEVC has at most 16 state buffers. Iterations plus B-frame reordering
+	 * must fit. */
+	return max_iterations >= 2 && (uint64_t)max_iterations + (uint64_t)bframes <= 16;
+}
+
+static inline bool nvenc_hevc_recon_follows_decode_order(bool hevc, bool av1)
+{
+	return hevc && !av1;
+}
+
