@@ -302,9 +302,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->config = preset_config.presetCfg;
 
 	int keyint = (int)enc->props.keyint_sec * voi->fps_num / voi->fps_den;
-	get_user_arg_int(enc, "keyint", &keyint);
-	if (!obs_data_has_user_value(settings, "keyint_sec"))
+	if (!obs_data_has_user_value(settings, "keyint_sec")) {
+		get_user_arg_int(enc, "keyint", &keyint);
 		get_user_arg_int(enc, "gopLength", &keyint);
+	}
 
 	uint32_t gop_size = keyint > 0 ? keyint : 250;
 
@@ -320,20 +321,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			return false;
 		}
 		enc->props.bf = config->frameIntervalP - 1;
+	} else if (enc->props.frame_interval_p_override >= 0) {
+		const int legacy_frame_interval_p = (int)enc->props.frame_interval_p_override;
+		/* frameIntervalP=0 is the SDK's I-only pattern; 1 is IPP. */
+		config->frameIntervalP = legacy_frame_interval_p;
+		enc->props.bf = legacy_frame_interval_p > 1 ? legacy_frame_interval_p - 1 : 0;
 	} else {
-		int legacy_frame_interval_p;
-		if (!obs_data_has_user_value(settings, "bf") &&
-		    get_user_arg_int(enc, "frameIntervalP", &legacy_frame_interval_p)) {
-			if (legacy_frame_interval_p < 0 || legacy_frame_interval_p > 32) {
-				NV_FAIL(obs_module_text("BFramesUnsupported"));
-				return false;
-			}
-			/* frameIntervalP=0 is the SDK's I-only pattern; 1 is IPP. */
-			config->frameIntervalP = legacy_frame_interval_p;
-			enc->props.bf = legacy_frame_interval_p > 1 ? legacy_frame_interval_p - 1 : 0;
-		} else {
-			config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
-		}
+		config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
 	}
 
 	/* Look-ahead */

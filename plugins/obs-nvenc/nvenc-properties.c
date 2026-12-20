@@ -37,18 +37,12 @@ static bool is_legacy_migrated_option(const char *name)
 static void migrate_legacy_int_setting(obs_data_t *settings, const char *name, int64_t *destination,
 				       int64_t value)
 {
-	if (obs_data_has_user_value(settings, name))
-		return;
-
 	obs_data_set_int(settings, name, value);
 	*destination = value;
 }
 
 static void migrate_legacy_bool_setting(obs_data_t *settings, const char *name, bool *destination, bool value)
 {
-	if (obs_data_has_user_value(settings, name))
-		return;
-
 	obs_data_set_bool(settings, name, value);
 	*destination = value;
 }
@@ -75,10 +69,13 @@ static void migrate_legacy_nvenc_options(struct nvenc_properties *props, obs_dat
 		}
 
 		if (strcmp(option->name, "frameIntervalP") == 0) {
-			/* Applied in init_encoder_base so I-only (0) and IPP (1) remain distinct. */
-			if (value < 0 || value > 32)
+			if (value < 0 || value > 32) {
 				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy frameIntervalP=%lld.",
 				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "frame_interval_p_override",
+						   &props->frame_interval_p_override, value);
 		} else if (strcmp(option->name, "enableLookahead") == 0) {
 			if (value != 0 && value != 1) {
 				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableLookahead=%lld.",
@@ -134,17 +131,54 @@ static void migrate_legacy_nvenc_options(struct nvenc_properties *props, obs_dat
 		}
 	}
 
-	if (!obs_data_has_user_value(settings, "aq_mode")) {
-		const bool spatial_aq = legacy_enable_aq_seen ? legacy_enable_aq : legacy_adaptive_quantization;
-		const bool temporal_aq = legacy_enable_temporal_aq_seen && legacy_enable_temporal_aq;
-		if (legacy_enable_aq_seen || legacy_enable_temporal_aq_seen || legacy_adaptive_quantization) {
-			const enum nvenc_aq_mode mode =
-				spatial_aq ? NVENC_AQ_SPATIAL : (temporal_aq ? NVENC_AQ_TEMPORAL : NVENC_AQ_DISABLED);
-			migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, mode);
-			if (spatial_aq && temporal_aq)
-				blog(LOG_WARNING, "[obs-nvenc] Legacy profile enabled both Spatial and Temporal AQ; preserving Spatial AQ.");
-		}
+	const bool legacy_aq_option_seen = legacy_enable_aq_seen || legacy_enable_temporal_aq_seen;
+	const bool spatial_aq = legacy_enable_aq_seen ? legacy_enable_aq : legacy_adaptive_quantization;
+	const bool temporal_aq = legacy_enable_temporal_aq_seen && legacy_enable_temporal_aq;
+	if (legacy_aq_option_seen) {
+		const enum nvenc_aq_mode mode =
+			spatial_aq ? NVENC_AQ_SPATIAL : (temporal_aq ? NVENC_AQ_TEMPORAL : NVENC_AQ_DISABLED);
+		migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, mode);
+		if (spatial_aq && temporal_aq)
+			blog(LOG_WARNING, "[obs-nvenc] Legacy profile enabled both Spatial and Temporal AQ; preserving Spatial AQ.");
+	} else if (!obs_data_has_user_value(settings, "aq_mode") && legacy_adaptive_quantization) {
+		migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, NVENC_AQ_SPATIAL);
 	}
+}
+
+static void remove_migrated_legacy_options(struct nvenc_properties *props, obs_data_t *settings)
+{
+	bool removed = false;
+	bool first = true;
+	struct dstr remaining = {0};
+
+	for (size_t idx = 0; idx < props->opts.count; idx++) {
+		const struct obs_option *option = &props->opts.options[idx];
+		if (is_legacy_migrated_option(option->name)) {
+			removed = true;
+			continue;
+		}
+
+		if (!first)
+			dstr_cat(&remaining, " ");
+		dstr_catf(&remaining, "%s=%s", option->name, option->value);
+		first = false;
+	}
+
+	/* Preserve tokens the legacy parser did not recognise. */
+	for (size_t idx = 0; idx < props->opts.ignored_word_count; idx++) {
+		if (!first)
+			dstr_cat(&remaining, " ");
+		dstr_cat(&remaining, props->opts.ignored_words[idx]);
+		first = false;
+	}
+
+	if (removed) {
+		obs_free_options(props->opts);
+		obs_data_set_string(settings, "opts", remaining.array ? remaining.array : "");
+		props->opts_str = obs_data_get_string(settings, "opts");
+		props->opts = obs_parse_options(props->opts_str);
+	}
+	dstr_free(&remaining);
 }
 
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
@@ -155,6 +189,7 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->cqp = obs_data_get_int(settings, "cqp");
 	props->device = obs_data_get_int(settings, "device");
 	props->bf = obs_data_get_int(settings, "bf");
+	props->frame_interval_p_override = obs_data_get_int(settings, "frame_interval_p_override");
 	props->bframe_ref_mode = obs_data_get_int(settings, "bframe_ref_mode");
 	props->split_encode = obs_data_get_int(settings, "split_encode");
 	props->target_quality = obs_data_get_int(settings, "target_quality");
@@ -180,6 +215,8 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 		props->opts = obs_parse_options(props->opts_str);
 	}
 	migrate_legacy_nvenc_options(props, settings);
+	if (obs_data_has_user_value(settings, "opts"))
+		remove_migrated_legacy_options(props, settings);
 
 	/* Retain settings object until destroyed since we use its strings. */
 	obs_data_addref(settings);
@@ -197,6 +234,7 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "device", -1);
 	const int default_bframes = caps->bframes > 1 ? 2 : caps->bframes;
 	obs_data_set_default_int(settings, "bf", default_bframes);
+	obs_data_set_default_int(settings, "frame_interval_p_override", -1);
 
 	/* Keep optional quality/performance features opt-in. */
 	obs_data_set_default_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
@@ -275,7 +313,10 @@ static bool aq_mode_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 
 static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
-	UNUSED_PARAMETER(p);
+	/* A direct B-frame edit supersedes the migrated legacy GOP pattern.
+	 * A NULL property means this callback came from lookahead_modified(). */
+	if (p)
+		obs_data_set_int(settings, "frame_interval_p_override", -1);
 
 	const int bframes = (int)obs_data_get_int(settings, "bf");
 	const int depth_limit = 31 - bframes;

@@ -44,6 +44,7 @@ struct nvenc_properties {
 	int64_t cqp;
 	int64_t device;
 	int64_t bf;
+	int64_t frame_interval_p_override;
 	int64_t bframe_ref_mode;
 	int64_t split_encode;
 	int64_t target_quality;
