@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <math.h>
+#include <stddef.h>
 
 /* ========================================================================= */
 
@@ -1773,6 +1774,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	struct nvenc_packet best_packet = {0};
 	double best_psnr = -1.0;
 	uint32_t best_state = 0;
+	bool best_meets_target = false;
 	size_t output_index = enc->next_bitstream;
 	bool success = false;
 	bool recon_mapped = false;
@@ -1970,14 +1972,18 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		}
 
 		if (psnr >= target_psnr) {
-			/* Candidate order is high QP to low QP: the first passing
-			 * candidate is the lowest-bitrate candidate meeting the target. */
-			bfree(best_packet.data);
-			best_packet = output;
-			best_psnr = psnr;
-			best_state = candidate;
-		} else if (psnr > best_psnr ||
-			   (psnr == best_psnr && (best_packet.data == NULL || output.size < best_packet.size))) {
+			if (!best_meets_target || output.size < best_packet.size) {
+				bfree(best_packet.data);
+				best_packet = output;
+				best_psnr = psnr;
+				best_state = candidate;
+				best_meets_target = true;
+			} else {
+				bfree(output.data);
+			}
+		} else if (!best_meets_target &&
+			   (psnr > best_psnr ||
+			    (psnr == best_psnr && (best_packet.data == NULL || output.size < best_packet.size)))) {
 			bfree(best_packet.data);
 			best_packet = output;
 			best_psnr = psnr;
@@ -1988,9 +1994,6 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 		if (++output_index == enc->buf_count)
 			output_index = 0;
-
-		if (psnr >= target_psnr)
-			break;
 	}
 
 	if (!best_packet.data) {
