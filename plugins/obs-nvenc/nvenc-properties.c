@@ -640,7 +640,17 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
 	const int configured_bframes = (int)obs_data_get_int(settings, "bf");
-	const int available_iterations = state_buffer_count - max(0, configured_bframes);
+	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
+	const int effective_configured_bframes =
+		legacy_frame_interval >= 0 ? max(0, legacy_frame_interval - 1) : max(0, configured_bframes);
+	/*
+	 * UHQ owns the B-frame pattern through its selected preset. The exact
+	 * frameIntervalP is resolved when the encoder session is initialized, so
+	 * use the device maximum here rather than exposing a candidate count that
+	 * could exceed the state-buffer budget for the preset-selected GOP.
+	 */
+	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
+	const int available_iterations = state_buffer_count - effective_bframes;
 	const bool iterative_available = !lossless && caps->iterative_encoding && caps->recon_output &&
 					 available_iterations >= 2;
 	set_property_enabled(props, "iterative_encoding", iterative_available);
