@@ -1308,8 +1308,12 @@ static void nvenc_destroy(void *data)
 	if (enc->encode_started) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		nv.nvEncEncodePicture(enc->session, &params);
-		get_encoded_packet(enc, true);
+		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT)
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+
+		if (!get_encoded_packet(enc, true))
+			error("Failed to retrieve pending NVENC output during encoder destruction.");
 	}
 
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
@@ -1322,8 +1326,11 @@ static void nvenc_destroy(void *data)
 #endif
 	cuda_free_surfaces(enc);
 
-	if (enc->session)
-		nv.nvEncDestroyEncoder(enc->session);
+	if (enc->session) {
+		NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
+		enc->session = NULL;
+	}
 
 #ifdef _WIN32
 	d3d11_free(enc);

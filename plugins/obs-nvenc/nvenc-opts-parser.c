@@ -182,7 +182,7 @@ static bool apply_h264_opt(struct obs_option *opt, NV_ENC_CONFIG_H264 *nv_conf)
 	}
 
 
-	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32, 0, UINT32_MAX)
 	APPLY_BIT_OPT(enableFillerDataInsertion, 1)
 
 	return false;
@@ -196,8 +196,8 @@ static bool apply_hevc_opt(struct obs_option *opt, NV_ENC_CONFIG_HEVC *nv_conf)
 		return true;
 	}
 
-	APPLY_INT_OPT(tier, uint32_t, PRIu32)
-	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
+	APPLY_INT_OPT(tier, uint32_t, PRIu32, 0, UINT32_MAX)
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32, 0, UINT32_MAX)
 
 	APPLY_BIT_OPT(enableFillerDataInsertion, 1)
 
@@ -206,11 +206,11 @@ static bool apply_hevc_opt(struct obs_option *opt, NV_ENC_CONFIG_HEVC *nv_conf)
 
 static bool apply_av1_opt(struct obs_option *opt, NV_ENC_CONFIG_AV1 *nv_conf)
 {
-	APPLY_INT_OPT(level, uint32_t, PRIu32)
-	APPLY_INT_OPT(tier, uint32_t, PRIu32)
-	APPLY_INT_OPT(numTileColumns, uint32_t, PRIu32)
-	APPLY_INT_OPT(numTileRows, uint32_t, PRIu32)
-	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
+	APPLY_INT_OPT(level, uint32_t, PRIu32, 0, UINT32_MAX)
+	APPLY_INT_OPT(tier, uint32_t, PRIu32, 0, UINT32_MAX)
+	APPLY_INT_OPT(numTileColumns, uint32_t, PRIu32, 0, UINT32_MAX)
+	APPLY_INT_OPT(numTileRows, uint32_t, PRIu32, 0, UINT32_MAX)
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32, 0, UINT32_MAX)
 
 	APPLY_BIT_OPT(enableBitstreamPadding, 1)
 
@@ -260,10 +260,8 @@ static bool is_rate_control_option(const char *name)
 {
 	static const char *const rate_control_options[] = {
 		"constQP", "minQP", "maxQP", "initialRCQP",
-		"averageBitRate", "maxBitRate", "vbvBufferSize", "vbvInitialDelay",
-		"targetQuality", "targetQualityLSB", "cbQPIndexOffset", "crQPIndexOffset",
+		"cbQPIndexOffset", "crQPIndexOffset",
 		"enableMinQP", "enableMaxQP", "enableInitialRCQP",
-		"disableIadapt", "disableBadapt",
 	};
 
 	for (size_t i = 0; i < sizeof(rate_control_options) / sizeof(rate_control_options[0]); i++) {
