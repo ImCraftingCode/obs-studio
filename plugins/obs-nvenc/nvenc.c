@@ -1313,7 +1313,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->iterative_frame_idx = 0;
 
 	nvenc_properties_read(&enc->props, settings);
-	enc->iterative_enabled = nvenc_codec_supports_iterative(codec) && enc->props.iterative_encoding;
+	enc->iterative_enabled = nvenc_iterative_enabled_for(codec, enc->props.iterative_encoding);
 	const uint32_t max_iterative_iterations = codec == CODEC_AV1 ? 32U : 16U;
 	const int64_t configured_iterations = enc->props.iterative_max_iterations;
 	enc->iterative_max_iterations =
@@ -1442,8 +1442,8 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 		}
 	}
 
-	if (texture && nvenc_codec_supports_iterative(codec) &&
-	    obs_data_get_bool(settings, "iterative_encoding")) {
+	if (nvenc_iterative_requires_soft_reroute(codec, obs_data_get_bool(settings, "iterative_encoding"),
+						 texture)) {
 		blog(LOG_INFO, "[obs-nvenc] iterative encoding requires retained CPU frames; routing through CUDA soft encoder");
 		goto reroute;
 	}

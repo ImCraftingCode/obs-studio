@@ -39,6 +39,28 @@ static inline bool nvenc_codec_supports_iterative(enum codec_type codec)
 	return codec == CODEC_HEVC || codec == CODEC_AV1;
 }
 
+/* Production decision: iterative mode is active only for an eligible codec
+ * with the setting enabled. A stale H.264 true setting stays inactive. */
+static inline bool nvenc_iterative_enabled_for(enum codec_type codec, bool setting)
+{
+	return nvenc_codec_supports_iterative(codec) && setting;
+}
+
+/* Production decision: a texture encoder is rerouted to the CUDA soft path
+ * only when iterative mode is active. Non-texture paths never reroute. */
+static inline bool nvenc_iterative_requires_soft_reroute(enum codec_type codec, bool setting, bool texture)
+{
+	return texture && nvenc_iterative_enabled_for(codec, setting);
+}
+
+/* Clear a persisted iterative setting on a codec that cannot use it.
+ * Call this before any callback or capability logic reads the setting. */
+static inline void nvenc_sanitize_iterative_setting(enum codec_type codec, bool *setting)
+{
+	if (setting && !nvenc_codec_supports_iterative(codec))
+		*setting = false;
+}
+
 static const char *get_codec_name(enum codec_type type)
 {
 	switch (type) {

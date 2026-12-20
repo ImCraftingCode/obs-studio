@@ -783,18 +783,38 @@ static bool iterative_selection_logic_tests()
 		return false;
 
 
-	/* Iterative encoding is available only for HEVC and AV1. */
+	/* Shared production helpers: activation and soft-encoder reroute. */
 	if (nvenc_codec_supports_iterative(CODEC_H264) ||
 	    !nvenc_codec_supports_iterative(CODEC_HEVC) ||
 	    !nvenc_codec_supports_iterative(CODEC_AV1))
 		return false;
 
-	/* A stale H.264 iterative setting must not enable iterative mode
-	 * or the texture-to-CUDA soft-encoder reroute. */
-	const bool h264_setting_would_enable = false; /* codec gate is mandatory */
-	const bool h264_iterative_active = nvenc_codec_supports_iterative(CODEC_H264) && true;
-	const bool h264_reroute = nvenc_codec_supports_iterative(CODEC_H264) && true;
-	if (h264_setting_would_enable || h264_iterative_active || h264_reroute)
+	/* H.264 never activates or reroutes, even with a stale true setting. */
+	if (nvenc_iterative_enabled_for(CODEC_H264, false) ||
+	    nvenc_iterative_enabled_for(CODEC_H264, true) ||
+	    nvenc_iterative_requires_soft_reroute(CODEC_H264, true, true))
+		return false;
+
+	/* HEVC/AV1 activate and reroute only when the setting is true and input is texture. */
+	if (!nvenc_iterative_enabled_for(CODEC_HEVC, true) ||
+	    !nvenc_iterative_enabled_for(CODEC_AV1, true) ||
+	    nvenc_iterative_enabled_for(CODEC_HEVC, false) ||
+	    nvenc_iterative_enabled_for(CODEC_AV1, false))
+		return false;
+	if (!nvenc_iterative_requires_soft_reroute(CODEC_HEVC, true, true) ||
+	    !nvenc_iterative_requires_soft_reroute(CODEC_AV1, true, true) ||
+	    nvenc_iterative_requires_soft_reroute(CODEC_HEVC, true, false) ||
+	    nvenc_iterative_requires_soft_reroute(CODEC_AV1, false, true))
+		return false;
+
+	/* Sanitisation clears a stale H.264 setting before callbacks consume it. */
+	bool stale = true;
+	nvenc_sanitize_iterative_setting(CODEC_H264, &stale);
+	if (stale)
+		return false;
+	bool hevc_ok = true;
+	nvenc_sanitize_iterative_setting(CODEC_HEVC, &hevc_ok);
+	if (!hevc_ok)
 		return false;
 
 	/* Output ring must never claim a slot the SDK may still own. */

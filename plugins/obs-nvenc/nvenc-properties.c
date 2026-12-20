@@ -553,10 +553,22 @@ static const char *const nvenc_codec_properties[] = {
 	"iterative_max_iterations", "opts",
 };
 
+static void nvenc_sanitize_settings_iterative(enum codec_type codec, obs_data_t *settings)
+{
+	if (!settings)
+		return;
+	bool setting = obs_data_get_bool(settings, "iterative_encoding");
+	nvenc_sanitize_iterative_setting(codec, &setting);
+	if (!setting)
+		obs_data_set_bool(settings, "iterative_encoding", false);
+}
+
 static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t *settings, enum codec_type codec)
 {
 	if (!props || !settings)
 		return;
+
+	nvenc_sanitize_settings_iterative(codec, settings);
 
 	int device = (int)obs_data_get_int(settings, "device");
 	if (device < 0)
@@ -653,10 +665,6 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	 */
 	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
 	const int available_iterations = state_buffer_count - effective_bframes;
-	/* Normalize a stale H.264 iterative setting before any callback uses it. */
-	if (!nvenc_codec_supports_iterative(codec) && obs_data_get_bool(settings, "iterative_encoding"))
-		obs_data_set_bool(settings, "iterative_encoding", false);
-
 	const bool iterative_available = nvenc_codec_supports_iterative(codec) && !lossless &&
 					 caps->iterative_encoding && caps->recon_output &&
 					 available_iterations >= 2;
@@ -717,6 +725,7 @@ static bool nvenc_modified_with_device_caps(void *priv, obs_properties_t *props,
 					    obs_data_t *settings, nvenc_property_modified_t callback)
 {
 	const enum codec_type codec = *(const enum codec_type *)priv;
+	nvenc_sanitize_settings_iterative(codec, settings);
 	const bool refresh = callback(props, property, settings);
 	apply_device_caps_to_properties(props, settings, codec);
 	return refresh;
@@ -760,6 +769,8 @@ static bool bframes_modified_device(void *priv, obs_properties_t *props, obs_pro
 
 obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *settings)
 {
+	nvenc_sanitize_settings_iterative(codec, settings);
+
 	obs_properties_t *props = obs_properties_create();
 	obs_property_t *p;
 
