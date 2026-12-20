@@ -144,10 +144,15 @@ static inline bool nvenc_iterative_mark_eos_submitted(bool *eos_submitted)
 	return true;
 }
 
-static inline bool nvenc_iterative_eos_status_supported(int status, int success_status,
-							int need_more_input_status)
+static inline bool nvenc_iterative_lookahead_eos_status_supported(int status, int success_status,
+								int need_more_input_status)
 {
 	return status == success_status || status == need_more_input_status;
+}
+
+static inline bool nvenc_iterative_encode_eos_succeeded(int status, int success_status)
+{
+	return status == success_status;
 }
 
 /* EOS can release one deferred PTD output or one pending AV1 overlay. */
@@ -155,14 +160,6 @@ static inline uint32_t nvenc_iterative_outputs_ready_after_eos(uint32_t deferred
 							       bool overlay_pending)
 {
 	return deferred_frames || overlay_pending ? 1U : 0U;
-}
-
-/* NEED_MORE_INPUT after the final encode EOS is only recoverable when the
- * iterative state machine has a known output/restore operation to perform. */
-static inline bool nvenc_iterative_eos_can_progress(uint32_t ready_outputs, uint32_t deferred_frames,
-						    bool overlay_pending)
-{
-	return ready_outputs || deferred_frames || overlay_pending;
 }
 
 /* OBS treats received_packet == false as the end of its flush loop. */

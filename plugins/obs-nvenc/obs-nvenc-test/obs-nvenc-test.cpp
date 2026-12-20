@@ -1005,10 +1005,17 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_mark_eos_submitted(NULL))
 		return false;
 
-	/* The two documented non-fatal EOS statuses are distinct from all errors. */
-	if (!nvenc_iterative_eos_status_supported(0, 0, 1) ||
-	    !nvenc_iterative_eos_status_supported(1, 0, 1) ||
-	    nvenc_iterative_eos_status_supported(2, 0, 1))
+	/* External lookahead may still need input until EOS releases a short stream. */
+	if (!nvenc_iterative_lookahead_eos_status_supported(0, 0, 1) ||
+	    !nvenc_iterative_lookahead_eos_status_supported(1, 0, 1) ||
+	    nvenc_iterative_lookahead_eos_status_supported(2, 0, 1))
+		return false;
+
+	/* The final encode EOS must succeed; NEED_MORE_INPUT cannot be satisfied
+	 * by resubmitting EOS after the end of the source stream. */
+	if (!nvenc_iterative_encode_eos_succeeded(0, 0) ||
+	    nvenc_iterative_encode_eos_succeeded(1, 0) ||
+	    nvenc_iterative_encode_eos_succeeded(2, 0))
 		return false;
 
 	/* A single EOS can start draining deferred PTD/AV1 output, but it cannot
@@ -1016,11 +1023,7 @@ static bool iterative_selection_logic_tests()
 	if (nvenc_iterative_outputs_ready_after_eos(0, false) != 0 ||
 	    nvenc_iterative_outputs_ready_after_eos(1, false) != 1 ||
 	    nvenc_iterative_outputs_ready_after_eos(0, true) != 1 ||
-	    nvenc_iterative_outputs_ready_after_eos(3, true) != 1 ||
-	    nvenc_iterative_eos_can_progress(0, 0, false) ||
-	    !nvenc_iterative_eos_can_progress(1, 0, false) ||
-	    !nvenc_iterative_eos_can_progress(0, 1, false) ||
-	    !nvenc_iterative_eos_can_progress(0, 0, true))
+	    nvenc_iterative_outputs_ready_after_eos(3, true) != 1)
 		return false;
 
 	/* A stream shorter than external lookahead still releases every retained

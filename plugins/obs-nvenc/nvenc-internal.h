@@ -130,6 +130,7 @@ struct nvenc_data {
 	uint32_t iterative_max_iterations;
 	bool eos_sent;
 	bool iterative_eos_submitted;
+	bool iterative_lookahead_eos_failed;
 	int64_t packet_timebase_num;
 
 	/* Frames retained until their selected NVENC state has been restored. */

@@ -2862,20 +2862,22 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 			return false;
 		}
 		NVENCSTATUS status = nv.nvEncLookaheadPicture(enc->session, &lookahead);
-		if (!nvenc_iterative_eos_status_supported(status, NV_ENC_SUCCESS, NV_ENC_ERR_NEED_MORE_INPUT)) {
+		if (!nvenc_iterative_lookahead_eos_status_supported(status, NV_ENC_SUCCESS,
+							    NV_ENC_ERR_NEED_MORE_INPUT)) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncLookaheadPicture(EOS)");
-			return false;
+			enc->iterative_lookahead_eos_failed = true;
+		} else {
+			uint32_t ready_frames = 0;
+			for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+				struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
+				if (frame && !frame->encode_submitted && !frame->state_restored)
+					ready_frames++;
+			}
+			/* EOS drains the lookahead queue. Replace (do not add to) the
+			 * pre-EOS ready count so repeated flush callbacks cannot double count. */
+			enc->iterative_lookahead_ready_count =
+				nvenc_iterative_ready_frames_after_lookahead_eos(ready_frames);
 		}
-		uint32_t ready_frames = 0;
-		for (size_t i = 0; i < enc->iterative_frames.num; i++) {
-			struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
-			if (frame && !frame->encode_submitted && !frame->state_restored)
-				ready_frames++;
-		}
-		/* EOS drains the lookahead queue. Replace (do not add to) the
-		 * pre-EOS ready count so repeated flush callbacks cannot double count. */
-		enc->iterative_lookahead_ready_count =
-			nvenc_iterative_ready_frames_after_lookahead_eos(ready_frames);
 #else
 		NV_FAIL("External lookahead requires NVENC SDK 12.1 or later.");
 		return false;
@@ -2906,28 +2908,18 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 			return false;
 		}
 		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
-		if (!nvenc_iterative_eos_status_supported(status, NV_ENC_SUCCESS, NV_ENC_ERR_NEED_MORE_INPUT)) {
+		if (nvenc_iterative_encode_eos_succeeded(status, NV_ENC_SUCCESS)) {
+			enc->eos_sent = true;
+			const bool overlay_pending = nvenc_iterative_has_overlay_pending(enc);
+			enc->iterative_ready_outputs +=
+				nvenc_iterative_outputs_ready_after_eos(enc->iterative_deferred_count, overlay_pending);
+		} else if (status == NV_ENC_ERR_NEED_MORE_INPUT) {
+			/* The API requires another real input frame after NEED_MORE_INPUT.
+			 * The stream is over, so do not retry EOS or pretend it drained. */
+			error("NVENC requested another input frame after the final iterative EOS marker.");
+		} else {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(iterative EOS)");
-			return false;
 		}
-
-		enc->eos_sent = true;
-		const bool overlay_pending = nvenc_iterative_has_overlay_pending(enc);
-		const uint32_t eos_ready_outputs =
-			nvenc_iterative_outputs_ready_after_eos(enc->iterative_deferred_count, overlay_pending);
-		if (status == NV_ENC_ERR_NEED_MORE_INPUT &&
-		    !nvenc_iterative_eos_can_progress(enc->iterative_ready_outputs,
-						      enc->iterative_deferred_count, overlay_pending)) {
-			error("NVENC requested more input after the final iterative EOS marker with no deferred output to drain.");
-			return false;
-		}
-		enc->iterative_ready_outputs += eos_ready_outputs;
-	}
-
-	/* A failed one-shot EOS must never be resubmitted by a later flush or destroy callback. */
-	if (enc->iterative_eos_submitted && !enc->eos_sent) {
-		error("Iterative NVENC EOS submission failed; refusing to submit another EOS marker.");
-		return false;
 	}
 
 	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
@@ -2936,6 +2928,16 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	if (enc->packets.num) {
 		nvenc_take_packet(enc, packet, received_packet);
 		return true;
+	}
+
+	/* Deliver all already-ready output before reporting a terminal EOS failure. */
+	if (enc->iterative_lookahead_eos_failed) {
+		error("External NVENC lookahead EOS failed; retained frames remain undrainable.");
+		return false;
+	}
+	if (enc->iterative_eos_submitted && !enc->eos_sent) {
+		error("Iterative NVENC encode EOS did not succeed; refusing to resubmit the EOS marker.");
+		return false;
 	}
 
 	if (enc->eos_sent &&
