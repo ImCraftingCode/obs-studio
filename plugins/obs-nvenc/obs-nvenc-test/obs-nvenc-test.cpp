@@ -865,7 +865,7 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_initial_decode_dts(INT64_MIN, false, 1, 1, &seed_dts))
 		return false;
 
-	/* OBS PTS advances by fps_den ticks per frame: 1001 ticks at 60000/1001. */
+	/* Decode DTS advances once per source frame, including skipped frames with no packet. */
 	int64_t next_dts = 0;
 	if (!nvenc_iterative_next_decode_dts(-2002, 1001, &next_dts) || next_dts != -1001 ||
 	    !nvenc_iterative_next_decode_dts(next_dts, 1001, &next_dts) || next_dts != 0 ||

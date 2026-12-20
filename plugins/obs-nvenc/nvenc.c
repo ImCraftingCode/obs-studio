@@ -2484,27 +2484,32 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	frame->state_restored = true;
 	frame->overlay_pending = frame->needs_overlay;
 
-	if (have_selected_packet) {
-		if (frame->needs_overlay) {
+	if (frame->needs_overlay) {
+		if (have_selected_packet) {
 			/* No-show candidates have no independent display timestamp or
 			 * OBS packet. Retain them for the next showable temporal unit. */
 			nvenc_iterative_queue_hidden_packet(enc, &frame->best_packet);
-		} else {
-			int64_t dts = 0;
-			const uint64_t duration = frame->duration ? frame->duration : 1;
-			if (!enc->iterative_has_last_dts ||
-			    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts, duration, &dts)) {
-				error("Cannot assign decode timestamp for iterative frame %u.", frame->frame_idx);
-				return false;
-			}
+		}
+	} else {
+		int64_t dts = 0;
+		const uint64_t duration = frame->duration ? frame->duration : 1;
+		if (!enc->iterative_has_last_dts ||
+		    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts, duration, &dts)) {
+			error("Cannot assign decode timestamp for iterative frame %u.", frame->frame_idx);
+			return false;
+		}
+
+		/* A rate-control-skipped frame still occupies its place in decode
+		 * order, even though no OBS packet is emitted for it. */
+		enc->iterative_last_dts = dts;
+		enc->iterative_has_last_dts = true;
+		if (have_selected_packet) {
 			if (enc->codec == CODEC_AV1) {
 				if (!nvenc_iterative_pack_hidden_packets(enc, &frame->best_packet, dts))
 					return false;
 			} else {
 				frame->best_packet.dts = dts;
 			}
-			enc->iterative_last_dts = dts;
-			enc->iterative_has_last_dts = true;
 			nvenc_iterative_queue_packet(enc, &frame->best_packet);
 		}
 	}
