@@ -2555,11 +2555,13 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			enc->iterative_deferred_count--;
 		}
 
-		const size_t recon_index = frame->candidate_recon_index[candidate_index];
-		if (recon_index >= enc->recon_surfaces.num) {
+		size_t recon_index = SIZE_MAX;
+		if (!nvenc_iterative_candidate_recon_index(frame->candidate_recon_index,
+						       frame->candidate_submitted, candidate_index, &recon_index) ||
+		    recon_index >= enc->recon_surfaces.num) {
 			bfree(output.data);
-			error("Iterative display frame %u references invalid reconstruction surface %zu.",
-			      frame->frame_idx, recon_index);
+			error("Iterative display frame %u candidate %u references an invalid reconstruction surface.",
+			      frame->frame_idx, candidate_index);
 			return false;
 		}
 

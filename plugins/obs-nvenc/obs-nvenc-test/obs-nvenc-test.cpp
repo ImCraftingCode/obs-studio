@@ -777,10 +777,16 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
-	/* Candidate reconstruction resources stay associated with their submitted
-	 * frame even when PTD returns bitstreams in a different output order. */
+	/* PTD may return the bitstream in a different output-ring position;
+	 * reconstruction still follows the matching candidate submission. */
 	const size_t candidate_recon_indices[] = {2, 4};
-	if (candidate_recon_indices[0] != 2 || candidate_recon_indices[1] != 4)
+	size_t candidate_recon_index = SIZE_MAX;
+	if (!nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 0, &candidate_recon_index) ||
+	    candidate_recon_index != 2 ||
+	    !nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 1, &candidate_recon_index) ||
+	    candidate_recon_index != 4 ||
+	    nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 2, &candidate_recon_index) ||
+	    nvenc_iterative_candidate_recon_index(NULL, 2, 0, &candidate_recon_index))
 		return false;
 
 	/* Display-frame association follows the returned display index, not input order. */
