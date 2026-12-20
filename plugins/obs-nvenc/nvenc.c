@@ -3113,6 +3113,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		if (!nvenc_iterative_mark_deferred_submission(err == NV_ENC_ERR_NEED_MORE_INPUT,
 							       &iterative_seed->deferred,
 								       &enc->iterative_deferred_count)) {
+			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
+						     (uint32_t)(enc->next_bitstream == 0 ? enc->buf_count - 1
+											 : enc->next_bitstream - 1));
+			enc->buffers_queued--;
 			error("NVENC iterative seed entered an invalid deferred-output state.");
 			return false;
 		}
