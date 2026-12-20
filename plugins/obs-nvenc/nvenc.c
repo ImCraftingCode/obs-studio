@@ -1468,7 +1468,8 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
 static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet);
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet);
-static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame);
+static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					  bool preserve_packet);
 static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_surface *surface,
 					const char *operation);
 
@@ -1519,7 +1520,7 @@ static void nvenc_destroy(void *data)
 	cuda_opengl_free(enc);
 #endif
 	for (size_t i = 0; i < enc->iterative_frames.num; i++)
-		nvenc_iterative_release_frame(enc, enc->iterative_frames.array[i]);
+		nvenc_iterative_release_frame(enc, enc->iterative_frames.array[i], false);
 	da_free(enc->iterative_frames);
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
@@ -1970,7 +1971,8 @@ static bool nvenc_iterative_has_overlay_pending(const struct nvenc_data *enc)
 	return false;
 }
 
-static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
+static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					  bool preserve_packet)
 {
 	if (!frame)
 		return true;
@@ -1989,8 +1991,11 @@ static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_i
 
 	bfree(frame->source_luma);
 	frame->source_luma = NULL;
-	bfree(frame->best_packet.data);
-	frame->best_packet.data = NULL;
+	if (!preserve_packet) {
+		bfree(frame->best_packet.data);
+		frame->best_packet.data = NULL;
+		frame->best_packet.size = 0;
+	}
 	return success;
 }
 
@@ -2003,7 +2008,7 @@ static bool nvenc_iterative_remove_frame(struct nvenc_data *enc, struct nvenc_it
 		if (enc->iterative_frames.array[i] != frame)
 			continue;
 
-		if (!nvenc_iterative_release_frame(enc, frame))
+		if (!nvenc_iterative_release_frame(enc, frame, false))
 			return false;
 		da_erase(enc->iterative_frames, i);
 		bfree(frame);
@@ -2029,6 +2034,61 @@ static bool nvenc_iterative_release_candidate_states(struct nvenc_data *enc,
 	}
 
 	return success;
+}
+
+static bool nvenc_iterative_prepend_packet(struct nvenc_packet *packet,
+					      const struct nvenc_packet *prefix)
+{
+	if (!packet || !prefix || !packet->data || !packet->size || !prefix->data || !prefix->size ||
+	    prefix->size > SIZE_MAX - packet->size)
+		return false;
+
+	const size_t total_size = prefix->size + packet->size;
+	uint8_t *combined = bmalloc(total_size);
+	if (!combined)
+		return false;
+
+	memcpy(combined, prefix->data, prefix->size);
+	memcpy(combined + prefix->size, packet->data, packet->size);
+	bfree(packet->data);
+	packet->data = combined;
+	packet->size = total_size;
+	return true;
+}
+
+static bool nvenc_iterative_pack_hidden_frames(struct nvenc_data *enc,
+					       struct nvenc_iterative_frame *show_frame)
+{
+	if (!enc || !show_frame || !show_frame->best_packet.data || !show_frame->best_packet.size)
+		return false;
+
+	/*
+	 * AV1 requires leading non-displayable frame data to be packed with the
+	 * first following displayable frame output. Candidate outputs from the
+	 * show frame are all scored first; only its selected output receives the
+	 * retained hidden-frame prefix.
+	 */
+	for (size_t i = enc->iterative_frames.num; i > 0; i--) {
+		struct nvenc_iterative_frame *hidden = enc->iterative_frames.array[i - 1];
+		if (!hidden || hidden == show_frame || !hidden->needs_overlay || !hidden->state_restored ||
+		    !hidden->overlay_pending || hidden->hidden_packed ||
+		    hidden->overlay_target_frame_idx != show_frame->frame_idx)
+			continue;
+
+		if (!hidden->best_packet.data || !hidden->best_packet.size ||
+		    !nvenc_iterative_prepend_packet(&show_frame->best_packet, &hidden->best_packet)) {
+			error("Failed to pack AV1 non-displayable frame %u with show frame %u.",
+			      hidden->frame_idx, show_frame->frame_idx);
+			return false;
+		}
+
+		bfree(hidden->best_packet.data);
+		hidden->best_packet.data = NULL;
+		hidden->best_packet.size = 0;
+		hidden->hidden_packed = true;
+	}
+
+	return true;
 }
 
 /* Queues one NVENC output buffer without merging independent AV1 frame outputs. */
@@ -2309,21 +2369,27 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	enc->iterative_last_dts = dts;
 	enc->iterative_has_last_dts = true;
 
-	if (!nvenc_iterative_release_frame(enc, frame))
+	if (!nvenc_iterative_release_frame(enc, frame, frame->needs_overlay))
 		return false;
 
 	frame->state_restored = true;
 	frame->overlay_pending = frame->needs_overlay;
 
 	/*
-	 * The selected non-displayable AV1 reference must be emitted now, before
-	 * the deferred B-frames. Its overlay is a later output in decode order
-	 * and is emitted as a separate packet when NVENC returns that buffer.
+	 * AV1 non-displayable reference data is retained and prepended to the
+	 * selected packet for the specific deferred show frame. Its OVERLAY is
+	 * still emitted later as a separate display packet.
 	 */
-	if (have_selected_packet)
-		nvenc_iterative_queue_packet(enc, &frame->best_packet);
-	if (!frame->overlay_pending && !nvenc_iterative_remove_frame(enc, frame))
-		return false;
+	if (frame->needs_overlay) {
+		/* Keep the selected hidden-frame bytes until its show frame is restored. */
+	} else {
+		if (have_selected_packet && !nvenc_iterative_pack_hidden_frames(enc, frame))
+			return false;
+		if (have_selected_packet)
+			nvenc_iterative_queue_packet(enc, &frame->best_packet);
+		if (!nvenc_iterative_remove_frame(enc, frame))
+			return false;
+	}
 
 	/* PTD releases one previously deferred frame per state restore. If no
 	 * deferred frame remains, an AV1 overlay may be the next output instead. */
@@ -2408,6 +2474,16 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
 				return false;
 			}
+			if (frame->best_packet.data && frame->best_packet.size) {
+				if (!nvenc_iterative_prepend_packet(&output, &frame->best_packet)) {
+					bfree(output.data);
+					error("Failed to pack skipped AV1 show output with hidden frame %u.", frame->frame_idx);
+					return false;
+				}
+				bfree(frame->best_packet.data);
+				frame->best_packet.data = NULL;
+				frame->best_packet.size = 0;
+			}
 			nvenc_iterative_queue_packet(enc, &output);
 			frame->overlay_pending = false;
 			if (!nvenc_iterative_remove_frame(enc, frame))
@@ -2441,6 +2517,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				if (older && older != frame &&
 				    nvenc_iterative_is_av1_non_displayable(frame->frame_idx, older->frame_idx, older->deferred)) {
 					frame->needs_overlay = true;
+					frame->overlay_target_frame_idx = older->frame_idx;
 					break;
 				}
 			}

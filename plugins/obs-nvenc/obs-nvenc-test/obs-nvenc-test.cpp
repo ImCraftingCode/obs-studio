@@ -749,6 +749,13 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
+	/* AV1 hidden-frame prefix is associated only with its first deferred show frame. */
+	if (!nvenc_iterative_overlay_targets_frame(true, true, true, false, 2, 2) ||
+	    nvenc_iterative_overlay_targets_frame(true, true, true, false, 2, 3) ||
+	    nvenc_iterative_overlay_targets_frame(true, true, true, true, 2, 2) ||
+	    nvenc_iterative_overlay_targets_frame(false, true, true, false, 2, 2))
+		return false;
+
 	/* Display-frame association follows the returned display index, not input order. */
 	if (!nvenc_iterative_frame_idx_matches(17, 17) ||
 	    nvenc_iterative_frame_idx_matches(17, 18))

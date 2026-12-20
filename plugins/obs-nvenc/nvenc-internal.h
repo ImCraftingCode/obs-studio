@@ -103,8 +103,10 @@ struct nvenc_iterative_frame {
 	bool encode_submitted;
 	bool state_restored;
 	bool deferred;
+	uint32_t overlay_target_frame_idx;
 	bool needs_overlay;
 	bool overlay_pending;
+	bool hidden_packed;
 };
 
 struct nvenc_data {

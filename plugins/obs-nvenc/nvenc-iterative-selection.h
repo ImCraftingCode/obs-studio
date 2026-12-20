@@ -112,6 +112,14 @@ static inline bool nvenc_iterative_overlay_dts(int64_t last_dts, uint64_t durati
 	return true;
 }
 
+static inline bool nvenc_iterative_overlay_targets_frame(bool needs_overlay, bool state_restored,
+						     bool overlay_pending, bool hidden_packed,
+						     uint32_t target_frame_idx, uint32_t show_frame_idx)
+{
+	return needs_overlay && state_restored && overlay_pending && !hidden_packed &&
+	       target_frame_idx == show_frame_idx;
+}
+
 struct nvenc_iterative_measurement {
 	double luma_psnr;
 	uint64_t bitstream_size;
