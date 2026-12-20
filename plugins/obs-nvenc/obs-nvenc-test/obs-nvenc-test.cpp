@@ -800,7 +800,8 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 
-	/* Dynamic reconfiguration is blocked until state and output queues drain. */
+	/* Dynamic reconfiguration ignores frames retained only by external lookahead,
+	 * but waits for active saved states and pending display outputs. */
 	bool safe_slots[3] = {false, false, false};
 	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0))
 		return false;

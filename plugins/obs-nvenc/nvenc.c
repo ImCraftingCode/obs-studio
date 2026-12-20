@@ -2146,16 +2146,27 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc,
 	if (!enc->iterative_reconfigure_pending)
 		return true;
 
-	uint32_t pending_inputs = 0;
+	/* A rate-control change cannot split the candidate set for one source
+	 * frame. Apply it only when that frame has not submitted any candidate. */
+	if (current_frame && current_frame->candidate_submitted)
+		return true;
+
+	uint32_t pending_display_outputs = 0;
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		const struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
-		if (frame && frame != current_frame && !frame->encode_submitted && !frame->state_restored)
-			pending_inputs++;
+		if (frame && frame->state_restored && frame->overlay_pending)
+			pending_display_outputs++;
 	}
 
+	/*
+	 * Inputs retained by external lookahead have not been submitted to the
+	 * encoder and remain valid across a rate-control-only reconfiguration.
+	 * State slots, delayed output, deferred PTD frames and AV1 overlays must
+	 * be clear before resetting the encoder's rate-control state.
+	 */
 	if (!nvenc_iterative_reconfigure_safe(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 					      (uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
-					      enc->iterative_deferred_count, pending_inputs))
+					      enc->iterative_deferred_count, pending_display_outputs))
 		return true;
 
 	return nvenc_apply_reconfigure(enc);
