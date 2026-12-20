@@ -2383,6 +2383,18 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		}
 
 		const uint32_t candidate_index = frame->candidate_completed;
+		if (candidate_index == 0 && enc->codec == CODEC_AV1) {
+			/* A non-displayable reference is identified by its display index
+			 * overtaking an older input that PTD deferred. Determine it from
+			 * actual frame association rather than the configured B-frame count. */
+			for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+				const struct nvenc_iterative_frame *older = enc->iterative_frames.array[i];
+				if (older && older != frame && older->deferred && older->frame_idx < frame->frame_idx) {
+					frame->needs_overlay = true;
+					break;
+				}
+			}
+		}
 		if (candidate_index == 0 && frame->deferred) {
 			frame->deferred = false;
 			if (!enc->iterative_deferred_count) {
@@ -2510,8 +2522,6 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 				return true;
 		} else {
 			frame->frame_idx = enc->iterative_frame_idx++;
-			frame->needs_overlay = enc->codec == CODEC_AV1 && enc->config.frameIntervalP > 1 &&
-					       enc->iterative_deferred_count != 0;
 
 			if (!nvenc_iterative_submit_candidate(enc, frame))
 				return false;
