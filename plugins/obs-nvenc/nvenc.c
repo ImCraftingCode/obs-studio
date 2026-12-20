@@ -2229,26 +2229,33 @@ static bool nvenc_process_iterative_pending(struct nvenc_data *enc, struct encod
 					   bool *received_packet)
 {
 	*received_packet = false;
-	if (!enc->iterative_frames.num)
-		return true;
 
-	struct nvenc_iterative_frame *queued = enc->iterative_frames.array[0];
-	da_erase(enc->iterative_frames, 0);
-	if (!queued || queued->input_surface_idx >= enc->surfaces.num) {
-		error("Iterative lookahead queue contains an invalid input-surface reference.");
-		nvenc_iterative_release_frame(enc, queued);
-		return false;
+	/* A single lookahead completion normally releases one frame. During EOS
+	 * drain, however, several retained frames may become ready together. Keep
+	 * consuming them until one encoded packet is available or the queue ends. */
+	while (enc->iterative_frames.num && !*received_packet) {
+		struct nvenc_iterative_frame *queued = enc->iterative_frames.array[0];
+		da_erase(enc->iterative_frames, 0);
+		if (!queued || queued->input_surface_idx >= enc->surfaces.num) {
+			error("Iterative lookahead queue contains an invalid input-surface reference.");
+			nvenc_iterative_release_frame(enc, queued);
+			return false;
+		}
+
+		struct encoder_frame retained_frame = {0};
+		retained_frame.data[0] = queued->source_luma;
+		retained_frame.linesize[0] = queued->source_luma_pitch;
+		retained_frame.pts = queued->pts;
+
+		struct nv_cuda_surface *surface = &enc->surfaces.array[queued->input_surface_idx];
+		const bool encode_success =
+			nvenc_encode_iterative_frame(enc, &retained_frame, surface, packet, received_packet);
+		const bool release_success = nvenc_iterative_release_frame(enc, queued);
+		if (!encode_success || !release_success)
+			return false;
 	}
 
-	struct encoder_frame retained_frame = {0};
-	retained_frame.data[0] = queued->source_luma;
-	retained_frame.linesize[0] = queued->source_luma_pitch;
-	retained_frame.pts = queued->pts;
-
-	struct nv_cuda_surface *surface = &enc->surfaces.array[queued->input_surface_idx];
-	const bool encode_success = nvenc_encode_iterative_frame(enc, &retained_frame, surface, packet, received_packet);
-	const bool release_success = nvenc_iterative_release_frame(enc, queued);
-	return encode_success && release_success;
+	return true;
 }
 
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
