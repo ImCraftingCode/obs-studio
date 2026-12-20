@@ -2129,7 +2129,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = input->mapped_res;
 	params.inputTimeStamp = (uint64_t)frame->pts;
-	params.inputDuration = 1;
+	params.inputDuration = frame->duration ? frame->duration : 1;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
@@ -2657,6 +2657,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	queued->input_surface_idx = (size_t)surface_offset;
 	queued->pts = frame->pts;
+	queued->duration = packet->timebase_num > 0 ? (uint64_t)packet->timebase_num : 1;
 	queued->source_luma_pitch = (uint32_t)row_bytes;
 	queued->seed = !enc->encode_started && enc->iterative_frames.num == 0 &&
 		       enc->iterative_frame_idx == 0;
@@ -2727,6 +2728,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = pic;
 	params.inputTimeStamp = (uint64_t)pts;
+	params.inputDuration = enc->iterative_enabled
+				? (enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1)
+				: 0;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
