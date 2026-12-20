@@ -1159,6 +1159,11 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 
 	enc->in_format = get_preferred_format(pref_format);
 
+	if (enc->iterative_enabled && enc->in_format == VIDEO_FORMAT_I444) {
+		NV_FAIL("Iterative reconstructed output supports NV12 or P010 input, not I444.");
+		return false;
+	}
+
 	if (enc->in_format == VIDEO_FORMAT_I444 && !support_444) {
 		NV_FAIL(obs_module_text("444Unsupported"));
 		return false;

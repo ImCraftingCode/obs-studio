@@ -244,10 +244,9 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 
 bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 {
-	const bool yuv444 = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
-	if (!yuv444 && enc->surface_format != NV_ENC_BUFFER_FORMAT_NV12 &&
+	if (enc->surface_format != NV_ENC_BUFFER_FORMAT_NV12 &&
 	    enc->surface_format != NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-		NV_FAIL("Iterative encoding requires NV12, P010 or CUDA YUV444 reconstructed output.");
+		NV_FAIL("Iterative reconstructed output supports NV12 or P010, not YUV444.");
 		return false;
 	}
 	if (!enc->cx || !enc->cy || !enc->buf_count) {
@@ -262,13 +261,7 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 		return false;
 	}
 
-	const size_t plane_count = yuv444 ? 3 : 1;
-	if ((size_t)enc->cy > SIZE_MAX / plane_count) {
-		NV_FAIL("Iterative reconstructed-frame plane height overflows size_t.");
-		return false;
-	}
-	const size_t height = yuv444 ? (size_t)enc->cy * plane_count
-				     : (size_t)enc->cy + enc->cy / 2;
+	const size_t height = (size_t)enc->cy + enc->cy / 2;
 	if (height > SIZE_MAX / row_bytes) {
 		NV_FAIL("Iterative reconstructed-frame allocation size overflows size_t.");
 		return false;
@@ -283,7 +276,7 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 
 		/* CUDA Driver API requires ElementSizeBytes to be 4, 8, or 16.
 		 * The recon buffer is accessed as pitched 2D memory, so use the
-		 * smallest supported transaction size for 4:2:0 and 4:4:4 formats. */
+		 * smallest supported transaction size for the NV12 and P010 formats. */
 		if (!cuda_error_check(enc,
 				      cu->cuMemAllocPitch(&surface.ptr, &surface.pitch, row_bytes, height, 4),
 				      __FUNCTION__, "cuMemAllocPitch")) {
