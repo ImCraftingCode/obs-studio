@@ -2969,7 +2969,8 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
 	if (row_bytes > UINT32_MAX || (size_t)frame->linesize[0] < row_bytes ||
-	    (size_t)enc->cy > SIZE_MAX / row_bytes) {
+	    (size_t)enc->cy > SIZE_MAX / row_bytes ||
+	    (size_t)enc->cy > SIZE_MAX / (size_t)frame->linesize[0]) {
 		error("Iterative source luma pitch or dimensions are invalid.");
 		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative invalid source pitch");
 		return false;
