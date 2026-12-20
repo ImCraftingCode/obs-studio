@@ -2870,14 +2870,32 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	if (!enc->eos_sent && enc->encode_started && !nvenc_iterative_find_unsubmitted(enc)) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
-		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
+
+		/*
+		 * NEED_MORE_INPUT is not completion. The API permits repeated EOS
+		 * notifications, and synchronous mode cannot lock an output buffer for
+		 * a submission that returned NEED_MORE_INPUT. Retry the EOS marker until
+		 * NVENC accepts it, bounded by the encoder's input/output ring size.
+		 */
+		NVENCSTATUS status = NV_ENC_ERR_NEED_MORE_INPUT;
+		uint32_t eos_attempts = 0;
+		const uint32_t max_eos_attempts = enc->buf_count ? enc->buf_count : 1;
+		do {
+			status = nv.nvEncEncodePicture(enc->session, &params);
+			eos_attempts++;
+		} while (status == NV_ENC_ERR_NEED_MORE_INPUT && eos_attempts < max_eos_attempts);
+
+		if (status == NV_ENC_ERR_NEED_MORE_INPUT) {
+			error("NVENC still requires input after %u iterative EOS submissions.", eos_attempts);
+			return false;
+		}
+		if (status != NV_ENC_SUCCESS) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(iterative EOS)");
 			return false;
 		}
+
 		enc->eos_sent = true;
-		if (status == NV_ENC_SUCCESS &&
-		    (enc->iterative_deferred_count || nvenc_iterative_has_overlay_pending(enc)))
+		if (enc->iterative_deferred_count || nvenc_iterative_has_overlay_pending(enc))
 			enc->iterative_ready_outputs++;
 	}
 
