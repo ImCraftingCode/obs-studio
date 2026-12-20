@@ -2411,6 +2411,13 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		add_roi(enc, &params);
 
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
+	if (enc->iterative_enabled && err == NV_ENC_ERR_NEED_MORE_INPUT) {
+		/* Iterative mode is configured IP-only and its external-lookahead
+		 * scheduler submits only ready frames. The seed frame must therefore
+		 * produce output synchronously; never lock a buffer after NEED_MORE_INPUT. */
+		error("NVENC deferred the iterative seed frame despite IP-only external-lookahead scheduling.");
+		return false;
+	}
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		nv_failed(enc->encoder, err, __FUNCTION__, "nvEncEncodePicture");
 		return false;
