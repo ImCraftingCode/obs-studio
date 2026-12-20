@@ -1702,8 +1702,12 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 #endif
 		}
 
-		if (enc->iterative_frames.num)
-			return nvenc_process_iterative_pending(enc, packet, received_packet);
+		if (enc->iterative_frames.num) {
+			if (!nvenc_process_iterative_pending(enc, packet, received_packet))
+				return false;
+			if (*received_packet)
+				return true;
+		}
 	}
 
 	if (!enc->eos_sent && enc->encode_started) {
