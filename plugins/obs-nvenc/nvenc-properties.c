@@ -466,6 +466,51 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 }
 
 
+static struct encoder_caps nvenc_property_union_caps(enum codec_type codec)
+{
+	struct encoder_caps combined = {0};
+	bool found_device = false;
+
+	for (int device = 0; device < num_encoder_devices(); device++) {
+		const struct encoder_caps *caps = get_encoder_caps_for_device(codec, device);
+		if (!caps || !caps->codec_supported)
+			continue;
+
+		if (!found_device) {
+			combined = *caps;
+			found_device = true;
+			continue;
+		}
+
+		combined.codec_supported = true;
+		combined.rate_control_modes |= caps->rate_control_modes;
+		combined.bframes = max(combined.bframes, caps->bframes);
+		combined.bref_modes |= caps->bref_modes;
+		combined.engines = max(combined.engines, caps->engines);
+		combined.max_width = max(combined.max_width, caps->max_width);
+		combined.max_height = max(combined.max_height, caps->max_height);
+		combined.temporal_filter = max(combined.temporal_filter, caps->temporal_filter);
+		combined.lookahead_level = max(combined.lookahead_level, caps->lookahead_level);
+		combined.dyn_bitrate |= caps->dyn_bitrate;
+		combined.lookahead |= caps->lookahead;
+		combined.lossless |= caps->lossless;
+		combined.temporal_aq |= caps->temporal_aq;
+		combined.iterative_encoding |= caps->iterative_encoding;
+		combined.recon_output |= caps->recon_output;
+		combined.uhq |= caps->uhq;
+		combined.ten_bit |= caps->ten_bit;
+		combined.four_four_four |= caps->four_four_four;
+		combined.four_two_two |= caps->four_two_two;
+	}
+
+	if (found_device)
+		return combined;
+
+	/* Retain the aggregate record for startup and older capability files. */
+	const struct encoder_caps *fallback = get_encoder_caps(codec);
+	return fallback ? *fallback : combined;
+}
+
 static void set_string_list_item_disabled(obs_properties_t *props, const char *property_name,
 					  const char *value, bool disabled)
 {
@@ -522,13 +567,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	const bool iterative = obs_data_get_bool(settings, "iterative_encoding");
 
 	struct encoder_caps *caps = get_encoder_caps_for_device(codec, device);
-	if (!caps)
-		return;
-
-
-
-
-	if (!caps->codec_supported) {
+	if (!caps || !caps->codec_supported) {
 		for (size_t i = 0; i < sizeof(nvenc_codec_properties) / sizeof(nvenc_codec_properties[0]); i++)
 			set_property_enabled(props, nvenc_codec_properties[i], false);
 		return;
@@ -702,12 +741,13 @@ static bool bframes_modified_device(void *priv, obs_properties_t *props, obs_pro
 	return nvenc_modified_with_device_caps(priv, props, property, settings, bframes_modified);
 }
 
-obs_properties_t *nvenc_properties_internal(enum codec_type codec)
+obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *settings)
 {
 	obs_properties_t *props = obs_properties_create();
 	obs_property_t *p;
 
-	struct encoder_caps *caps = get_encoder_caps(codec);
+	struct encoder_caps union_caps = nvenc_property_union_caps(codec);
+	struct encoder_caps *caps = &union_caps;
 
 	p = obs_properties_add_list(props, "rate_control", obs_module_text("RateControl"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
@@ -929,25 +969,48 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	p = obs_properties_add_bool(props, "disable_scenecut", "disable_scenecut");
 	obs_property_set_visible(p, false);
 
+	/* Reconstruct mode state from persisted settings before applying the
+	 * selected device's capability restrictions. */
+	if (settings) {
+		rate_control_modified(props, NULL, settings);
+		apply_device_caps_to_properties(props, settings, codec);
+	}
+
 	return props;
 }
 
-obs_properties_t *h264_nvenc_properties(void *unused)
+static obs_properties_t *nvenc_get_properties(void *data, enum codec_type codec)
 {
-	UNUSED_PARAMETER(unused);
-	return nvenc_properties_internal(CODEC_H264);
+	struct nvenc_data *enc = data;
+	obs_data_t *settings = enc ? enc->props.data : NULL;
+
+	if (settings) {
+		obs_data_addref(settings);
+	} else {
+		settings = obs_data_create();
+		if (!settings)
+			return NULL;
+		nvenc_defaults_base(codec, settings);
+	}
+
+	obs_properties_t *props = nvenc_properties_internal(codec, settings);
+	obs_data_release(settings);
+	return props;
+}
+
+obs_properties_t *h264_nvenc_properties(void *data)
+{
+	return nvenc_get_properties(data, CODEC_H264);
 }
 
 #ifdef ENABLE_HEVC
-obs_properties_t *hevc_nvenc_properties(void *unused)
+obs_properties_t *hevc_nvenc_properties(void *data)
 {
-	UNUSED_PARAMETER(unused);
-	return nvenc_properties_internal(CODEC_HEVC);
+	return nvenc_get_properties(data, CODEC_HEVC);
 }
 #endif
 
-obs_properties_t *av1_nvenc_properties(void *unused)
+obs_properties_t *av1_nvenc_properties(void *data)
 {
-	UNUSED_PARAMETER(unused);
-	return nvenc_properties_internal(CODEC_AV1);
+	return nvenc_get_properties(data, CODEC_AV1);
 }
