@@ -418,7 +418,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->buf_count = buf_count;
 
 	const int output_delay = buf_count - 1;
-	enc->output_delay = output_delay;
+	enc->output_delay = enc->iterative_enabled ? 0 : output_delay;
 
 	if (lookahead) {
 		if (!enc->uhq_tuning) {
@@ -1754,6 +1754,18 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	enc->packet_timebase_num = packet->timebase_num;
 	*received_packet = false;
 
+	int8_t *candidate_map = NULL;
+	uint8_t *reconstructed = NULL;
+	struct nvenc_packet best_packet = {0};
+	double best_psnr = -1.0;
+	uint32_t best_state = 0;
+	size_t output_index = enc->next_bitstream;
+	bool success = false;
+	bool recon_mapped = false;
+	bool bitstream_locked = false;
+	struct nv_bitstream *locked_bitstream = NULL;
+	struct nv_cuda_recon_surface *recon = NULL;
+
 	/* Cache the sequence header exactly once, as the normal encode path does. */
 	if (enc->first_packet) {
 		NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
@@ -1765,16 +1777,19 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		payload.inBufferSize = sizeof(buffer);
 		payload.outSPSPPSPayloadSize = &size;
 
-		if (NV_FAILED(nv.nvEncGetSequenceParams(enc->session, &payload)))
-			return false;
+		if (NV_FAILED(nv.nvEncGetSequenceParams(enc->session, &payload))) {
+			error("Failed to retrieve iterative NVENC sequence parameters.");
+			goto cleanup;
+		}
 		if (!size || size > sizeof(buffer)) {
 			error("Invalid iterative NVENC sequence header size: %u", size);
-			return false;
+			goto cleanup;
 		}
 
 		enc->header = bmemdup(buffer, size);
 		if (!enc->header)
-			return false;
+			goto cleanup;
+
 		enc->header_size = size;
 		enc->first_packet = false;
 	}
@@ -1791,40 +1806,46 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	base_params.encodePicFlags = NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
 				     NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
 
-	/* Preserve any user/OBS region-of-interest map and add a uniform candidate
-	 * delta on top of it. NVENC consumes one signed byte per codec block. */
-	add_roi(enc, &base_params);
-	if (!base_params.qpDeltaMap || !base_params.qpDeltaMapSize)
-		return false;
+#ifdef NVENC_13_0_OR_LATER
+	if (enc->cll) {
+		if (enc->codec == CODEC_AV1)
+			base_params.codecPicParams.av1PicParams.pMaxCll = enc->cll;
+		else if (enc->codec == CODEC_HEVC)
+			base_params.codecPicParams.hevcPicParams.pMaxCll = enc->cll;
+	}
+	if (enc->mdi) {
+		if (enc->codec == CODEC_AV1)
+			base_params.codecPicParams.av1PicParams.pMasteringDisplay = enc->mdi;
+		else if (enc->codec == CODEC_HEVC)
+			base_params.codecPicParams.hevcPicParams.pMasteringDisplay = enc->mdi;
+	}
+#endif
 
-	int8_t *candidate_map = bmalloc(base_params.qpDeltaMapSize);
-	uint8_t *reconstructed = bmalloc((size_t)enc->cx * enc->cy *
-					 (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1));
-	if (!candidate_map || !reconstructed) {
-		bfree(candidate_map);
-		bfree(reconstructed);
-		return false;
+	/* Preserve OBS region-of-interest deltas, then add a uniform candidate delta. */
+	add_roi(enc, &base_params);
+	if (!base_params.qpDeltaMap || !base_params.qpDeltaMapSize) {
+		error("NVENC iterative quality search received an empty QP delta map.");
+		goto cleanup;
 	}
 
+	candidate_map = bmalloc(base_params.qpDeltaMapSize);
 	const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
 	const size_t reconstructed_pitch = (size_t)enc->cx * (ten_bit ? 2 : 1);
+	const size_t reconstructed_size = reconstructed_pitch * enc->cy;
+	reconstructed = bmalloc(reconstructed_size);
+	if (!candidate_map || !reconstructed) {
+		error("Failed to allocate iterative NVENC candidate buffers.");
+		goto cleanup;
+	}
+
 	const int qp_min = enc->codec == CODEC_AV1 ? -128 : -51;
 	const int qp_max = enc->codec == CODEC_AV1 ? 127 : 51;
 	const double target_psnr = enc->props.iterative_target_psnr > 0.0
 				   ? enc->props.iterative_target_psnr
 				   : 40.0;
 
-	struct nvenc_packet best_packet = {0};
-	double best_psnr = -1.0;
-	uint32_t best_state = 0;
-	size_t output_index = enc->next_bitstream;
-	bool success = false;
-	bool recon_mapped = false;
-	bool bitstream_locked = false;
-	struct nv_bitstream *locked_bitstream = NULL;
-	struct nv_cuda_recon_surface *recon = NULL;
-
 	for (uint32_t candidate = 0; candidate < enc->iterative_max_iterations; candidate++) {
+		/* Start with a coarse high-QP candidate and progressively reduce QP. */
 		const int qp_delta = ((int)enc->iterative_max_iterations - 1 - (int)(candidate * 2)) * 2;
 		for (uint32_t i = 0; i < base_params.qpDeltaMapSize; i++) {
 			int value = (int)base_params.qpDeltaMap[i] + qp_delta;
@@ -1843,7 +1864,6 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		recon_mapped = true;
 
 		struct nv_bitstream *bitstream = &enc->bitstreams.array[output_index];
-		locked_bitstream = bitstream;
 		NV_ENC_PIC_PARAMS params = base_params;
 		params.qpDeltaMap = candidate_map;
 		params.qpDeltaMapSize = base_params.qpDeltaMapSize;
@@ -1854,7 +1874,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
 		if (status != NV_ENC_SUCCESS) {
 			if (status == NV_ENC_ERR_NEED_MORE_INPUT)
-				error("Iterative NVENC unexpectedly buffered an IP-only frame; candidate output is not available.");
+				error("Iterative NVENC buffered an IP-only candidate unexpectedly; no output is available to score.");
 			else
 				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(iterative)");
 			goto cleanup;
@@ -1867,13 +1887,12 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 			error("Failed to lock iterative NVENC candidate bitstream %u", candidate);
 			goto cleanup;
 		}
-
+		locked_bitstream = bitstream;
 		bitstream_locked = true;
+
 		if (lock.frameIdxDisplay != base_params.frameIdx) {
-			error("Iterative NVENC returned display frame %u for candidate frame %u; frame reordering is not enabled in this mode.",
+			error("Iterative NVENC returned display frame %u for candidate frame %u; this IP-only mode requires synchronous display order.",
 			      lock.frameIdxDisplay, base_params.frameIdx);
-			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-			bitstream_locked = false;
 			goto cleanup;
 		}
 
@@ -1881,8 +1900,6 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		if (!lock.bitstreamSizeInBytes ||
 		    !(output.data = bmemdup(lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes))) {
 			error("Iterative NVENC returned an empty bitstream for candidate %u", candidate);
-			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-			bitstream_locked = false;
 			goto cleanup;
 		}
 		output.size = lock.bitstreamSizeInBytes;
@@ -1909,9 +1926,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 		if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
 			bfree(output.data);
-			error("Failed to read back iterative NVENC reconstructed luma for candidate %u", candidate);
-			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-			bitstream_locked = false;
+			error("Failed to read back reconstructed luma for iterative candidate %u", candidate);
 			goto cleanup;
 		}
 
@@ -1919,21 +1934,20 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 						   enc->cx, enc->cy, ten_bit);
 		if (psnr < 0.0) {
 			bfree(output.data);
-			error("Unable to calculate iterative NVENC luma PSNR for candidate %u", candidate);
-			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-			bitstream_locked = false;
+			error("Unable to calculate luma PSNR for iterative candidate %u", candidate);
 			goto cleanup;
 		}
 
 		status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-		bitstream_locked = false;
 		if (NV_FAILED(status)) {
 			bfree(output.data);
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnlockBitstream(iterative)");
 			goto cleanup;
 		}
+		bitstream_locked = false;
+		locked_bitstream = NULL;
 
-			if (!cuda_unmap_recon_surface(enc, recon)) {
+		if (!cuda_unmap_recon_surface(enc, recon)) {
 			bfree(output.data);
 			goto cleanup;
 		}
@@ -1997,9 +2011,9 @@ cleanup:
 	if (recon_mapped && recon)
 		cuda_unmap_recon_surface(enc, recon);
 	if (surface->mapped_res) {
-		NVENCSTATUS unmap_status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
-		if (NV_FAILED(unmap_status))
-			nv_failed(enc->encoder, unmap_status, __FUNCTION__, "nvEncUnmapInputResource(iterative input cleanup)");
+		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+		if (NV_FAILED(status))
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(iterative cleanup)");
 		surface->mapped_res = NULL;
 	}
 	bfree(candidate_map);
