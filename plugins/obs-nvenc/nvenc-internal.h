@@ -95,17 +95,18 @@ struct nvenc_iterative_frame {
 	uint32_t candidate_submitted;
 	uint32_t candidate_completed;
 	uint32_t candidate_state_idx[NVENC_ITERATIVE_MAX_CANDIDATES];
+	size_t candidate_recon_index[NVENC_ITERATIVE_MAX_CANDIDATES];
 	int32_t candidate_qp_delta[NVENC_ITERATIVE_MAX_CANDIDATES];
 	struct nvenc_iterative_measurement measurements[NVENC_ITERATIVE_MAX_CANDIDATES];
 	struct nvenc_iterative_measurement best_measurement;
 	struct nvenc_packet best_packet;
+	int64_t committed_dts;
 	bool seed;
-	bool lookahead_ready;
 	bool encode_submitted;
 	bool state_restored;
 	bool deferred;
+	bool needs_overlay;
 	bool overlay_pending;
-	bool overlay_emitted;
 };
 
 struct nvenc_data {
@@ -132,18 +133,14 @@ struct nvenc_data {
 	bool eos_sent;
 	int64_t packet_timebase_num;
 
-	/* Frames retained while external lookahead is priming or draining. */
+	/* Frames retained until their selected NVENC state has been restored. */
 	DARRAY(struct nvenc_iterative_frame *) iterative_frames;
-	DARRAY(size_t) iterative_recon_queue;
 	bool iterative_state_slots[NVENC_ITERATIVE_MAX_CANDIDATES];
 	uint32_t iterative_state_buffer_count;
 	uint32_t iterative_ready_outputs;
 	uint32_t iterative_deferred_count;
 	uint32_t iterative_lookahead_ready_count;
-	uint64_t iterative_output_sequence;
 	size_t iterative_next_surface;
-	size_t iterative_next_recon_surface;
-	uint32_t iterative_next_display_frame_idx;
 	bool iterative_lookahead_started;
 	bool iterative_lookahead_eos_sent;
 	bool iterative_external_lookahead;
