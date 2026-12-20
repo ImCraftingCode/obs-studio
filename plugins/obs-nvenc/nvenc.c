@@ -2209,6 +2209,23 @@ static bool nvenc_iterative_pack_hidden_packets(struct nvenc_data *enc, struct n
 	return true;
 }
 
+static bool nvenc_iterative_bframes_are_references(const struct nvenc_data *enc)
+{
+	if (!enc)
+		return false;
+
+	switch (enc->codec) {
+	case CODEC_H264:
+		return enc->config.encodeCodecConfig.h264Config.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+	case CODEC_HEVC:
+		return enc->config.encodeCodecConfig.hevcConfig.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+	case CODEC_AV1:
+		return enc->config.encodeCodecConfig.av1Config.useBFramesAsRef != NV_ENC_BFRAME_REF_MODE_DISABLED;
+	}
+
+	return false;
+}
+
 static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_PIC_TYPE picture_type)
 {
 	switch (picture_type) {
@@ -2222,9 +2239,7 @@ static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_
 	case NV_ENC_PIC_TYPE_P:
 		return OBS_NAL_PRIORITY_HIGH;
 	case NV_ENC_PIC_TYPE_B:
-		/* B pictures are references only when the configured mode permits it.
-		 * Preserve them conservatively as reference-priority in those modes. */
-		return enc->props.bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED
+		return nvenc_iterative_bframes_are_references(enc)
 			       ? OBS_NAL_PRIORITY_HIGH
 			       : OBS_NAL_PRIORITY_DISPOSABLE;
 	default:
