@@ -124,6 +124,21 @@ static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
 	       iterative_encoding_supported != 0;
 }
 
+static bool nvenc_apply_reconfigure(struct nvenc_data *enc)
+{
+	NV_ENC_RECONFIGURE_PARAMS params = {0};
+	params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+	params.reInitEncodeParams = enc->params;
+	params.resetEncoder = 1;
+	params.forceIDR = 1;
+
+	if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params)))
+		return false;
+
+	enc->iterative_reconfigure_pending = false;
+	return true;
+}
+
 static bool nvenc_update(void *data, obs_data_t *settings)
 {
 	struct nvenc_data *enc = data;
@@ -147,13 +162,14 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 		enc->config.rcParams.maxBitRate = vbr ? (uint32_t)enc->props.max_bitrate * 1000
 						      : (uint32_t)enc->props.bitrate * 1000;
 
-		NV_ENC_RECONFIGURE_PARAMS params = {0};
-		params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-		params.reInitEncodeParams = enc->params;
-		params.resetEncoder = 1;
-		params.forceIDR = 1;
-
-		if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params))) {
+		if (enc->iterative_enabled) {
+			/*
+			 * A rate-control reset invalidates the state selected by iterative
+			 * candidates. Defer the reconfigure until all saved states and
+			 * queued output buffers have been restored and drained.
+			 */
+			enc->iterative_reconfigure_pending = true;
+		} else if (!nvenc_apply_reconfigure(enc)) {
 			return false;
 		}
 	}
@@ -1960,7 +1976,11 @@ static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_i
 		return true;
 
 	bool success = true;
-	if (frame->input_surface_idx < enc->surfaces.num) {
+	if (frame->input_surface_idx >= enc->surfaces.num) {
+		error("Iterative frame %u references invalid input surface %zu during release.",
+		      frame->frame_idx, frame->input_surface_idx);
+		success = false;
+	} else {
 		struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
 		if (!nvenc_unmap_iterative_input(enc, surface,
 						 "nvEncUnmapInputResource(iterative frame release)"))
@@ -2044,10 +2064,29 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 }
 
 
+static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
+{
+	if (!enc->iterative_reconfigure_pending)
+		return true;
+
+	if (enc->buffers_queued || enc->iterative_ready_outputs || enc->iterative_deferred_count)
+		return true;
+
+	for (uint32_t i = 0; i < enc->iterative_state_buffer_count; i++) {
+		if (enc->iterative_state_slots[i])
+			return true;
+	}
+
+	return nvenc_apply_reconfigure(enc);
+}
+
 static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
 {
 	if (!enc || !frame || frame->state_restored || !frame->source_luma ||
 	    frame->input_surface_idx >= enc->surfaces.num)
+		return false;
+
+	if (!nvenc_iterative_apply_pending_reconfigure(enc))
 		return false;
 
 	if (frame->candidate_submitted >= enc->iterative_max_iterations ||
@@ -2768,10 +2807,13 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
 	if (enc->iterative_enabled && err == NV_ENC_ERR_NEED_MORE_INPUT) {
-		/* Iterative mode is configured IP-only and its external-lookahead
-		 * scheduler submits only ready frames. The seed frame must therefore
-		 * produce output synchronously; never lock a buffer after NEED_MORE_INPUT. */
-		error("NVENC deferred the iterative seed frame despite IP-only external-lookahead scheduling.");
+		/*
+		 * The first iterative input is the normal reference seed and must
+		 * advance encoder state. It is submitted only after external lookahead
+		 * reports readiness; a deferred seed would leave no selected state
+		 * from which the PTD iterative chain can continue.
+		 */
+		error("NVENC deferred the iterative reference seed after lookahead readiness.");
 		return false;
 	}
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
