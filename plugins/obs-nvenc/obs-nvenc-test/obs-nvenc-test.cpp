@@ -995,27 +995,49 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 
-	/* Both external-lookahead and encode EOS markers are submitted once only. */
-	bool lookahead_eos_submitted = false;
-	bool encode_eos_submitted = false;
-	if (!nvenc_iterative_mark_eos_submitted(&lookahead_eos_submitted) ||
-	    nvenc_iterative_mark_eos_submitted(&lookahead_eos_submitted) ||
-	    !nvenc_iterative_mark_eos_submitted(&encode_eos_submitted) ||
-	    nvenc_iterative_mark_eos_submitted(&encode_eos_submitted) ||
-	    nvenc_iterative_mark_eos_submitted(NULL))
-		return false;
-
 	/* External lookahead may still need input until EOS releases a short stream. */
 	if (!nvenc_iterative_lookahead_eos_status_supported(0, 0, 1) ||
 	    !nvenc_iterative_lookahead_eos_status_supported(1, 0, 1) ||
 	    nvenc_iterative_lookahead_eos_status_supported(2, 0, 1))
 		return false;
 
-	/* The final encode EOS must succeed; NEED_MORE_INPUT cannot be satisfied
-	 * by resubmitting EOS after the end of the source stream. */
+	/* EOS notification may be repeated by the API to flush delayed output.
+	 * A SUCCESS ends retrying; NEED_MORE_INPUT retries only up to the bound;
+	 * unrelated errors are never retried. */
 	if (!nvenc_iterative_encode_eos_succeeded(0, 0) ||
 	    nvenc_iterative_encode_eos_succeeded(1, 0) ||
-	    nvenc_iterative_encode_eos_succeeded(2, 0))
+	    nvenc_iterative_encode_eos_succeeded(2, 0) ||
+	    !nvenc_iterative_eos_should_retry(1, 1, 1, 3) ||
+	    !nvenc_iterative_eos_should_retry(1, 1, 2, 3) ||
+	    nvenc_iterative_eos_should_retry(1, 1, 3, 3) ||
+	    nvenc_iterative_eos_should_retry(0, 1, 1, 3) ||
+	    nvenc_iterative_eos_should_retry(2, 1, 1, 3) ||
+	    nvenc_iterative_eos_should_retry(1, 1, 1, 0))
+		return false;
+
+	/* A repeated EOS sequence may make progress, and exhaustion terminates. */
+	const int eos_statuses[] = {1, 1, 0};
+	uint32_t eos_attempts = 0;
+	int eos_status = 2;
+	do {
+		eos_status = eos_statuses[eos_attempts];
+		eos_attempts++;
+	} while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts, 3));
+	if (eos_status != 0 || eos_attempts != 3)
+		return false;
+
+	eos_attempts = 0;
+	eos_status = 1;
+	while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts + 1, 3))
+		eos_attempts++;
+	if (eos_attempts != 3)
+		return false;
+
+	/* A state restore can submit a deferred frame after an earlier EOS. */
+	if (nvenc_iterative_eos_should_submit(true, true, false) ||
+	    !nvenc_iterative_eos_should_submit(false, true, false) ||
+	    nvenc_iterative_eos_should_submit(false, false, false) ||
+	    nvenc_iterative_eos_should_submit(false, true, true))
 		return false;
 
 	/* A single EOS can start draining deferred PTD/AV1 output, but it cannot

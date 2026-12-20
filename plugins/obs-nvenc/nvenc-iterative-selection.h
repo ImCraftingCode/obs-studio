@@ -150,17 +150,6 @@ static inline uint32_t nvenc_iterative_ready_frames_after_lookahead_eos(uint32_t
 	return unsubmitted_frames;
 }
 
-/* EOS markers are terminal events: record the attempt before calling NVENC so
- * a failed flush or encoder teardown can never submit the same marker again. */
-static inline bool nvenc_iterative_mark_eos_submitted(bool *eos_submitted)
-{
-	if (!eos_submitted || *eos_submitted)
-		return false;
-
-	*eos_submitted = true;
-	return true;
-}
-
 static inline bool nvenc_iterative_lookahead_eos_status_supported(int status, int success_status,
 								int need_more_input_status)
 {
@@ -170,6 +159,22 @@ static inline bool nvenc_iterative_lookahead_eos_status_supported(int status, in
 static inline bool nvenc_iterative_encode_eos_succeeded(int status, int success_status)
 {
 	return status == success_status;
+}
+
+/* The SDK permits multiple EOS notifications in one session. Bound retries so
+ * a driver that never releases delayed output cannot spin OBS's stop path. */
+static inline bool nvenc_iterative_eos_should_retry(int status, int need_more_input_status,
+						    uint32_t attempts, uint32_t max_attempts)
+{
+	return status == need_more_input_status && attempts < max_attempts;
+}
+
+/* Iterative PTD may submit another deferred frame after state restoration.
+ * That submission requires another EOS notification to drain its output. */
+static inline bool nvenc_iterative_eos_should_submit(bool eos_sent, bool encode_started,
+						     bool has_unsubmitted_frame)
+{
+	return !eos_sent && encode_started && !has_unsubmitted_frame;
 }
 
 /* EOS can release one deferred PTD output or one pending AV1 overlay. */
