@@ -512,16 +512,18 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (!caps)
 		return;
 
-	static const char *const codec_properties[] = {
-		"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
-		"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
-		"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
-		"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
-		"iterative_max_iterations", "opts",
-	};
+static const char *const nvenc_codec_properties[] = {
+	"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
+	"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
+	"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
+	"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
+	"iterative_max_iterations", "opts",
+};
+
+
 	if (!caps->codec_supported) {
-		for (size_t i = 0; i < sizeof(codec_properties) / sizeof(codec_properties[0]); i++)
-			set_property_enabled(props, codec_properties[i], false);
+		for (size_t i = 0; i < sizeof(nvenc_codec_properties) / sizeof(nvenc_codec_properties[0]); i++)
+			set_property_enabled(props, nvenc_codec_properties[i], false);
 		return;
 	}
 
@@ -618,6 +620,16 @@ static bool nvenc_device_modified(void *priv, obs_properties_t *props, obs_prope
 {
 	UNUSED_PARAMETER(property);
 	const enum codec_type codec = *(const enum codec_type *)priv;
+
+	/*
+	 * A previous GPU selection may have disabled every codec control. Reset
+	 * those enable states before reapplying the current rate-control/tuning
+	 * constraints and the newly selected device's capability limits.
+	 */
+	for (size_t i = 0; i < sizeof(nvenc_codec_properties) / sizeof(nvenc_codec_properties[0]); i++)
+		set_property_enabled(props, nvenc_codec_properties[i], true);
+
+	rate_control_modified(props, NULL, settings);
 	apply_device_caps_to_properties(props, settings, codec);
 	return true;
 }
