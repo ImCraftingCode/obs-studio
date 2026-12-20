@@ -303,6 +303,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	int keyint = (int)enc->props.keyint_sec * voi->fps_num / voi->fps_den;
 	get_user_arg_int(enc, "keyint", &keyint);
+	if (!obs_data_has_user_value(settings, "keyint_sec"))
+		get_user_arg_int(enc, "gopLength", &keyint);
 
 	uint32_t gop_size = keyint > 0 ? keyint : 250;
 
@@ -319,7 +321,19 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		}
 		enc->props.bf = config->frameIntervalP - 1;
 	} else {
-		config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+		int legacy_frame_interval_p;
+		if (!obs_data_has_user_value(settings, "bf") &&
+		    get_user_arg_int(enc, "frameIntervalP", &legacy_frame_interval_p)) {
+			if (legacy_frame_interval_p < 0 || legacy_frame_interval_p > 32) {
+				NV_FAIL(obs_module_text("BFramesUnsupported"));
+				return false;
+			}
+			/* frameIntervalP=0 is the SDK's I-only pattern; 1 is IPP. */
+			config->frameIntervalP = legacy_frame_interval_p;
+			enc->props.bf = legacy_frame_interval_p > 1 ? legacy_frame_interval_p - 1 : 0;
+		} else {
+			config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+		}
 	}
 
 	/* Look-ahead */
@@ -474,27 +488,25 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 #ifdef NVENC_12_1_OR_LATER
 	if (enc->codec != CODEC_H264) {
-		int required_engines = 0;
-		switch (enc->props.split_encode) {
-		case NV_ENC_SPLIT_TWO_FORCED_MODE:
-			required_engines = 2;
-			break;
-		case NV_ENC_SPLIT_THREE_FORCED_MODE:
-			required_engines = 3;
-			break;
-		case NV_ENC_SPLIT_FOUR_FORCED_MODE:
-			required_engines = 4;
-			break;
+		const NV_ENC_SPLIT_ENCODE_MODE split_mode = (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode;
+		switch (split_mode) {
+		case NV_ENC_SPLIT_AUTO_MODE:
 		case NV_ENC_SPLIT_AUTO_FORCED_MODE:
-			required_engines = 2;
+		case NV_ENC_SPLIT_TWO_FORCED_MODE:
+		case NV_ENC_SPLIT_THREE_FORCED_MODE:
+		case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+		case NV_ENC_SPLIT_DISABLE_MODE:
 			break;
 		default:
-			break;
+			NV_FAIL(obs_module_text("SplitEncodeInsufficientEngines"));
+			return false;
 		}
 
-		if (required_engines) {
+		/* The SDK explicitly falls back to the available engine count for
+		 * forced strip modes. Only require a usable engine, not one per strip. */
+		if (split_mode != NV_ENC_SPLIT_AUTO_MODE && split_mode != NV_ENC_SPLIT_DISABLE_MODE) {
 			const int available_engines = nv_get_cap(enc, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
-			if (available_engines < required_engines || has_broken_split_encoding()) {
+			if (available_engines < 1 || has_broken_split_encoding()) {
 				NV_FAIL(obs_module_text("SplitEncodeInsufficientEngines"));
 				return false;
 			}

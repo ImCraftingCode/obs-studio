@@ -1,7 +1,10 @@
 #include "nvenc-internal.h"
 
-#include <stdio.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* NVIDIA uses bitfields for a variety of options. As it is not possible to
  * use offsetof() or similar with those we resort to macros here to avoid too
@@ -112,6 +115,7 @@ static bool apply_h264_opt(struct obs_option *opt, NV_ENC_CONFIG_H264 *nv_conf)
 	}
 
 
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
 	APPLY_BIT_OPT(enableFillerDataInsertion, 1)
 
 	return false;
@@ -125,6 +129,7 @@ static bool apply_hevc_opt(struct obs_option *opt, NV_ENC_CONFIG_HEVC *nv_conf)
 	}
 
 	APPLY_INT_OPT(tier, uint32_t, PRIu32)
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
 
 	APPLY_BIT_OPT(enableFillerDataInsertion, 1)
 
@@ -137,6 +142,7 @@ static bool apply_av1_opt(struct obs_option *opt, NV_ENC_CONFIG_AV1 *nv_conf)
 	APPLY_INT_OPT(tier, uint32_t, PRIu32)
 	APPLY_INT_OPT(numTileColumns, uint32_t, PRIu32)
 	APPLY_INT_OPT(numTileRows, uint32_t, PRIu32)
+	APPLY_INT_OPT(idrPeriod, uint32_t, PRIu32)
 
 	APPLY_BIT_OPT(enableBitstreamPadding, 1)
 
@@ -171,7 +177,6 @@ static bool is_obs_managed_option(const char *name)
 		"lookaheadLevel",
 		"useBFramesAsRef",
 		"tfLevel",
-		"idrPeriod",
 	};
 
 	for (size_t i = 0; i < sizeof(managed_options) / sizeof(managed_options[0]); i++) {
@@ -189,16 +194,13 @@ bool apply_user_args(struct nvenc_data *enc)
 	for (size_t idx = 0; idx < enc->props.opts.count; idx++) {
 		struct obs_option *opt = &enc->props.opts.options[idx];
 
-		/* These options are validated and applied by the dedicated OBS controls. */
-		if (is_obs_managed_option(opt->name)) {
-			warn("Custom option \"%s\" is managed by OBS settings and cannot be overridden here.",
-			     opt->name);
-			success = false;
+		/* Legacy options were migrated into dedicated OBS settings when
+		 * encoder properties were read. Do not apply them a second time. */
+		if (is_obs_managed_option(opt->name))
 			continue;
-		}
 
 		/* Special options handled elsewhere */
-		if (strcmp(opt->name, "keyint") == 0)
+		if (strcmp(opt->name, "keyint") == 0 || strcmp(opt->name, "gopLength") == 0)
 			continue;
 
 		if (apply_rc_opt(opt, &enc->config.rcParams))
@@ -220,7 +222,15 @@ bool get_user_arg_int(struct nvenc_data *enc, const char *name, int *val)
 		if (strcmp(opt->name, name) != 0)
 			continue;
 
-		*val = strtol(opt->value, NULL, 10);
+		char *end = NULL;
+		errno = 0;
+		long parsed = strtol(opt->value, &end, 10);
+		if (errno || end == opt->value || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
+			warn("Invalid integer value for custom option \"%s\": \"%s\".", name, opt->value);
+			return false;
+		}
+
+		*val = (int)parsed;
 		return true;
 	}
 

@@ -22,6 +22,10 @@ static NvencFunctions *nvenc = nullptr;
 NV_ENCODE_API_FUNCTION_LIST nv = {NV_ENCODE_API_FUNCTION_LIST_VER};
 static constexpr uint32_t NVENC_CONFIGURED_VERSION = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
 
+#if NVENCAPI_MAJOR_VERSION > 13 || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION >= 1)
+#define NVENC_13_1_OR_LATER
+#endif
+
 /* NVML stuff */
 #define NVML_SUCCESS 0
 #define NVML_DEVICE_UUID_V2_BUFFER_SIZE 96
@@ -52,19 +56,20 @@ typedef nvmlReturn_t (*NVML_GET_ENCODER_SESSIONS)(nvmlDevice_t, unsigned *, void
 typedef nvmlReturn_t (*NVML_GET_ENCODER_CAPACITY)(nvmlDevice_t, nvmlEncoderType, unsigned *);
 typedef nvmlReturn_t (*NVML_GET_ENCODER_UTILISATION)(nvmlDevice_t, unsigned *, unsigned *);
 
-/* Only Kepler is defined in NVIDIA's documentation, but it's also the main one we care about. */
+/* Values from NVML's public nvmlDeviceArchitecture_t definitions. */
 constexpr uint32_t NVML_DEVICE_ARCH_KEPLER = 2;
 
 const unordered_map<uint32_t, const string_view> arch_to_name = {
 	{NVML_DEVICE_ARCH_KEPLER, "Kepler"},
-	{3, "Kepler"},
-	{4, "Maxwell"},
+	{3, "Maxwell"},
+	{4, "Pascal"},
 	{5, "Volta"},
 	{6, "Turing"},
 	{7, "Ampere"},
 	{8, "Ada"},
 	{9, "Hopper"},
 	{10, "Blackwell"},
+	{13, "Rubin"},
 };
 
 /* List of capabilities to be queried per codec */

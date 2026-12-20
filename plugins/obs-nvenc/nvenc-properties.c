@@ -1,6 +1,151 @@
 #include "nvenc-internal.h"
 
+#include <errno.h>
+#include <stdlib.h>
+
 #include <util/dstr.h>
+
+static bool parse_legacy_option_int(const struct obs_option *option, int64_t *value)
+{
+	if (!option->value)
+		return false;
+
+	char *end = NULL;
+	errno = 0;
+	long long parsed = strtoll(option->value, &end, 10);
+	if (errno || end == option->value || *end != '\0')
+		return false;
+
+	*value = (int64_t)parsed;
+	return true;
+}
+
+static bool is_legacy_migrated_option(const char *name)
+{
+	static const char *const names[] = {
+		"frameIntervalP", "enableLookahead", "lookaheadDepth", "lookaheadLevel",
+		"enableAQ", "enableTemporalAQ", "aqStrength", "useBFramesAsRef", "tfLevel",
+	};
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (strcmp(name, names[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void migrate_legacy_int_setting(obs_data_t *settings, const char *name, int64_t *destination,
+				       int64_t value)
+{
+	if (obs_data_has_user_value(settings, name))
+		return;
+
+	obs_data_set_int(settings, name, value);
+	*destination = value;
+}
+
+static void migrate_legacy_bool_setting(obs_data_t *settings, const char *name, bool *destination, bool value)
+{
+	if (obs_data_has_user_value(settings, name))
+		return;
+
+	obs_data_set_bool(settings, name, value);
+	*destination = value;
+}
+
+static void migrate_legacy_nvenc_options(struct nvenc_properties *props, obs_data_t *settings)
+{
+	bool legacy_enable_aq_seen = false;
+	bool legacy_enable_temporal_aq_seen = false;
+	bool legacy_enable_aq = false;
+	bool legacy_enable_temporal_aq = false;
+	const bool legacy_adaptive_quantization =
+		obs_data_has_user_value(settings, "adaptive_quantization") &&
+		obs_data_get_bool(settings, "adaptive_quantization");
+
+	for (size_t idx = 0; idx < props->opts.count; idx++) {
+		const struct obs_option *option = &props->opts.options[idx];
+		int64_t value;
+
+		if (!parse_legacy_option_int(option, &value)) {
+			if (is_legacy_migrated_option(option->name))
+				blog(LOG_WARNING, "[obs-nvenc] Could not migrate legacy option \"%s=%s\"; ignoring it.",
+				     option->name, option->value ? option->value : "");
+			continue;
+		}
+
+		if (strcmp(option->name, "frameIntervalP") == 0) {
+			/* Applied in init_encoder_base so I-only (0) and IPP (1) remain distinct. */
+			if (value < 0 || value > 32)
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy frameIntervalP=%lld.",
+				     (long long)value);
+		} else if (strcmp(option->name, "enableLookahead") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableLookahead=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_bool_setting(settings, "lookahead", &props->lookahead, value != 0);
+		} else if (strcmp(option->name, "lookaheadDepth") == 0) {
+			if (value < 1 || value > 31) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy lookaheadDepth=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "lookahead_depth", &props->lookahead_depth, value);
+		} else if (strcmp(option->name, "lookaheadLevel") == 0) {
+			if (value < NV_ENC_LOOKAHEAD_LEVEL_0 || value > NV_ENC_LOOKAHEAD_LEVEL_3) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy lookaheadLevel=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "lookahead_level", &props->lookahead_level, value);
+		} else if (strcmp(option->name, "aqStrength") == 0) {
+			if (value < 1 || value > 15) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy aqStrength=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "aq_strength", &props->aq_strength, value);
+		} else if (strcmp(option->name, "enableAQ") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableAQ=%lld.", (long long)value);
+				continue;
+			}
+			legacy_enable_aq_seen = true;
+			legacy_enable_aq = value != 0;
+		} else if (strcmp(option->name, "enableTemporalAQ") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableTemporalAQ=%lld.",
+				     (long long)value);
+				continue;
+			}
+			legacy_enable_temporal_aq_seen = true;
+			legacy_enable_temporal_aq = value != 0;
+		} else if (strcmp(option->name, "useBFramesAsRef") == 0) {
+			migrate_legacy_int_setting(settings, "bframe_ref_mode", &props->bframe_ref_mode, value);
+		} else if (strcmp(option->name, "tfLevel") == 0) {
+			if (value != NV_ENC_TEMPORAL_FILTER_LEVEL_0 && value != NV_ENC_TEMPORAL_FILTER_LEVEL_4) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring unsupported legacy tfLevel=%lld.", (long long)value);
+				continue;
+			}
+			migrate_legacy_bool_setting(settings, "temporal_filter", &props->temporal_filter,
+						    value == NV_ENC_TEMPORAL_FILTER_LEVEL_4);
+		}
+	}
+
+	if (!obs_data_has_user_value(settings, "aq_mode")) {
+		const bool spatial_aq = legacy_enable_aq_seen ? legacy_enable_aq : legacy_adaptive_quantization;
+		const bool temporal_aq = legacy_enable_temporal_aq_seen && legacy_enable_temporal_aq;
+		if (legacy_enable_aq_seen || legacy_enable_temporal_aq_seen || legacy_adaptive_quantization) {
+			const enum nvenc_aq_mode mode =
+				spatial_aq ? NVENC_AQ_SPATIAL : (temporal_aq ? NVENC_AQ_TEMPORAL : NVENC_AQ_DISABLED);
+			migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, mode);
+			if (spatial_aq && temporal_aq)
+				blog(LOG_WARNING, "[obs-nvenc] Legacy profile enabled both Spatial and Temporal AQ; preserving Spatial AQ.");
+		}
+	}
+}
 
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 {
@@ -18,16 +163,6 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->aq_mode = obs_data_get_int(settings, "aq_mode");
 	props->aq_strength = obs_data_get_int(settings, "aq_strength");
 
-	/* Migrate profiles that explicitly enabled the former combined AQ option.
-	 * Spatial AQ is the closest equivalent without also enabling CUDA-based Temporal AQ. */
-	if (!obs_data_has_user_value(settings, "aq_mode") &&
-	    obs_data_has_user_value(settings, "adaptive_quantization") &&
-	    obs_data_get_bool(settings, "adaptive_quantization")) {
-		/* Persist the migration so the displayed setting matches the encoder configuration. */
-		props->aq_mode = NVENC_AQ_SPATIAL;
-		obs_data_set_int(settings, "aq_mode", NVENC_AQ_SPATIAL);
-	}
-
 	props->rate_control = obs_data_get_string(settings, "rate_control");
 	props->preset = obs_data_get_string(settings, "preset");
 	props->profile = obs_data_get_string(settings, "profile");
@@ -44,12 +179,12 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 		props->opts_str = obs_data_get_string(settings, "opts");
 		props->opts = obs_parse_options(props->opts_str);
 	}
+	migrate_legacy_nvenc_options(props, settings);
 
 	/* Retain settings object until destroyed since we use its strings. */
 	obs_data_addref(settings);
 	props->data = settings;
 }
-
 static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 {
 	struct encoder_caps *caps = get_encoder_caps(codec);
