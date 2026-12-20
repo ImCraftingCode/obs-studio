@@ -42,6 +42,7 @@ target_sources(
     nvenc-helpers.c
     nvenc-helpers.h
     nvenc-internal.h
+    nvenc-iterative-selection.h
     nvenc-opts-parser.c
     nvenc-properties.c
     nvenc.c

@@ -4,7 +4,7 @@ find_package(FFnvcodec 12 REQUIRED)
 
 add_executable(obs-nvenc-test)
 
-target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp)
+target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp ../nvenc-iterative-selection.h)
 target_link_libraries(obs-nvenc-test FFnvcodec::FFnvcodec)
 
 if(OS_WINDOWS)
