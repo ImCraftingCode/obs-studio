@@ -228,6 +228,11 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 		}
 	}
 
+	if (!count) {
+		*next_delta = 0;
+		return 0 >= qp_min && 0 <= qp_max;
+	}
+
 	if (!closest) {
 		/*
 		 * No candidate has produced a measurable bitstream yet. Try larger

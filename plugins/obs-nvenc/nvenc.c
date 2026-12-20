@@ -2113,8 +2113,11 @@ static bool nvenc_iterative_pack_hidden_frames(struct nvenc_data *enc,
 		    hidden->overlay_target_frame_idx != show_frame->frame_idx)
 			continue;
 
-		if (!hidden->best_packet.data || !hidden->best_packet.size ||
-		    !nvenc_iterative_prepend_packet(&show_frame->best_packet, &hidden->best_packet)) {
+		if (!hidden->best_packet.data || !hidden->best_packet.size) {
+			hidden->hidden_packed = true;
+			continue;
+		}
+		if (!nvenc_iterative_prepend_packet(&show_frame->best_packet, &hidden->best_packet)) {
 			error("Failed to pack AV1 non-displayable frame %u with show frame %u.",
 			      hidden->frame_idx, show_frame->frame_idx);
 			return false;
