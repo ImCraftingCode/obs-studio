@@ -2074,37 +2074,17 @@ static bool nvenc_iterative_release_candidate_states(struct nvenc_data *enc,
 	return success;
 }
 
-static bool nvenc_iterative_prepend_packet(struct nvenc_packet *packet,
-					      const struct nvenc_packet *prefix)
-{
-	if (!packet || !prefix || !packet->data || !packet->size || !prefix->data || !prefix->size ||
-	    prefix->size > SIZE_MAX - packet->size)
-		return false;
-
-	const size_t total_size = prefix->size + packet->size;
-	uint8_t *combined = bmalloc(total_size);
-	if (!combined)
-		return false;
-
-	memcpy(combined, prefix->data, prefix->size);
-	memcpy(combined + prefix->size, packet->data, packet->size);
-	bfree(packet->data);
-	packet->data = combined;
-	packet->size = total_size;
-	return true;
-}
-
-static bool nvenc_iterative_pack_hidden_frames(struct nvenc_data *enc,
-					       struct nvenc_iterative_frame *show_frame)
+static bool nvenc_iterative_set_packed_frame_dts(struct nvenc_data *enc,
+						      struct nvenc_iterative_frame *show_frame)
 {
 	if (!enc || !show_frame || !show_frame->best_packet.data || !show_frame->best_packet.size)
 		return false;
 
 	/*
-	 * AV1 requires leading non-displayable frame data to be packed with the
-	 * first following displayable frame output. Candidate outputs from the
-	 * show frame are all scored first; only its selected output receives the
-	 * retained hidden-frame prefix.
+	 * With AV1 PTD, NV_ENC_LOCK_BITSTREAM::bitstreamSizeInBytes already
+	 * includes the current show frame and preceding non-displayable frames.
+	 * The driver packs the selected hidden reference into this output buffer.
+	 * Only carry its earlier decode timestamp onto the show packet here.
 	 */
 	for (size_t i = enc->iterative_frames.num; i > 0; i--) {
 		struct nvenc_iterative_frame *hidden = enc->iterative_frames.array[i - 1];
@@ -2113,22 +2093,15 @@ static bool nvenc_iterative_pack_hidden_frames(struct nvenc_data *enc,
 		    hidden->overlay_target_frame_idx != show_frame->frame_idx)
 			continue;
 
-		if (!hidden->best_packet.data || !hidden->best_packet.size) {
-			hidden->hidden_packed = true;
-			continue;
-		}
-		if (!nvenc_iterative_prepend_packet(&show_frame->best_packet, &hidden->best_packet)) {
-			error("Failed to pack AV1 non-displayable frame %u with show frame %u.",
-			      hidden->frame_idx, show_frame->frame_idx);
-			return false;
-		}
-
 		show_frame->best_packet.dts = nvenc_iterative_packed_packet_dts(
 			show_frame->best_packet.dts, hidden->committed_dts, true);
+		hidden->hidden_packed = true;
+
+		/* Candidate bytes were for quality/size selection only. They are not
+		 * emitted: NVENC packs the restored hidden frame into the show output. */
 		bfree(hidden->best_packet.data);
 		hidden->best_packet.data = NULL;
 		hidden->best_packet.size = 0;
-		hidden->hidden_packed = true;
 	}
 
 	return true;
@@ -2430,14 +2403,16 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	frame->overlay_pending = frame->needs_overlay;
 
 	/*
-	 * AV1 non-displayable reference data is retained and prepended to the
-	 * selected packet for the specific deferred show frame. Its OVERLAY is
-	 * still emitted later as a separate display packet.
+	 * AV1 non-displayable reference data is packed by NVENC into the following
+	 * show-frame output buffer. Keep only the display association until its
+	 * OVERLAY output arrives; candidate bytes must not be emitted separately.
 	 */
 	if (frame->needs_overlay) {
-		/* Keep the selected hidden-frame bytes until its show frame is restored. */
+		bfree(frame->best_packet.data);
+		frame->best_packet.data = NULL;
+		frame->best_packet.size = 0;
 	} else {
-		if (have_selected_packet && !nvenc_iterative_pack_hidden_frames(enc, frame))
+		if (have_selected_packet && !nvenc_iterative_set_packed_frame_dts(enc, frame))
 			return false;
 		if (have_selected_packet)
 			nvenc_iterative_queue_packet(enc, &frame->best_packet);
@@ -2528,16 +2503,9 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
 				return false;
 			}
-			if (frame->best_packet.data && frame->best_packet.size) {
-				if (!nvenc_iterative_prepend_packet(&output, &frame->best_packet)) {
-					bfree(output.data);
-					error("Failed to pack skipped AV1 show output with hidden frame %u.", frame->frame_idx);
-					return false;
-				}
-				bfree(frame->best_packet.data);
-				frame->best_packet.data = NULL;
-				frame->best_packet.size = 0;
-			}
+			/* This output already contains the NVENC-packed AV1 show/no-show
+			 * frames for the corresponding display frame. Do not concatenate
+			 * candidate bytes a second time. */
 			nvenc_iterative_queue_packet(enc, &output);
 			frame->overlay_pending = false;
 			if (!nvenc_iterative_remove_frame(enc, frame))
