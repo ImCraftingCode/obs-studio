@@ -1448,17 +1448,17 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 #ifdef NVENC_12_2_OR_LATER
 		case NV_ENC_PIC_TYPE_SWITCH:
 #endif
-			enc->packet_priority = OBS_NAL_PRIORITY_HIGHEST;
+			output.priority = OBS_NAL_PRIORITY_HIGHEST;
 			break;
 		case NV_ENC_PIC_TYPE_P:
-			enc->packet_priority = OBS_NAL_PRIORITY_HIGH;
+			output.priority = OBS_NAL_PRIORITY_HIGH;
 			break;
 		case NV_ENC_PIC_TYPE_B:
 		case NV_ENC_PIC_TYPE_NONREF_P:
-			enc->packet_priority = OBS_NAL_PRIORITY_DISPOSABLE;
+			output.priority = OBS_NAL_PRIORITY_DISPOSABLE;
 			break;
 		default:
-			enc->packet_priority = OBS_NAL_PRIORITY_DISPOSABLE;
+			output.priority = OBS_NAL_PRIORITY_DISPOSABLE;
 		}
 
 		if (NV_FAILED(nv.nvEncUnlockBitstream(s, bs->ptr))) {
@@ -1466,14 +1466,13 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			return false;
 		}
 
-		int64_t dts = 0;
-		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-		if (enc->codec != CODEC_AV1)
-			dts -= enc->props.bf * enc->packet_timebase_num;
-
 		if (output.data) {
+			int64_t dts = 0;
+			deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
+			if (enc->codec != CODEC_AV1)
+				dts -= enc->props.bf * enc->packet_timebase_num;
+
 			output.dts = dts;
-			output.priority = enc->packet_priority;
 			da_push_back(enc->packets, &output);
 		}
 
