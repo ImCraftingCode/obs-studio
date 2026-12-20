@@ -784,25 +784,37 @@ static bool iterative_selection_logic_tests()
 
 
 
-	/* HEVC iterative UHQ requires external lookahead; internal stays disabled. */
-	if (!nvenc_hevc_iterative_uhq_requires_ext_lookahead(true, true, true) ||
-	    nvenc_hevc_iterative_uhq_requires_ext_lookahead(true, true, false) ||
-	    nvenc_hevc_iterative_uhq_requires_ext_lookahead(false, true, true) ||
-	    !nvenc_iterative_internal_lookahead_disabled(true) ||
-	    nvenc_iterative_internal_lookahead_disabled(false))
+	/* Production lookahead policy. */
+	/* HEVC iterative UHQ: preset lookahead drives the request. */
+	if (!nvenc_lookahead_requested(true, true, true, false, false) ||
+	    nvenc_lookahead_requested(true, true, false, true, true))
+		return false;
+	/* Ordinary iterative: user lookahead or temporal filter. */
+	if (!nvenc_lookahead_requested(true, false, false, true, false) ||
+	    !nvenc_lookahead_requested(true, false, false, false, true) ||
+	    nvenc_lookahead_requested(true, false, true, false, false))
+		return false;
+	/* Non-iterative UHQ uses preset; ordinary non-iterative uses user lookahead. */
+	if (!nvenc_lookahead_requested(false, true, true, false, false) ||
+	    !nvenc_lookahead_requested(false, false, false, true, false) ||
+	    nvenc_lookahead_requested(false, false, true, false, true))
+		return false;
+	/* Iterative uses external lookahead only when lookahead is requested. */
+	if (!nvenc_iterative_uses_external_lookahead(true, true) ||
+	    nvenc_iterative_uses_external_lookahead(true, false) ||
+	    nvenc_iterative_uses_external_lookahead(false, true))
 		return false;
 
-	/* HEVC 16-state-buffer budget. */
-	if (!nvenc_hevc_state_budget_ok(3, 4) || nvenc_hevc_state_budget_ok(14, 4) ||
-	    nvenc_hevc_state_budget_ok(1, 0))
+	/* Authoritative state-buffer budget: HEVC 16, AV1 32. */
+	if (!nvenc_iterative_state_budget_ok(3, 4, 16) ||
+	    nvenc_iterative_state_budget_ok(14, 4, 16) ||
+	    nvenc_iterative_state_budget_ok(1, 0, 16) ||
+	    !nvenc_iterative_state_budget_ok(20, 4, 32) ||
+	    nvenc_iterative_state_budget_ok(30, 4, 32))
 		return false;
 
-	/* HEVC recon follows decode-order output index; AV1 does not. */
-	if (!nvenc_hevc_recon_follows_decode_order(true, false) ||
-	    nvenc_hevc_recon_follows_decode_order(false, true) ||
-	    nvenc_hevc_recon_follows_decode_order(true, true))
-		return false;
-
+	/* Production recon association: HEVC/H.264 follow decode-order index;
+	 * AV1 uses the candidate-owned surface. */
 	size_t recon = SIZE_MAX;
 	size_t candidate_recon[2] = {3, 7};
 	if (!nvenc_iterative_recon_index(false, candidate_recon, 2, 0, 5, &recon) || recon != 5)

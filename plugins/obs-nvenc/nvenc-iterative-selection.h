@@ -453,26 +453,30 @@ static inline bool nvenc_iterative_ring_release(bool *in_use, uint32_t ring_size
 }
 
 
-/* HEVC iterative + UHQ decisions. Used by production config and tests. */
-static inline bool nvenc_hevc_iterative_uhq_requires_ext_lookahead(bool hevc, bool iterative, bool uhq)
+/* Production lookahead policy. Used by init and by the logic-only tests.
+ * UHQ uses the preset's lookahead-enabled state. Ordinary iterative uses
+ * the user lookahead or temporal-filter request. Non-iterative uses the
+ * user lookahead (or UHQ preset state). Iterative never enables internal
+ * lookahead; when lookahead is required it uses external lookahead. */
+static inline bool nvenc_lookahead_requested(bool iterative, bool uhq, bool preset_lookahead_enabled,
+					     bool user_lookahead, bool temporal_filter)
 {
-	return hevc && iterative && uhq;
+	if (iterative)
+		return uhq ? preset_lookahead_enabled : (user_lookahead || temporal_filter);
+	return uhq ? preset_lookahead_enabled : user_lookahead;
 }
 
-static inline bool nvenc_iterative_internal_lookahead_disabled(bool iterative)
+static inline bool nvenc_iterative_uses_external_lookahead(bool iterative, bool lookahead_requested)
 {
-	return iterative;
+	return iterative && lookahead_requested;
 }
 
-static inline bool nvenc_hevc_state_budget_ok(uint32_t max_iterations, uint32_t bframes)
+/* Single authoritative state-buffer budget. HEVC limit is 16, AV1 is 32.
+ * Negative B-frame counts are rejected by the caller before conversion. */
+static inline bool nvenc_iterative_state_budget_ok(uint32_t max_iterations, uint32_t bframes,
+						   uint32_t state_buffer_limit)
 {
-	/* HEVC has at most 16 state buffers. Iterations plus B-frame reordering
-	 * must fit. */
-	return max_iterations >= 2 && (uint64_t)max_iterations + (uint64_t)bframes <= 16;
-}
-
-static inline bool nvenc_hevc_recon_follows_decode_order(bool hevc, bool av1)
-{
-	return hevc && !av1;
+	return max_iterations >= 2 && state_buffer_limit >= 2 &&
+	       (uint64_t)max_iterations + (uint64_t)bframes <= (uint64_t)state_buffer_limit;
 }
 

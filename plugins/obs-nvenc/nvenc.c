@@ -445,14 +445,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 			NV_FAIL(obs_module_text("IterativeUnsupported"));
 			return false;
 		}
-		if (enc->codec == CODEC_HEVC &&
-		    !nvenc_hevc_state_budget_ok(enc->iterative_max_iterations, (uint32_t)enc->props.bf)) {
-			NV_FAIL(obs_module_text("IterativeStateBuffersInsufficient"));
-			return false;
-		}
 		if (enc->props.bf < 0 ||
-		    (uint64_t)enc->iterative_max_iterations + (uint64_t)enc->props.bf >
-			    (uint64_t)enc->iterative_state_buffer_count) {
+		    !nvenc_iterative_state_budget_ok(enc->iterative_max_iterations, (uint32_t)enc->props.bf,
+						    enc->iterative_state_buffer_count)) {
 			NV_FAIL(obs_module_text("IterativeStateBuffersInsufficient"));
 			return false;
 		}
@@ -484,9 +479,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	const bool lookahead_supported = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD);
 	const bool lookahead_requested =
-		enc->iterative_enabled
-			? (enc->uhq_tuning ? preset_lookahead_enabled : (enc->props.lookahead || enc->props.temporal_filter))
-			: (enc->uhq_tuning ? preset_lookahead_enabled : enc->props.lookahead);
+		nvenc_lookahead_requested(enc->iterative_enabled, enc->uhq_tuning, preset_lookahead_enabled,
+					  enc->props.lookahead, enc->props.temporal_filter);
 	if (enc->uhq_tuning && !lookahead_requested) {
 		NV_FAIL(obs_module_text("UHQPresetInvalid"));
 		return false;
@@ -512,7 +506,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		}
 	}
 
-	if (enc->iterative_enabled && lookahead) {
+	if (nvenc_iterative_uses_external_lookahead(enc->iterative_enabled, lookahead)) {
 		/* SDK 13.1 requires external lookahead for iterative temporal filtering/level.
 		 * HEVC iterative UHQ always takes this path when lookahead is required. */
 		config->rcParams.enableLookahead = 0;
