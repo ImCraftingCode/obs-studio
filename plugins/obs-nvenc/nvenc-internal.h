@@ -118,7 +118,6 @@ struct nvenc_data {
 	size_t iterative_next_surface;
 	bool iterative_lookahead_eos_sent;
 	bool iterative_external_lookahead;
-	uint32_t iterative_lookahead_depth;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;

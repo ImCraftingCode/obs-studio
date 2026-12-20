@@ -440,7 +440,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.enableExtLookahead = 1;
 		config->rcParams.lookaheadDepth = (uint32_t)rc_lookahead;
 		enc->iterative_external_lookahead = true;
-		enc->iterative_lookahead_depth = (uint32_t)rc_lookahead;
 #else
 		NV_FAIL("Iterative external lookahead requires NVENC SDK 12.1 or later.");
 		return false;
@@ -451,7 +450,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.enableExtLookahead = 0;
 #endif
 		enc->iterative_external_lookahead = false;
-		enc->iterative_lookahead_depth = 0;
 	}
 
 	int buf_count = max(4, config->frameIntervalP * 2 * 2);
