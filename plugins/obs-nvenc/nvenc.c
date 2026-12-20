@@ -2303,8 +2303,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	bfree(candidate_map);
 
 	const uint32_t candidate_index = frame->candidate_submitted;
-	if (status != NV_ENC_SUCCESS &&
-	    !(candidate_index == 0 && status == NV_ENC_ERR_NEED_MORE_INPUT)) {
+	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 		cuda_unmap_recon_surface(enc, recon);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
@@ -2323,12 +2322,13 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	enc->encode_started = true;
 	enc->eos_sent = false;
 
-	if (status == NV_ENC_ERR_NEED_MORE_INPUT) {
-		frame->deferred = true;
-		enc->iterative_deferred_count++;
-	} else {
-		enc->iterative_ready_outputs += nvenc_iterative_outputs_ready_after_encode(true);
+	if (!nvenc_iterative_mark_deferred_candidate(status == NV_ENC_ERR_NEED_MORE_INPUT,
+						      &frame->deferred, &enc->iterative_deferred_count)) {
+		error("Iterative frame %u entered an invalid deferred-candidate state.", frame->frame_idx);
+		return false;
 	}
+	if (status == NV_ENC_SUCCESS)
+		enc->iterative_ready_outputs += nvenc_iterative_outputs_ready_after_encode(true);
 
 	return true;
 }
@@ -2541,14 +2541,11 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				}
 			}
 		}
-		if (candidate_index == 0 && frame->deferred) {
-			frame->deferred = false;
-			if (!enc->iterative_deferred_count) {
-				bfree(output.data);
-				error("Iterative deferred-frame accounting underflow for frame %u.", frame->frame_idx);
-				return false;
-			}
-			enc->iterative_deferred_count--;
+		if (!nvenc_iterative_resolve_deferred_candidate(&frame->deferred, &enc->iterative_deferred_count)) {
+			bfree(output.data);
+			error("Iterative deferred-candidate accounting underflow for frame %u candidate %u.",
+			      frame->frame_idx, candidate_index);
+			return false;
 		}
 
 		size_t recon_index = SIZE_MAX;

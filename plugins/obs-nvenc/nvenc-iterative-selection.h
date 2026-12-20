@@ -87,6 +87,35 @@ static inline bool nvenc_iterative_reconfigure_safe(const bool *state_slots, uin
 	return true;
 }
 
+static inline bool nvenc_iterative_mark_deferred_candidate(bool needs_more_input, bool *frame_deferred,
+						     uint32_t *deferred_count)
+{
+	if (!frame_deferred || !deferred_count || *frame_deferred)
+		return false;
+	if (!needs_more_input)
+		return true;
+	if (*deferred_count == UINT32_MAX)
+		return false;
+
+	*frame_deferred = true;
+	(*deferred_count)++;
+	return true;
+}
+
+static inline bool nvenc_iterative_resolve_deferred_candidate(bool *frame_deferred, uint32_t *deferred_count)
+{
+	if (!frame_deferred || !deferred_count)
+		return false;
+	if (!*frame_deferred)
+		return true;
+	if (!*deferred_count)
+		return false;
+
+	*frame_deferred = false;
+	(*deferred_count)--;
+	return true;
+}
+
 static inline uint32_t nvenc_iterative_outputs_ready_after_encode(bool encode_succeeded)
 {
 	return encode_succeeded ? 1U : 0U;

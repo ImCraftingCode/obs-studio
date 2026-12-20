@@ -807,6 +807,22 @@ static bool iterative_selection_logic_tests()
 	if (nvenc_iterative_take_frame_index(&next_frame_idx, &assigned_frame_idx))
 		return false;
 
+	/* NEED_MORE_INPUT is a valid accepted submission for any candidate index.
+	 * The frame's deferred state is resolved before its next candidate. */
+	bool candidate_deferred = false;
+	uint32_t deferred_count = 0;
+	if (!nvenc_iterative_mark_deferred_candidate(true, &candidate_deferred, &deferred_count) ||
+	    !candidate_deferred || deferred_count != 1 ||
+	    !nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count) ||
+	    candidate_deferred || deferred_count != 0 ||
+	    !nvenc_iterative_mark_deferred_candidate(true, &candidate_deferred, &deferred_count) ||
+	    !nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count) ||
+	    nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count))
+		return false;
+	if (!nvenc_iterative_mark_deferred_candidate(false, &candidate_deferred, &deferred_count) ||
+	    candidate_deferred || deferred_count != 0)
+		return false;
+
 	/* Encode SUCCESS, state restore and lookahead EOS each release the
 	 * documented amount of output work; an input-only result releases none. */
 	if (nvenc_iterative_outputs_ready_after_encode(false) != 0 ||
