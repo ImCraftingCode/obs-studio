@@ -314,9 +314,20 @@ static bool aq_mode_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 {
 	UNUSED_PARAMETER(p);
 
+	const bool iterative = obs_data_get_bool(settings, "iterative_encoding");
 	const bool visible = obs_data_get_int(settings, "aq_mode") == NVENC_AQ_SPATIAL &&
 			     strcmp(obs_data_get_string(settings, "rate_control"), "lossless") != 0;
 	obs_property_set_visible(obs_properties_get(ppts, "aq_strength"), visible);
+
+	/* Temporal AQ is overridden by iterative mode at runtime. Disable only
+	 * that list entry and preserve the user's saved AQ selection. */
+	obs_property_t *mode = obs_properties_get(ppts, "aq_mode");
+	if (mode) {
+		for (size_t i = 0; i < obs_property_list_item_count(mode); i++) {
+			if (obs_property_list_item_int(mode, i) == NVENC_AQ_TEMPORAL)
+				obs_property_list_item_disable(mode, i, iterative);
+		}
+	}
 	return true;
 }
 
@@ -384,9 +395,6 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		if (p)
 			obs_property_set_enabled(p, !enabled && !uhq && !lossless);
 	}
-
-	if (enabled && obs_data_get_int(settings, "aq_mode") == NVENC_AQ_TEMPORAL)
-		obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 
 	aq_mode_modified(ppts, NULL, settings);
 	lookahead_modified(ppts, NULL, settings);
