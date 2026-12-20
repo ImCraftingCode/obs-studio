@@ -293,6 +293,31 @@ static uint32_t nvenc_input_pitch(const struct nvenc_data *enc)
 	return enc->cx * (is_10_bit(enc) ? 2U : 1U);
 }
 
+
+/* Explicit iterative compatibility matrix. Incompatible persisted or runtime
+ * settings are rejected rather than silently overwritten so the UI and the
+ * active session cannot disagree.
+ */
+static bool nvenc_iterative_settings_compatible(const struct nvenc_data *enc)
+{
+	if (!enc || !enc->iterative_enabled)
+		return true;
+
+	/* Lossless and iterative state advancement are mutually exclusive. */
+	if (strcmp(enc->props.rate_control, "lossless") == 0)
+		return false;
+
+	/* Internal lookahead is incompatible; external lookahead is required
+	 * when lookahead or temporal filtering is requested (and for UHQ). */
+	if (enc->config.rcParams.enableLookahead)
+		return false;
+
+	/* ROI and AQ are applied through the QP-delta map; both are permitted
+	 * because the candidate path adds the iterative delta on top of any
+	 * existing ROI/AQ map. */
+	return true;
+}
+
 static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
@@ -500,6 +525,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.enableExtLookahead = 0;
 #endif
 		enc->iterative_external_lookahead = false;
+	}
+
+	if (enc->iterative_enabled && !nvenc_iterative_settings_compatible(enc)) {
+		NV_FAIL(obs_module_text("IterativeSettingsIncompatible"));
+		return false;
 	}
 
 	int buf_count = max(4, config->frameIntervalP * 2 * 2);
