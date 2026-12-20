@@ -2074,38 +2074,6 @@ static bool nvenc_iterative_release_candidate_states(struct nvenc_data *enc,
 	return success;
 }
 
-static bool nvenc_iterative_set_packed_frame_dts(struct nvenc_data *enc,
-						      struct nvenc_iterative_frame *show_frame)
-{
-	if (!enc || !show_frame || !show_frame->best_packet.data || !show_frame->best_packet.size)
-		return false;
-
-	/*
-	 * With AV1 PTD, NV_ENC_LOCK_BITSTREAM::bitstreamSizeInBytes already
-	 * includes the current show frame and preceding non-displayable frames.
-	 * The driver packs the selected hidden reference into this output buffer.
-	 * Only carry its earlier decode timestamp onto the show packet here.
-	 */
-	for (size_t i = enc->iterative_frames.num; i > 0; i--) {
-		struct nvenc_iterative_frame *hidden = enc->iterative_frames.array[i - 1];
-		if (!hidden || hidden == show_frame || !hidden->needs_overlay || !hidden->state_restored ||
-		    !hidden->overlay_pending || hidden->hidden_packed ||
-		    hidden->overlay_target_frame_idx != show_frame->frame_idx)
-			continue;
-
-		show_frame->best_packet.dts = nvenc_iterative_packed_packet_dts(
-			show_frame->best_packet.dts, hidden->committed_dts, true);
-		hidden->hidden_packed = true;
-
-		/* Candidate bytes were for quality/size selection only. They are not
-		 * emitted: NVENC packs the restored hidden frame into the show output. */
-		bfree(hidden->best_packet.data);
-		hidden->best_packet.data = NULL;
-		hidden->best_packet.size = 0;
-	}
-
-	return true;
-}
 
 /* Queues one NVENC output buffer without merging independent AV1 frame outputs. */
 static void nvenc_iterative_queue_packet(struct nvenc_data *enc, struct nvenc_packet *packet)
@@ -2315,9 +2283,6 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	frame->candidate_qp_delta[candidate_index] = qp_delta;
 	frame->candidate_submitted++;
 
-	if (candidate_index == 0)
-		deque_push_back(&enc->dts_list, &frame->pts, sizeof(frame->pts));
-
 	enc->buffers_queued++;
 	if (++enc->next_bitstream == enc->buf_count)
 		enc->next_bitstream = 0;
@@ -2391,22 +2356,19 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	if (!nvenc_iterative_release_candidate_states(enc, frame))
 		return false;
 
-	if (enc->dts_list.size < sizeof(int64_t)) {
-		error("Iterative NVENC restored frame %u without a decode timestamp.", frame->frame_idx);
+	int64_t dts = enc->iterative_last_dts;
+	const uint64_t duration = frame->duration ? frame->duration : 1;
+	if (!enc->iterative_has_last_dts ||
+	    !nvenc_iterative_next_decode_dts(enc->iterative_last_dts, duration, &dts)) {
+		error("Cannot assign decode timestamp for iterative frame %u.", frame->frame_idx);
 		return false;
 	}
 
-	int64_t dts = 0;
-	deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-	if (enc->codec != CODEC_AV1)
-		dts -= (int64_t)enc->props.bf * enc->packet_timebase_num;
-
 	frame->committed_dts = dts;
-	frame->best_packet.dts = dts;
-	enc->iterative_last_dts = dts;
-	enc->iterative_has_last_dts = true;
-
-	/* Preserve the selected packet until it is either queued or packed. */
+	if (have_selected_packet) {
+		frame->best_packet.dts = dts;
+		enc->iterative_last_dts = dts;
+	}
 	if (!nvenc_iterative_release_frame(enc, frame, true))
 		return false;
 
@@ -2418,18 +2380,11 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	 * show-frame output buffer. Keep only the display association until its
 	 * OVERLAY output arrives; candidate bytes must not be emitted separately.
 	 */
-	if (frame->needs_overlay) {
-		bfree(frame->best_packet.data);
-		frame->best_packet.data = NULL;
-		frame->best_packet.size = 0;
-	} else {
-		if (have_selected_packet && !nvenc_iterative_set_packed_frame_dts(enc, frame))
-			return false;
-		if (have_selected_packet)
-			nvenc_iterative_queue_packet(enc, &frame->best_packet);
-		if (!nvenc_iterative_remove_frame(enc, frame))
-			return false;
-	}
+	if (have_selected_packet)
+		nvenc_iterative_queue_packet(enc, &frame->best_packet);
+
+	if (!frame->needs_overlay && !nvenc_iterative_remove_frame(enc, frame))
+		return false;
 
 	/* PTD releases one previously deferred frame per state restore. If no
 	 * deferred frame remains, an AV1 overlay may be the next output instead. */
@@ -2508,7 +2463,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			 * display timestamp of the frame it makes visible.
 			 */
 			output.pts = frame->pts;
-			if (!nvenc_iterative_overlay_dts(enc->iterative_last_dts,
+			if (!nvenc_iterative_next_decode_dts(enc->iterative_last_dts,
 						 frame->duration ? frame->duration : 1, &output.dts)) {
 				bfree(output.data);
 				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
@@ -2550,7 +2505,6 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				if (older && older != frame &&
 				    nvenc_iterative_is_av1_non_displayable(frame->frame_idx, older->frame_idx, older->deferred)) {
 					frame->needs_overlay = true;
-					frame->overlay_target_frame_idx = older->frame_idx;
 					break;
 				}
 			}
@@ -2565,9 +2519,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			enc->iterative_deferred_count--;
 		}
 
-		const size_t recon_index = enc->codec == CODEC_AV1
-						   ? frame->candidate_recon_index[candidate_index]
-						   : output_index;
+		const size_t recon_index = frame->candidate_recon_index[candidate_index];
 		if (recon_index >= enc->recon_surfaces.num) {
 			bfree(output.data);
 			error("Iterative display frame %u references invalid reconstruction surface %zu.",
@@ -2683,6 +2635,10 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
 			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, packet, received_packet))
 				return false;
+			if (*received_packet) {
+				enc->iterative_last_dts = packet->dts;
+				enc->iterative_has_last_dts = true;
+			}
 			if (!nvenc_iterative_remove_frame(enc, frame))
 				return false;
 			if (*received_packet)
@@ -2839,7 +2795,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	queued->input_surface_idx = (size_t)surface_offset;
 	queued->pts = frame->pts;
-	queued->duration = 1;
+	queued->duration = enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1;
 	queued->source_luma_pitch = (uint32_t)row_bytes;
 	queued->seed = !enc->encode_started && enc->iterative_frames.num == 0 &&
 		       enc->iterative_frame_idx == 0;
@@ -2909,7 +2865,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = pic;
 	params.inputTimeStamp = (uint64_t)pts;
-	params.inputDuration = enc->iterative_enabled ? 1 : 0;
+	params.inputDuration = enc->iterative_enabled
+				? (enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1)
+				: 0;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);

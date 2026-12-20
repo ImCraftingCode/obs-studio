@@ -765,13 +765,6 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
-	/* AV1 hidden-frame prefix is associated only with its first deferred show frame. */
-	if (!nvenc_iterative_overlay_targets_frame(true, true, true, false, 2, 2) ||
-	    nvenc_iterative_overlay_targets_frame(true, true, true, false, 2, 3) ||
-	    nvenc_iterative_overlay_targets_frame(true, true, true, true, 2, 2) ||
-	    nvenc_iterative_overlay_targets_frame(false, true, true, false, 2, 2))
-		return false;
-
 	/* Display-frame association follows the returned display index, not input order. */
 	if (!nvenc_iterative_frame_idx_matches(17, 17) ||
 	    nvenc_iterative_frame_idx_matches(17, 18))
@@ -815,18 +808,17 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
 		return false;
 
-	/* NVENC-selected hidden reference uses its earlier decode timestamp when
-	 * the subsequent show packet already contains the packed no-show data. */
-	if (nvenc_iterative_packed_packet_dts(20, 18, true) != 18 ||
-	    nvenc_iterative_packed_packet_dts(20, 18, false) != 20 ||
-	    nvenc_iterative_packed_packet_dts(18, 20, true) != 18)
+	/* Decode timestamps advance by OBS PTS timebase ticks. */
+	int64_t next_dts = 0;
+	if (!nvenc_iterative_next_decode_dts(-2002, 1001, &next_dts) || next_dts != -1001 ||
+	    nvenc_iterative_next_decode_dts(INT64_MAX, 1, &next_dts))
 		return false;
 
 	/* AV1 overlay decode timestamp follows the most recently committed DTS. */
 	int64_t overlay_dts = 0;
-	if (!nvenc_iterative_overlay_dts(100, 2, &overlay_dts) || overlay_dts != 102 ||
-	    nvenc_iterative_overlay_dts(INT64_MAX, 1, &overlay_dts) ||
-	    nvenc_iterative_overlay_dts(100, 0, &overlay_dts))
+	if (!nvenc_iterative_next_decode_dts(100, 2, &overlay_dts) || overlay_dts != 102 ||
+	    nvenc_iterative_next_decode_dts(INT64_MAX, 1, &overlay_dts) ||
+	    nvenc_iterative_next_decode_dts(100, 0, &overlay_dts))
 		return false;
 
 	/* ROI deltas preserve the full signed codec range, including +51 for

@@ -102,7 +102,7 @@ static inline uint32_t nvenc_iterative_ready_frames_after_lookahead_eos(uint32_t
 	return unsubmitted_frames;
 }
 
-static inline bool nvenc_iterative_overlay_dts(int64_t last_dts, uint64_t duration, int64_t *overlay_dts)
+static inline bool nvenc_iterative_next_decode_dts(int64_t last_dts, uint64_t duration, int64_t *overlay_dts)
 {
 	if (!overlay_dts || !duration || duration > (uint64_t)INT64_MAX ||
 	    last_dts > INT64_MAX - (int64_t)duration)
@@ -110,20 +110,6 @@ static inline bool nvenc_iterative_overlay_dts(int64_t last_dts, uint64_t durati
 
 	*overlay_dts = last_dts + (int64_t)duration;
 	return true;
-}
-
-static inline int64_t nvenc_iterative_packed_packet_dts(int64_t show_frame_dts, int64_t hidden_frame_dts,
-							 bool hidden_bitstream_present)
-{
-	return hidden_bitstream_present && hidden_frame_dts < show_frame_dts ? hidden_frame_dts : show_frame_dts;
-}
-
-static inline bool nvenc_iterative_overlay_targets_frame(bool needs_overlay, bool state_restored,
-						     bool overlay_pending, bool hidden_packed,
-						     uint32_t target_frame_idx, uint32_t show_frame_idx)
-{
-	return needs_overlay && state_restored && overlay_pending && !hidden_packed &&
-	       target_frame_idx == show_frame_idx;
 }
 
 static inline int8_t nvenc_iterative_roi_qp_delta(bool av1, double priority)
