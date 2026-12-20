@@ -429,3 +429,26 @@ static inline uint32_t nvenc_iterative_max_restore_outputs(uint32_t ring_size)
 {
 	return ring_size > 1 ? ring_size - 1 : 1;
 }
+
+/* Per-slot ring ownership. A slot may be claimed only when it is not already
+ * marked in-use. The counter check alone is not sufficient; the flag is the
+ * authoritative owner.
+ */
+static inline bool nvenc_iterative_ring_claim(bool *in_use, uint32_t ring_size, uint32_t index)
+{
+	if (!in_use || index >= ring_size || ring_size > 64)
+		return false;
+	if (in_use[index])
+		return false;
+	in_use[index] = true;
+	return true;
+}
+
+static inline bool nvenc_iterative_ring_release(bool *in_use, uint32_t ring_size, uint32_t index)
+{
+	if (!in_use || index >= ring_size || ring_size > 64 || !in_use[index])
+		return false;
+	in_use[index] = false;
+	return true;
+}
+

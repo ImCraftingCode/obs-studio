@@ -773,6 +773,15 @@ static bool iterative_selection_logic_tests()
 
 
 
+
+	/* Per-slot ring ownership is independent of the counter. */
+	bool ring[8] = {0};
+	if (!nvenc_iterative_ring_claim(ring, 8, 0) || !ring[0] ||
+	    nvenc_iterative_ring_claim(ring, 8, 0) ||
+	    !nvenc_iterative_ring_release(ring, 8, 0) || ring[0] ||
+	    nvenc_iterative_ring_release(ring, 8, 0))
+		return false;
+
 	/* Output ring must never claim a slot the SDK may still own. */
 	if (!nvenc_iterative_ring_can_claim(0, 8) || !nvenc_iterative_ring_can_claim(7, 8) ||
 	    nvenc_iterative_ring_can_claim(8, 8) || nvenc_iterative_ring_can_claim(0, 0))

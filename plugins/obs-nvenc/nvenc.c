@@ -303,18 +303,17 @@ static bool nvenc_iterative_settings_compatible(const struct nvenc_data *enc)
 	if (!enc || !enc->iterative_enabled)
 		return true;
 
-	/* Lossless and iterative state advancement are mutually exclusive. */
+	/* Explicitly rejected. */
 	if (strcmp(enc->props.rate_control, "lossless") == 0)
 		return false;
-
-	/* Internal lookahead is incompatible; external lookahead is required
-	 * when lookahead or temporal filtering is requested (and for UHQ). */
 	if (enc->config.rcParams.enableLookahead)
 		return false;
 
-	/* ROI and AQ are applied through the QP-delta map; both are permitted
-	 * because the candidate path adds the iterative delta on top of any
-	 * existing ROI/AQ map. */
+	/* Explicitly permitted (subject to normal capability checks elsewhere):
+	 * CBR, VBR, CQP, CQVBR; ROI and AQ via the QP-delta map; multipass;
+	 * split encode; keyint; HDR metadata; SEI. Dynamic bitrate is applied
+	 * only at a state boundary. Temporal filtering and lookahead level
+	 * require external lookahead, which is configured above. */
 	return true;
 }
 
@@ -2251,11 +2250,12 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 		return false;
 
 	if (frame->candidate_submitted >= enc->iterative_max_iterations ||
-	    frame->candidate_submitted >= NVENC_ITERATIVE_MAX_CANDIDATES ||
-	    frame->candidate_submitted != frame->candidate_completed) {
-		error("Iterative frame %u candidate submission state is inconsistent.", frame->frame_idx);
+	    frame->candidate_submitted >= NVENC_ITERATIVE_MAX_CANDIDATES) {
+		error("Iterative frame %u has reached its candidate budget.", frame->frame_idx);
 		return false;
 	}
+	/* Multiple candidates may be outstanding. Completion is tracked
+	 * separately via candidate_completed and frameIdxDisplay. */
 
 	if (!nvenc_iterative_ring_can_claim((uint32_t)enc->buffers_queued, enc->buf_count)) {
 		error("Iterative NVENC bitstream ring is full while submitting frame %u.", frame->frame_idx);
@@ -2290,10 +2290,11 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 
 	const size_t output_index = enc->next_bitstream;
-	if (output_index >= enc->bitstreams.num || output_index >= enc->recon_surfaces.num) {
+	if (output_index >= enc->bitstreams.num || output_index >= enc->recon_surfaces.num ||
+	    !nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index)) {
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
-		error("Iterative output index %zu exceeds the allocated NVENC rings.", output_index);
+		error("Iterative output index %zu is unavailable or already owned by NVENC.", output_index);
 		return false;
 	}
 
@@ -2432,6 +2433,10 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 		restore_outputs_supplied++;
 
 		const size_t output_index = enc->next_bitstream;
+		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index)) {
+			error("NVENC requested an AV1 overlay output buffer but the slot is already owned.");
+			return false;
+		}
 		restore.outputBitstream = enc->bitstreams.array[output_index].ptr;
 		status = nv.nvEncRestoreEncoderState(enc->session, &restore);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_OUTPUT) {
@@ -2543,6 +2548,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		enc->iterative_ready_outputs--;
 		enc->buffers_queued--;
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		if (++enc->cur_bitstream == enc->buf_count)
 			enc->cur_bitstream = 0;
 
@@ -2640,13 +2646,15 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		const uint32_t candidate_index = frame->candidate_completed;
 		if (enc->codec == CODEC_AV1 && !skipped_output) {
-			/* A non-displayable reference is identified by its display index
-			 * overtaking an older input that PTD deferred. Determine it from
-			 * actual frame association rather than the configured B-frame count. */
+			/* SDK: a non-displayable frame occurs when this output's
+			 * frame was submitted with DISABLE_ENC_STATE_ADVANCE and
+			 * one or more earlier frames returned NEED_MORE_INPUT.
+			 * Mark overlay needed when any older retained frame is
+			 * still deferred. */
 			for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 				const struct nvenc_iterative_frame *older = enc->iterative_frames.array[i];
-				if (older && older != frame &&
-				    nvenc_iterative_is_av1_non_displayable(frame->frame_idx, older->frame_idx, older->deferred)) {
+				if (older && older != frame && older->deferred &&
+				    older->frame_idx < frame->frame_idx) {
 					frame->needs_overlay = true;
 					break;
 				}

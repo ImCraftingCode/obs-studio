@@ -134,6 +134,7 @@ struct nvenc_data {
 	/* Frames retained until their selected NVENC state has been restored. */
 	DARRAY(struct nvenc_iterative_frame *) iterative_frames;
 	bool iterative_state_slots[NVENC_ITERATIVE_MAX_CANDIDATES];
+	bool iterative_ring_in_use[64]; /* parallel to bitstreams/recon; true while NVENC owns the slot */
 	uint32_t iterative_state_buffer_count;
 	uint32_t iterative_ready_outputs;
 	uint32_t iterative_deferred_count;
