@@ -772,6 +772,32 @@ static bool iterative_selection_logic_tests()
 		return false;
 
 
+
+	/* Output ring must never claim a slot the SDK may still own. */
+	if (!nvenc_iterative_ring_can_claim(0, 8) || !nvenc_iterative_ring_can_claim(7, 8) ||
+	    nvenc_iterative_ring_can_claim(8, 8) || nvenc_iterative_ring_can_claim(0, 0))
+		return false;
+	if (nvenc_iterative_max_restore_outputs(8) != 7 || nvenc_iterative_max_restore_outputs(1) != 1)
+		return false;
+
+	/* Deferred accounting is monotonic and cannot underflow. */
+	bool deferred = false;
+	uint32_t deferred_count = 0;
+	if (!nvenc_iterative_mark_deferred_submission(true, &deferred, &deferred_count) ||
+	    !deferred || deferred_count != 1)
+		return false;
+	if (!nvenc_iterative_resolve_deferred_submission(&deferred, &deferred_count) ||
+	    deferred || deferred_count != 0)
+		return false;
+	if (nvenc_iterative_resolve_deferred_submission(&deferred, &deferred_count))
+		return false;
+
+	/* Overlay ready-output accounting after restore. */
+	if (nvenc_iterative_outputs_ready_after_restore(true, false) != 1 ||
+	    nvenc_iterative_outputs_ready_after_restore(false, true) != 1 ||
+	    nvenc_iterative_outputs_ready_after_restore(false, false) != 0)
+		return false;
+
 	/* Persisted iterative settings are rejected instead of silently clamped. */
 	if (!nvenc_iterative_settings_valid(2, 16, 25.0) ||
 	    !nvenc_iterative_settings_valid(16, 16, 55.0) ||

@@ -2227,7 +2227,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 		return false;
 	}
 
-	if (enc->buffers_queued >= (int)enc->buf_count) {
+	if (!nvenc_iterative_ring_can_claim((uint32_t)enc->buffers_queued, enc->buf_count)) {
 		error("Iterative NVENC bitstream ring is full while submitting frame %u.", frame->frame_idx);
 		return false;
 	}
@@ -2390,12 +2390,16 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	restore.state = NV_ENC_STATE_RESTORE_FULL;
 
 	NVENCSTATUS status = nv.nvEncRestoreEncoderState(enc->session, &restore);
+	uint32_t restore_outputs_supplied = 0;
+	const uint32_t max_restore_outputs = nvenc_iterative_max_restore_outputs(enc->buf_count);
 	while (status == NV_ENC_ERR_NEED_MORE_OUTPUT) {
 #ifdef NVENC_13_1_OR_LATER
-		if (enc->buffers_queued >= (int)enc->buf_count) {
+		if (restore_outputs_supplied >= max_restore_outputs ||
+		    !nvenc_iterative_ring_can_claim((uint32_t)enc->buffers_queued, enc->buf_count)) {
 			error("NVENC requested an AV1 overlay output buffer but the bitstream ring is full.");
 			return false;
 		}
+		restore_outputs_supplied++;
 
 		const size_t output_index = enc->next_bitstream;
 		restore.outputBitstream = enc->bitstreams.array[output_index].ptr;

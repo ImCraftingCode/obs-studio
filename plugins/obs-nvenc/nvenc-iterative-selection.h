@@ -410,3 +410,22 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 
 	return false;
 }
+
+/* Output-ring reservation: a submission may only claim the next slot when
+ * the number of outstanding buffers is strictly less than the ring size.
+ * This guarantees the circular index cannot land on a buffer the SDK still
+ * owns.
+ */
+static inline bool nvenc_iterative_ring_can_claim(uint32_t buffers_queued, uint32_t ring_size)
+{
+	return ring_size > 0 && buffers_queued < ring_size;
+}
+
+/* Bound the number of additional output buffers a single restore may request.
+ * AV1 overlay restoration can return NEED_MORE_OUTPUT more than once; the
+ * caller must refuse once this limit is reached so accounting cannot diverge.
+ */
+static inline uint32_t nvenc_iterative_max_restore_outputs(uint32_t ring_size)
+{
+	return ring_size > 1 ? ring_size - 1 : 1;
+}

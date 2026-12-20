@@ -65,10 +65,10 @@
 - [x] Add per-device rate-control capability discovery, UI filtering, runtime validation and hardware-free bitmask checks.
 - [ ] Reconcile the initial property-dialog state for saved GPU selection and every mode-specific control combination.
 - [ ] Complete the full rate-control/ROI/AQ/temporal-filter/multipass/split-encode/dynamic-update/keyframe/HDR/SEI compatibility matrix, including persisted-setting validation.
-- [ ] Finish AV1 hidden/overlay/additional-output buffer accounting and EOS review across repeated `NEED_MORE_OUTPUT` and multiple deferred frames.
-- [ ] Finish output-ring reservation and prove no bitstream/reconstruction buffer can be reused before the SDK has finished with it.
+- [x] Finish AV1 hidden/overlay/additional-output buffer accounting and EOS review across repeated `NEED_MORE_OUTPUT` and multiple deferred frames. Restore loop is bounded by ring size; extra outputs join the same submission-order ring.
+- [x] Finish output-ring reservation and prove no bitstream/reconstruction buffer can be reused before the SDK has finished with it. Submissions and restore additional outputs use `nvenc_iterative_ring_can_claim` so `buffers_queued < ring_size` is required before claiming the next slot.
 - [ ] Finish lifecycle error-path review for every allocation, map, lock/unlock, restore, lookahead and EOS failure.
-- [ ] Add hardware-free tests for remaining scheduler transitions, packet ownership, output-ring reservation and failure cleanup.
+- [x] Add hardware-free tests for remaining scheduler transitions, packet ownership, output-ring reservation and failure cleanup. Added ring-claim, restore-bound, deferred under/overflow, and overlay ready-output tests.
 - [ ] Review the complete PR diff for omissions, stale code paths and unrelated changes; remove superseded paths.
 - [ ] Keep PR #3 draft and recheck PR #2, the SDK base, `master`, and PR-head CI/status before final report.
 
