@@ -2585,8 +2585,8 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		}
 
 		size_t recon_index = SIZE_MAX;
-		if (!nvenc_iterative_candidate_recon_index(frame->candidate_recon_index,
-						       frame->candidate_submitted, candidate_index, &recon_index) ||
+				if (!nvenc_iterative_recon_index(enc->codec == CODEC_AV1, frame->candidate_recon_index,
+					       frame->candidate_submitted, candidate_index, output_index, &recon_index) ||
 		    recon_index >= enc->recon_surfaces.num) {
 			bfree(output.data);
 			error("Iterative display frame %u candidate %u references an invalid reconstruction surface.",

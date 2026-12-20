@@ -777,16 +777,16 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
-	/* PTD may return the bitstream in a different output-ring position;
-	 * reconstruction still follows the matching candidate submission. */
+	/* H.264/HEVC recon buffers follow the reordered bitstream output ring;
+	 * AV1 recon buffers stay associated with the candidate's own surface. */
 	const size_t candidate_recon_indices[] = {2, 4};
 	size_t candidate_recon_index = SIZE_MAX;
-	if (!nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 0, &candidate_recon_index) ||
-	    candidate_recon_index != 2 ||
-	    !nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 1, &candidate_recon_index) ||
+	if (!nvenc_iterative_recon_index(false, candidate_recon_indices, 2, 0, 7, &candidate_recon_index) ||
+	    candidate_recon_index != 7 ||
+	    !nvenc_iterative_recon_index(true, candidate_recon_indices, 2, 1, 7, &candidate_recon_index) ||
 	    candidate_recon_index != 4 ||
-	    nvenc_iterative_candidate_recon_index(candidate_recon_indices, 2, 2, &candidate_recon_index) ||
-	    nvenc_iterative_candidate_recon_index(NULL, 2, 0, &candidate_recon_index))
+	    nvenc_iterative_recon_index(true, candidate_recon_indices, 2, 2, 7, &candidate_recon_index) ||
+	    nvenc_iterative_recon_index(true, NULL, 2, 0, 7, &candidate_recon_index))
 		return false;
 
 	/* Display-frame association follows the returned display index, not input order. */

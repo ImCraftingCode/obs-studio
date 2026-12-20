@@ -176,15 +176,26 @@ static inline int8_t nvenc_iterative_roi_qp_delta(bool av1, double priority)
 	return (int8_t)delta;
 }
 
-static inline bool nvenc_iterative_candidate_recon_index(const size_t *candidate_recon_indices,
-						      uint32_t candidate_count, uint32_t candidate_index,
-						      size_t *recon_index)
+static inline bool nvenc_iterative_recon_index(bool av1, const size_t *candidate_recon_indices,
+					       uint32_t candidate_count, uint32_t candidate_index,
+					       size_t output_buffer_index, size_t *recon_index)
 {
-	if (!candidate_recon_indices || !recon_index || !candidate_count ||
-	    candidate_count > NVENC_ITERATIVE_MAX_CANDIDATES || candidate_index >= candidate_count)
+	if (!recon_index || !candidate_count || candidate_count > NVENC_ITERATIVE_MAX_CANDIDATES ||
+	    candidate_index >= candidate_count)
 		return false;
 
-	*recon_index = candidate_recon_indices[candidate_index];
+	/*
+	 * With NVENC PTD, H.264 and HEVC reorder the reconstructed-frame buffers
+	 * with their output bitstream buffers. AV1 does not reorder recon buffers:
+	 * its reconstruction belongs to the candidate's registered output surface.
+	 */
+	if (av1) {
+		if (!candidate_recon_indices)
+			return false;
+		*recon_index = candidate_recon_indices[candidate_index];
+	} else {
+		*recon_index = output_buffer_index;
+	}
 	return true;
 }
 
