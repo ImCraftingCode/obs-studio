@@ -143,7 +143,7 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 {
 	struct nvenc_data *enc = data;
 
-	/* Only support reconfiguration of CBR bitrate */
+	/* Active changes are limited to rate-control bitrate and quality fields. */
 	if (enc->can_change_bitrate) {
 		enc->props.bitrate = obs_data_get_int(settings, "bitrate");
 		enc->props.max_bitrate = obs_data_get_int(settings, "max_bitrate");
@@ -299,6 +299,20 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	bool vbr = cqvbr || astrcmpi(enc->props.rate_control, "VBR") == 0;
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
+
+	if (enc->iterative_enabled) {
+		const int64_t maximum_iterations = enc->codec == CODEC_AV1 ? 32 : 16;
+		if (enc->props.iterative_max_iterations < 2 ||
+		    enc->props.iterative_max_iterations > maximum_iterations) {
+			NV_FAIL(obs_module_text("IterativeIterationsInvalid"));
+			return false;
+		}
+		if (!isfinite(enc->props.iterative_target_psnr) ||
+		    enc->props.iterative_target_psnr < 25.0 || enc->props.iterative_target_psnr > 55.0) {
+			NV_FAIL(obs_module_text("IterativeTargetPSNRInvalid"));
+			return false;
+		}
+	}
 
 	if (lossless && !nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE)) {
 		NV_FAIL(obs_module_text("LosslessUnsupported"));
@@ -1267,13 +1281,6 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->iterative_max_iterations = (uint32_t)configured_iterations;
 	enc->iterative_state_buffer_count = codec == CODEC_AV1 ? 32U : 16U;
 
-	if (!isfinite(enc->props.iterative_target_psnr))
-		enc->props.iterative_target_psnr = 40.0;
-	else if (enc->props.iterative_target_psnr < 25.0)
-		enc->props.iterative_target_psnr = 25.0;
-	else if (enc->props.iterative_target_psnr > 55.0)
-		enc->props.iterative_target_psnr = 55.0;
-
 	NV_ENCODE_API_FUNCTION_LIST init = {NV_ENCODE_API_FUNCTION_LIST_VER};
 
 	switch (enc->codec) {
@@ -1480,6 +1487,7 @@ static void nvenc_destroy(void *data)
 	/* The normal OBS stop path invokes flush before destroy. Also drain here
 	 * so initialization/runtime error paths cannot abandon frames retained
 	 * by the external-lookahead pipeline. */
+	bool iterative_drain_succeeded = true;
 	if (enc->iterative_enabled && (enc->encode_started || enc->iterative_frames.num)) {
 		struct encoder_packet discarded_packet = {0};
 		discarded_packet.timebase_num = (int32_t)enc->packet_timebase_num;
@@ -1487,10 +1495,24 @@ static void nvenc_destroy(void *data)
 		bool received_packet = false;
 		do {
 			if (!nvenc_flush(enc, &discarded_packet, &received_packet)) {
+				iterative_drain_succeeded = false;
 				error("Failed to drain iterative NVENC output during encoder destruction.");
 				break;
 			}
 		} while (received_packet);
+	}
+
+	if (enc->iterative_enabled) {
+		bool state_slots_clear = true;
+		for (uint32_t i = 0; i < enc->iterative_state_buffer_count; i++)
+			state_slots_clear = state_slots_clear && !enc->iterative_state_slots[i];
+
+		if (!iterative_drain_succeeded || enc->buffers_queued || enc->iterative_ready_outputs ||
+		    enc->iterative_deferred_count || enc->iterative_frames.num || enc->dts_list.size ||
+		    !state_slots_clear) {
+			error("Retaining iterative NVENC resources because encoder output did not drain completely.");
+			return;
+		}
 	}
 
 	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent) {
@@ -2132,14 +2154,22 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 }
 
 
-static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
+static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc,
+					      const struct nvenc_iterative_frame *current_frame)
 {
 	if (!enc->iterative_reconfigure_pending)
 		return true;
 
+	uint32_t pending_inputs = 0;
+	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+		const struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
+		if (frame && frame != current_frame && !frame->encode_submitted && !frame->state_restored)
+			pending_inputs++;
+	}
+
 	if (!nvenc_iterative_reconfigure_safe(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 					      (uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
-					      enc->iterative_deferred_count))
+					      enc->iterative_deferred_count, pending_inputs))
 		return true;
 
 	return nvenc_apply_reconfigure(enc);
@@ -2154,7 +2184,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	if (!nvenc_get_sequence_header(enc))
 		return false;
 
-	if (!nvenc_iterative_apply_pending_reconfigure(enc))
+	if (!nvenc_iterative_apply_pending_reconfigure(enc, frame))
 		return false;
 
 	if (frame->candidate_submitted >= enc->iterative_max_iterations ||

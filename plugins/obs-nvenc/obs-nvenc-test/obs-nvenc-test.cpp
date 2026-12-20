@@ -786,13 +786,16 @@ static bool iterative_selection_logic_tests()
 
 	/* Dynamic reconfiguration is blocked until state and output queues drain. */
 	bool safe_slots[3] = {false, false, false};
-	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0))
+	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0))
+		return false;
+	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
 		return false;
 	safe_slots[1] = true;
-	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 1, 0, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 1, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1))
+	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 1, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 1, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
 		return false;
 
 	/* AV1 overlay decode timestamp follows the most recently committed DTS. */
