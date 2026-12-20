@@ -1,4 +1,5 @@
 #include "nvenc-internal.h"
+#include "nvenc-iterative-selection.h"
 
 #include <obs-nal.h>
 #include <util/darray.h>
@@ -1983,10 +1984,9 @@ static bool nvenc_encode_iterative_frame(struct nvenc_data *enc, struct encoder_
 	int8_t *candidate_map = NULL;
 	uint8_t *reconstructed = NULL;
 	struct nvenc_packet best_packet = {0};
-	double best_psnr = -1.0;
-	uint32_t best_state = 0;
+	struct nvenc_iterative_measurement measurements[32] = {0};
+	struct nvenc_iterative_measurement best_measurement = {0};
 	uint32_t candidate_display_idx = UINT32_MAX;
-	bool best_meets_target = false;
 	size_t output_index = enc->next_bitstream;
 	bool success = false;
 	bool recon_mapped = false;
@@ -2082,8 +2082,11 @@ static bool nvenc_encode_iterative_frame(struct nvenc_data *enc, struct encoder_
 				   : 40.0;
 
 	for (uint32_t candidate = 0; candidate < enc->iterative_max_iterations; candidate++) {
-		/* Start with a coarse high-QP candidate and progressively reduce QP. */
-		const int qp_delta = ((int)enc->iterative_max_iterations - 1 - (int)(candidate * 2)) * 2;
+		int32_t qp_delta = 0;
+		if (!nvenc_iterative_next_qp_delta(measurements, candidate, target_psnr, qp_min, qp_max,
+						   &qp_delta))
+			break;
+
 		for (uint32_t i = 0; i < base_params.qpDeltaMapSize; i++) {
 			int value = (int)base_params.qpDeltaMap[i] + qp_delta;
 			if (value < qp_min)
@@ -2200,23 +2203,19 @@ static bool nvenc_encode_iterative_frame(struct nvenc_data *enc, struct encoder_
 			goto cleanup;
 		}
 
-		if (psnr >= target_psnr) {
-			if (!best_meets_target || output.size < best_packet.size) {
-				bfree(best_packet.data);
-				best_packet = output;
-				best_psnr = psnr;
-				best_state = candidate;
-				best_meets_target = true;
-			} else {
-				bfree(output.data);
-			}
-		} else if (!best_meets_target &&
-			   (psnr > best_psnr ||
-			    (psnr == best_psnr && (best_packet.data == NULL || output.size < best_packet.size)))) {
+		struct nvenc_iterative_measurement measurement = {
+			.luma_psnr = psnr,
+			.bitstream_size = output.size,
+			.qp_delta = qp_delta,
+			.state_buffer_idx = candidate,
+			.valid = true,
+		};
+		measurements[candidate] = measurement;
+
+		if (nvenc_iterative_candidate_better(&measurement, &best_measurement, target_psnr)) {
 			bfree(best_packet.data);
 			best_packet = output;
-			best_psnr = psnr;
-			best_state = candidate;
+			best_measurement = measurement;
 		} else {
 			bfree(output.data);
 		}
@@ -2231,7 +2230,7 @@ static bool nvenc_encode_iterative_frame(struct nvenc_data *enc, struct encoder_
 	}
 
 	NV_ENC_RESTORE_ENCODER_STATE_PARAMS restore = {NV_ENC_RESTORE_ENCODER_STATE_PARAMS_VER};
-	restore.bufferIdx = best_state;
+	restore.bufferIdx = best_measurement.state_buffer_idx;
 	restore.state = NV_ENC_STATE_RESTORE_FULL;
 	NVENCSTATUS restore_status = nv.nvEncRestoreEncoderState(enc->session, &restore);
 	if (restore_status != NV_ENC_SUCCESS) {

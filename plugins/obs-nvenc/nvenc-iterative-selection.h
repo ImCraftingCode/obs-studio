@@ -1,0 +1,169 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <math.h>
+
+/*
+ * Pure candidate-quality policy shared by the NVENC implementation and the
+ * hardware-independent logic checks in obs-nvenc-test.
+ */
+struct nvenc_iterative_measurement {
+	double luma_psnr;
+	uint64_t bitstream_size;
+	int32_t qp_delta;
+	uint32_t state_buffer_idx;
+	bool valid;
+};
+
+static inline bool nvenc_iterative_candidate_better(const struct nvenc_iterative_measurement *candidate,
+						     const struct nvenc_iterative_measurement *current,
+						     double target_psnr)
+{
+	if (!candidate || !candidate->valid)
+		return false;
+	if (!current || !current->valid)
+		return true;
+
+	const bool candidate_meets_target = candidate->luma_psnr >= target_psnr;
+	const bool current_meets_target = current->luma_psnr >= target_psnr;
+	if (candidate_meets_target != current_meets_target)
+		return candidate_meets_target;
+
+	if (candidate_meets_target) {
+		if (candidate->bitstream_size != current->bitstream_size)
+			return candidate->bitstream_size < current->bitstream_size;
+		if (candidate->luma_psnr != current->luma_psnr)
+			return candidate->luma_psnr > current->luma_psnr;
+	} else {
+		if (candidate->luma_psnr != current->luma_psnr)
+			return candidate->luma_psnr > current->luma_psnr;
+		if (candidate->bitstream_size != current->bitstream_size)
+			return candidate->bitstream_size < current->bitstream_size;
+	}
+
+	/* Stable final tie-break: do not let completion order choose the state. */
+	return candidate->state_buffer_idx < current->state_buffer_idx;
+}
+
+/*
+ * Choose a new QP-map delta from actual measurements. The proposal is only a
+ * search heuristic: the final winner is always selected from measured PSNR
+ * and bitstream size, so no monotonic quality assumption enters selection.
+ */
+static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_measurement *measurements,
+						 size_t count, double target_psnr, int32_t qp_min,
+						 int32_t qp_max, int32_t *next_delta)
+{
+	if (!next_delta || qp_min > qp_max)
+		return false;
+
+	bool have_below = false;
+	bool have_at_or_above = false;
+	const struct nvenc_iterative_measurement *closest_below = NULL;
+	const struct nvenc_iterative_measurement *closest_above = NULL;
+	const struct nvenc_iterative_measurement *closest = NULL;
+	double closest_error = HUGE_VAL;
+
+	for (size_t i = 0; i < count; i++) {
+		const struct nvenc_iterative_measurement *item = &measurements[i];
+		if (!item->valid)
+			continue;
+
+		const double error = fabs(item->luma_psnr - target_psnr);
+		if (error < closest_error ||
+		    (error == closest_error && (!closest || item->bitstream_size < closest->bitstream_size))) {
+			closest = item;
+			closest_error = error;
+		}
+
+		if (item->luma_psnr < target_psnr) {
+			have_below = true;
+			if (!closest_below || item->luma_psnr > closest_below->luma_psnr ||
+			    (item->luma_psnr == closest_below->luma_psnr &&
+			     item->bitstream_size < closest_below->bitstream_size))
+				closest_below = item;
+		} else {
+			have_at_or_above = true;
+			if (!closest_above || item->luma_psnr < closest_above->luma_psnr ||
+			    (item->luma_psnr == closest_above->luma_psnr &&
+			     item->bitstream_size < closest_above->bitstream_size))
+				closest_above = item;
+		}
+	}
+
+	if (!count || !closest) {
+		*next_delta = 0;
+		return 0 >= qp_min && 0 <= qp_max;
+	}
+
+	int32_t proposal = closest->qp_delta;
+	int32_t direction = closest->luma_psnr >= target_psnr ? 1 : -1;
+
+	/*
+	 * Once measurements exist on both sides of the target, sample the
+	 * midpoint of the closest measured deltas where possible. This narrows
+	 * the search without relying on this estimate for candidate acceptance.
+	 */
+	if (have_below && have_at_or_above && closest_below && closest_above &&
+	    closest_below->qp_delta != closest_above->qp_delta) {
+		const int64_t sum = (int64_t)closest_below->qp_delta + closest_above->qp_delta;
+		const int32_t midpoint = (int32_t)(sum / 2);
+		if (midpoint >= qp_min && midpoint <= qp_max) {
+			bool used = false;
+			for (size_t i = 0; i < count; i++) {
+				if (measurements[i].valid && measurements[i].qp_delta == midpoint) {
+					used = true;
+					break;
+				}
+			}
+			if (!used) {
+				*next_delta = midpoint;
+				return true;
+			}
+		}
+	}
+
+	double error = fabs(closest->luma_psnr - target_psnr);
+	int32_t step = (int32_t)ceil(error * 2.0);
+	if (step < 1)
+		step = 1;
+	if (step > 16)
+		step = 16;
+
+	int64_t desired = (int64_t)proposal + (int64_t)direction * step;
+	if (desired < qp_min)
+		desired = qp_min;
+	if (desired > qp_max)
+		desired = qp_max;
+
+	/*
+	 * If the estimate was already sampled or clamped, walk outwards from it
+	 * deterministically and pick the nearest unused legal delta.
+	 */
+	for (int32_t distance = 0; distance <= qp_max - qp_min; distance++) {
+		const int64_t candidates[2] = {
+			desired + (int64_t)direction * distance,
+			desired - (int64_t)direction * (distance + 1),
+		};
+		for (size_t side = 0; side < 2; side++) {
+			const int64_t value = candidates[side];
+			if (value < qp_min || value > qp_max)
+				continue;
+			bool used = false;
+			for (size_t i = 0; i < count; i++) {
+				if (measurements[i].valid && measurements[i].qp_delta == (int32_t)value) {
+					used = true;
+					break;
+				}
+			}
+			if (!used) {
+				*next_delta = (int32_t)value;
+				return true;
+			}
+		}
+	}
+
+	return false;
+}

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <future>
 #include <cstring>
+#include "../nvenc-iterative-selection.h"
 
 #include <ffnvcodec/nvEncodeAPI.h>
 #include <ffnvcodec/dynlink_loader.h>
@@ -671,8 +672,68 @@ int check_thread()
 	return ret;
 }
 
+
+static bool iterative_selection_logic_tests()
+{
+	const double target = 40.0;
+	struct nvenc_iterative_measurement candidates[] = {
+		{38.0, 190, 0, 0, true},
+		{39.8, 150, -2, 1, true},
+		{40.2, 170, 2, 2, true},
+		{42.0, 220, 4, 3, true},
+	};
+	if (!nvenc_iterative_candidate_better(&candidates[2], &candidates[1], target))
+		return false;
+	if (nvenc_iterative_candidate_better(&candidates[1], &candidates[2], target))
+		return false;
+
+	/* Among target-satisfying candidates, size wins over quality. */
+	if (!nvenc_iterative_candidate_better(&candidates[2], &candidates[3], target))
+		return false;
+
+	/* Equal-size target candidates use measured PSNR, then state index. */
+	struct nvenc_iterative_measurement equal_size_a = {40.1, 170, 1, 4, true};
+	struct nvenc_iterative_measurement equal_size_b = {40.5, 170, 2, 5, true};
+	if (!nvenc_iterative_candidate_better(&equal_size_b, &equal_size_a, target))
+		return false;
+
+	/* If the target is unreachable, highest measured PSNR wins, then size. */
+	struct nvenc_iterative_measurement below[] = {
+		{36.0, 100, 0, 0, true},
+		{38.5, 200, -2, 1, true},
+		{38.5, 180, -4, 2, true},
+	};
+	if (!nvenc_iterative_candidate_better(&below[2], &below[1], target))
+		return false;
+	if (nvenc_iterative_candidate_better(&below[0], &below[2], target))
+		return false;
+
+	/* Feedback direction must follow measured error rather than candidate index. */
+	int32_t next_delta = 0;
+	if (!nvenc_iterative_next_qp_delta(below, 3, target, -51, 51, &next_delta) || next_delta >= -4)
+		return false;
+	struct nvenc_iterative_measurement above[] = {{43.0, 120, 0, 0, true}};
+	if (!nvenc_iterative_next_qp_delta(above, 1, target, -51, 51, &next_delta) || next_delta <= 0)
+		return false;
+
+	/* A bracket proposal must be legal and must not repeat an evaluated delta. */
+	struct nvenc_iterative_measurement bracket[] = {
+		{38.0, 180, -4, 0, true},
+		{42.0, 160, 4, 1, true},
+	};
+	if (!nvenc_iterative_next_qp_delta(bracket, 2, target, -51, 51, &next_delta))
+		return false;
+	if (next_delta == -4 || next_delta == 4 || next_delta < -51 || next_delta > 51)
+		return false;
+
+	return true;
+}
+
 int main(int, char **)
 {
+	if (!iterative_selection_logic_tests())
+		return 1;
+
 	future<int> f = async(launch::async, check_thread);
 	future_status status = f.wait_for(2.5s);
 
