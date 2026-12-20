@@ -1,5 +1,6 @@
 #pragma once
 
+#include <obs-module.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -478,5 +479,32 @@ static inline bool nvenc_iterative_state_budget_ok(uint32_t max_iterations, uint
 {
 	return max_iterations >= 2 && state_buffer_limit >= 2 &&
 	       (uint64_t)max_iterations + (uint64_t)bframes <= (uint64_t)state_buffer_limit;
+}
+
+
+/* AV1 UHQ preserves the preset's reference counts. Non-UHQ uses the
+ * documented single forward / single backward defaults. */
+static inline void nvenc_av1_reference_counts(bool uhq, uint32_t preset_fwd, uint32_t preset_bwd,
+					      uint32_t *fwd, uint32_t *bwd)
+{
+	if (!fwd || !bwd)
+		return;
+	if (uhq) {
+		*fwd = preset_fwd;
+		*bwd = preset_bwd;
+	} else {
+		*fwd = 1;
+		*bwd = 1;
+	}
+}
+
+/* AV1 Main is 4:2:0. An I444 preference is redirected to NV12 before
+ * init_encoder_av1 configures chromaFormatIDC = 1. Other formats and
+ * non-AV1 codecs are unchanged. */
+static inline enum video_format nvenc_av1_input_format(enum codec_type codec, enum video_format preferred)
+{
+	if (codec == CODEC_AV1 && preferred == VIDEO_FORMAT_I444)
+		return VIDEO_FORMAT_NV12;
+	return preferred;
 }
 

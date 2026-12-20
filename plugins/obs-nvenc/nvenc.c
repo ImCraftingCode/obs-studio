@@ -1169,9 +1169,12 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 #endif
 	/* Preserve the UHQ/hierarchical preset's reference counts. Ordinary
 	 * non-UHQ configurations use the documented single fwd/bwd defaults. */
-	if (!enc->uhq_tuning) {
-		av1_config->numFwdRefs = 1;
-		av1_config->numBwdRefs = 1;
+	{
+		uint32_t fwd = 0, bwd = 0;
+		nvenc_av1_reference_counts(enc->uhq_tuning, av1_config->numFwdRefs, av1_config->numBwdRefs,
+					   &fwd, &bwd);
+		av1_config->numFwdRefs = fwd;
+		av1_config->numBwdRefs = bwd;
 	}
 	av1_config->repeatSeqHdr = 1;
 
@@ -1245,11 +1248,9 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 
 	enc->in_format = get_preferred_format(pref_format);
 
-	if (enc->codec == CODEC_AV1 && enc->in_format == VIDEO_FORMAT_I444) {
-		/* AV1 Main is 4:2:0. A generic YUV444 capability does not
-		 * authorize I444 into the Main profile. Fall back to NV12. */
-		enc->in_format = VIDEO_FORMAT_NV12;
-	}
+	/* AV1 Main is 4:2:0. Redirect I444 before init_encoder_av1 sets
+	 * chromaFormatIDC = 1. Non-AV1 formats are unchanged. */
+	enc->in_format = nvenc_av1_input_format(enc->codec, enc->in_format);
 	if (enc->in_format == VIDEO_FORMAT_I444 && !support_444) {
 		NV_FAIL(obs_module_text("444Unsupported"));
 		return false;

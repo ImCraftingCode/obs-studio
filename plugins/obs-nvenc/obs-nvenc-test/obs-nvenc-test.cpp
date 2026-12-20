@@ -4,6 +4,7 @@
 #include <chrono>
 #include <future>
 #include <cstring>
+#include "../nvenc-helpers.h"
 #include "../nvenc-iterative-selection.h"
 #include "../nvenc-capability-helpers.h"
 
@@ -784,6 +785,27 @@ static bool iterative_selection_logic_tests()
 
 
 
+
+
+	/* AV1 UHQ preserves preset reference counts; non-UHQ uses 1/1. */
+	uint32_t fwd = 0, bwd = 0;
+	nvenc_av1_reference_counts(true, 2, 3, &fwd, &bwd);
+	if (fwd != 2 || bwd != 3)
+		return false;
+	nvenc_av1_reference_counts(true, 4, 2, &fwd, &bwd);
+	if (fwd != 4 || bwd != 2)
+		return false;
+	nvenc_av1_reference_counts(false, 2, 3, &fwd, &bwd);
+	if (fwd != 1 || bwd != 1)
+		return false;
+
+	/* AV1 I444 is redirected to NV12; other formats and codecs are unchanged. */
+	if (nvenc_av1_input_format(CODEC_AV1, VIDEO_FORMAT_I444) != VIDEO_FORMAT_NV12 ||
+	    nvenc_av1_input_format(CODEC_AV1, VIDEO_FORMAT_NV12) != VIDEO_FORMAT_NV12 ||
+	    nvenc_av1_input_format(CODEC_AV1, VIDEO_FORMAT_P010) != VIDEO_FORMAT_P010 ||
+	    nvenc_av1_input_format(CODEC_HEVC, VIDEO_FORMAT_I444) != VIDEO_FORMAT_I444 ||
+	    nvenc_av1_input_format(CODEC_H264, VIDEO_FORMAT_I444) != VIDEO_FORMAT_I444)
+		return false;
 
 	/* AV1 non-displayable: earlier deferred frame, not self/later/equal/non-deferred. */
 	if (!nvenc_iterative_is_av1_non_displayable(5, 3, true) ||
