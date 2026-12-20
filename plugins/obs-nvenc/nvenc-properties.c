@@ -620,6 +620,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->temporal_filter) {
 		p = obs_properties_add_bool(props, "temporal_filter", obs_module_text("TemporalFilter"));
 		obs_property_set_long_description(p, obs_module_text("TemporalFilter.ToolTip"));
+		obs_property_set_modified_callback(p, lookahead_modified);
 	}
 
 	if (num_encoder_devices() > 1) {
