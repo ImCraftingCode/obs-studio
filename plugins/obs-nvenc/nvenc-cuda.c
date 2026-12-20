@@ -204,20 +204,42 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 
 static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
-	if (nvsurf->mapped_res) {
-		nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
-		nvsurf->mapped_res = NULL;
-	}
+	/* Keep the CUDA array alive while NVENC still owns a mapped or registered
+	 * handle. nvenc_destroy() calls this again after destroying the session. */
+	if (enc->session) {
+		if (nvsurf->mapped_res) {
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__,
+					  "nvEncUnmapInputResource(input surface destroy)");
+				return;
+			}
+			nvsurf->mapped_res = NULL;
+		}
 
-	if (nvsurf->res) {
-		nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+		if (nvsurf->res) {
+			NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__,
+					  "nvEncUnregisterResource(input surface destroy)");
+				return;
+			}
+			nvsurf->res = NULL;
+		}
+	} else {
+		/* Destroying the NVENC session releases any handles which could not
+		 * be explicitly unregistered before session teardown. */
+		nvsurf->mapped_res = NULL;
 		nvsurf->res = NULL;
 	}
 
 	if (nvsurf->tex) {
-		cu->cuArrayDestroy(nvsurf->tex);
+		if (!cuda_error_check(enc, cu->cuArrayDestroy(nvsurf->tex), __FUNCTION__,
+				      "cuArrayDestroy(input surface)"))
+			return;
 		nvsurf->tex = NULL;
 	}
+	nvsurf->iterative_busy = false;
 }
 
 bool cuda_init_recon_surfaces(struct nvenc_data *enc)
@@ -382,29 +404,36 @@ void cuda_free_recon_surfaces(struct nvenc_data *enc)
 	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
 		struct nv_cuda_recon_surface *surface = &enc->recon_surfaces.array[i];
 
-		/* NVENC resource teardown does not require the CUDA context to be
-		 * current. Always try it, even if pushing the context failed. */
-		if (surface->mapped_res && enc->session) {
-			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
-			if (NV_FAILED(status)) {
-				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(recon destroy)");
-			} else {
+		if (enc->session) {
+			/* Do not free backing memory until both NVENC operations have
+			 * succeeded. The post-session cleanup pass retries CUDA release. */
+			if (surface->mapped_res) {
+				NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+				if (NV_FAILED(status)) {
+					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(recon destroy)");
+					continue;
+				}
 				surface->mapped_res = NULL;
 			}
-		}
 
-		if (surface->res && enc->session) {
-			NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, surface->res);
-			if (NV_FAILED(status)) {
-				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(recon destroy)");
-			} else {
+			if (surface->res) {
+				NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, surface->res);
+				if (NV_FAILED(status)) {
+					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(recon destroy)");
+					continue;
+				}
 				surface->res = NULL;
 			}
+		} else {
+			/* NvEncDestroyEncoder has dropped registrations which could not
+			 * be explicitly removed before session teardown. */
+			surface->mapped_res = NULL;
+			surface->res = NULL;
 		}
 
 		if (surface->ptr && can_free_device_memory) {
 			if (!cuda_error_check(enc, cu->cuMemFree(surface->ptr), __FUNCTION__, "cuMemFree(recon destroy)"))
-				error("CUDA reconstructed-frame allocation will remain owned by the encoder context until context destruction.");
+				error("Failed to free CUDA reconstructed-frame allocation; CUDA context destruction will reclaim it.");
 			else
 				surface->ptr = 0;
 		}
@@ -417,7 +446,7 @@ void cuda_free_recon_surfaces(struct nvenc_data *enc)
 
 void cuda_free_surfaces(struct nvenc_data *enc)
 {
-	if (!enc->cu_ctx || !enc->surfaces.num)
+	if (!enc || !enc->cu_ctx || !enc->surfaces.num)
 		return;
 
 	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))

@@ -1466,15 +1466,9 @@ static void nvenc_destroy(void *data)
 
 		if (frame->input_surface_idx < enc->surfaces.num) {
 			struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
-			if (surface->mapped_res && enc->session) {
-				NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
-				if (NV_FAILED(status))
-					nv_failed(enc->encoder, status, __FUNCTION__,
-						  "nvEncUnmapInputResource(pending iterative frame destroy)");
-				else
-					surface->mapped_res = NULL;
-			}
-			surface->iterative_busy = false;
+			if (surface->mapped_res)
+				nvenc_unmap_iterative_input(enc, surface,
+							    "nvEncUnmapInputResource(pending iterative frame destroy)");
 		}
 		bfree(frame->source_luma);
 		bfree(frame);
@@ -1488,6 +1482,11 @@ static void nvenc_destroy(void *data)
 		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
 		enc->session = NULL;
 	}
+
+	/* Retry CUDA resource release after NVENC has dropped all registrations.
+	 * This covers failures from the first unmap/unregister pass. */
+	cuda_free_recon_surfaces(enc);
+	cuda_free_surfaces(enc);
 
 #ifdef _WIN32
 	d3d11_free(enc);
