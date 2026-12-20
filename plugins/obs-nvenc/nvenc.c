@@ -1479,7 +1479,14 @@ static void nvenc_destroy(void *data)
 
 	if (enc->session) {
 		NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
-		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
+		if (NV_FAILED(status)) {
+			/* The driver may still own CUDA registrations and mapped
+			 * resources. Deliberately retain the encoder context and its
+			 * allocations rather than free memory still reachable by NVENC. */
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
+			error("NVENC session destruction failed; retaining encoder and CUDA resources to avoid use-after-free.");
+			return;
+		}
 		enc->session = NULL;
 	}
 
