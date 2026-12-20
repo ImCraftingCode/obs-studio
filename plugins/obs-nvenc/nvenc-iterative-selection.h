@@ -43,6 +43,71 @@ static inline bool nvenc_iterative_state_slot_release(bool slots[NVENC_ITERATIVE
 	return true;
 }
 
+
+/* PTD and drain-state helpers shared with the hardware-independent tests. */
+static inline bool nvenc_iterative_take_frame_index(uint32_t *next_frame_idx, uint32_t *frame_idx)
+{
+	if (!next_frame_idx || !frame_idx || *next_frame_idx == UINT32_MAX)
+		return false;
+
+	*frame_idx = *next_frame_idx;
+	(*next_frame_idx)++;
+	return true;
+}
+
+static inline bool nvenc_iterative_frame_idx_matches(uint32_t retained_frame_idx, uint32_t frame_idx_display)
+{
+	return retained_frame_idx == frame_idx_display;
+}
+
+static inline bool nvenc_iterative_is_av1_non_displayable(uint32_t frame_idx, uint32_t older_frame_idx,
+						   bool older_frame_deferred)
+{
+	return older_frame_deferred && older_frame_idx < frame_idx;
+}
+
+static inline bool nvenc_iterative_reconfigure_safe(const bool *state_slots, uint32_t state_slot_count,
+						     uint32_t buffers_queued, uint32_t ready_outputs,
+						     uint32_t deferred_frames)
+{
+	if (!state_slots || state_slot_count == 0 || state_slot_count > NVENC_ITERATIVE_MAX_CANDIDATES ||
+	    buffers_queued || ready_outputs || deferred_frames)
+		return false;
+
+	for (uint32_t i = 0; i < state_slot_count; i++) {
+		if (state_slots[i])
+			return false;
+	}
+
+	return true;
+}
+
+static inline uint32_t nvenc_iterative_outputs_ready_after_encode(bool encode_succeeded)
+{
+	return encode_succeeded ? 1U : 0U;
+}
+
+static inline uint32_t nvenc_iterative_outputs_ready_after_restore(bool deferred_frame,
+							   bool overlay_pending)
+{
+	return deferred_frame || overlay_pending ? 1U : 0U;
+}
+
+static inline uint32_t nvenc_iterative_ready_frames_after_lookahead_eos(uint32_t unsubmitted_frames)
+{
+	return unsubmitted_frames;
+}
+
+static inline bool nvenc_iterative_overlay_dts(int64_t last_dts, uint64_t duration, int64_t *overlay_dts)
+{
+	if (!overlay_dts || !duration || duration > (uint64_t)INT64_MAX ||
+	    last_dts > INT64_MAX - (int64_t)duration)
+		return false;
+
+	*overlay_dts = last_dts + (int64_t)duration;
+	return true;
+}
+
 struct nvenc_iterative_measurement {
 	double luma_psnr;
 	uint64_t bitstream_size;
@@ -55,9 +120,11 @@ static inline bool nvenc_iterative_candidate_better(const struct nvenc_iterative
 						     const struct nvenc_iterative_measurement *current,
 						     double target_psnr)
 {
-	if (!candidate || !candidate->valid)
+	/* A zero-byte output represents an intentional rate-control skip, not a
+	 * selectable candidate: it cannot satisfy a quality target. */
+	if (!candidate || !candidate->valid || !candidate->bitstream_size)
 		return false;
-	if (!current || !current->valid)
+	if (!current || !current->valid || !current->bitstream_size)
 		return true;
 
 	const bool candidate_meets_target = candidate->luma_psnr >= target_psnr;

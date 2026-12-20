@@ -741,6 +741,60 @@ static bool iterative_selection_logic_tests()
 	if (nvenc_iterative_state_slot_release(state_slots, 3, 3))
 		return false;
 
+
+	/* A skipped/empty packet must never beat a real quality candidate. */
+	struct nvenc_iterative_measurement skipped = {0.0, 0, 0, 6, true};
+	if (nvenc_iterative_candidate_better(&skipped, &below[2], target))
+		return false;
+	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
+		return false;
+
+	/* Display-frame association follows the returned display index, not input order. */
+	if (!nvenc_iterative_frame_idx_matches(17, 17) ||
+	    nvenc_iterative_frame_idx_matches(17, 18))
+		return false;
+	if (!nvenc_iterative_is_av1_non_displayable(3, 2, true) ||
+	    nvenc_iterative_is_av1_non_displayable(3, 2, false) ||
+	    nvenc_iterative_is_av1_non_displayable(2, 3, true))
+		return false;
+
+	/* Monotonic frame indices start at zero and fail rather than wrap. */
+	uint32_t next_frame_idx = 0, assigned_frame_idx = UINT32_MAX;
+	if (!nvenc_iterative_take_frame_index(&next_frame_idx, &assigned_frame_idx) ||
+	    assigned_frame_idx != 0 || next_frame_idx != 1)
+		return false;
+	next_frame_idx = UINT32_MAX;
+	if (nvenc_iterative_take_frame_index(&next_frame_idx, &assigned_frame_idx))
+		return false;
+
+	/* Encode SUCCESS, state restore and lookahead EOS each release the
+	 * documented amount of output work; an input-only result releases none. */
+	if (nvenc_iterative_outputs_ready_after_encode(false) != 0 ||
+	    nvenc_iterative_outputs_ready_after_encode(true) != 1 ||
+	    nvenc_iterative_outputs_ready_after_restore(false, false) != 0 ||
+	    nvenc_iterative_outputs_ready_after_restore(true, false) != 1 ||
+	    nvenc_iterative_outputs_ready_after_restore(false, true) != 1 ||
+	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
+		return false;
+
+	/* Dynamic reconfiguration is blocked until state and output queues drain. */
+	bool safe_slots[3] = {false, false, false};
+	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0))
+		return false;
+	safe_slots[1] = true;
+	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 1, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 1, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1))
+		return false;
+
+	/* AV1 overlay decode timestamp follows the most recently committed DTS. */
+	int64_t overlay_dts = 0;
+	if (!nvenc_iterative_overlay_dts(100, 2, &overlay_dts) || overlay_dts != 102 ||
+	    nvenc_iterative_overlay_dts(INT64_MAX, 1, &overlay_dts) ||
+	    nvenc_iterative_overlay_dts(100, 0, &overlay_dts))
+		return false;
+
 	/* A bracket proposal must be legal and must not repeat an evaluated delta. */
 	struct nvenc_iterative_measurement bracket[] = {
 		{38.0, 180, -4, 0, true},
