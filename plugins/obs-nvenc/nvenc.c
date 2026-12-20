@@ -1466,14 +1466,16 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			return false;
 		}
 
-		if (output.data) {
-			int64_t dts = 0;
-			deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-			if (enc->codec != CODEC_AV1)
-				dts -= enc->props.bf * enc->packet_timebase_num;
+		int64_t dts = 0;
+		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
+		if (enc->codec != CODEC_AV1)
+			dts -= enc->props.bf * enc->packet_timebase_num;
 
+		if (output.data) {
 			output.dts = dts;
 			da_push_back(enc->packets, &output);
+		} else {
+			bfree(output.data);
 		}
 
 		/* ---------------- */
