@@ -124,14 +124,18 @@ static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
 	       iterative_encoding_supported != 0;
 }
 
-static bool nvenc_apply_reconfigure(struct nvenc_data *enc)
+static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encoder_state)
 {
 	NV_ENC_RECONFIGURE_PARAMS params = {0};
 	params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
 	params.reInitEncodeParams = enc->params;
-	/* A bitrate-only change does not require resetting rate-control state.
-	 * The SDK requires resetEncoder=1 to force an IDR with PTD enabled. */
-	params.resetEncoder = 0;
+	/*
+	 * Preserve the original non-iterative behavior: reset rate control and
+	 * force an IDR. Iterative mode waits for a candidate/output boundary and
+	 * can update bitrate without resetting the reference chain or forcing IDR.
+	 */
+	params.resetEncoder = !preserve_encoder_state;
+	params.forceIDR = !preserve_encoder_state;
 
 	if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params)))
 		return false;
@@ -170,7 +174,7 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 			 * queued output buffers have been restored and drained.
 			 */
 			enc->iterative_reconfigure_pending = true;
-		} else if (!nvenc_apply_reconfigure(enc)) {
+		} else if (!nvenc_apply_reconfigure(enc, false)) {
 			return false;
 		}
 	}
@@ -2181,7 +2185,7 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
 					      pending_display_outputs))
 		return true;
 
-	return nvenc_apply_reconfigure(enc);
+	return nvenc_apply_reconfigure(enc, true);
 }
 
 static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
