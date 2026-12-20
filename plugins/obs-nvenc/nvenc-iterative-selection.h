@@ -126,6 +126,21 @@ static inline bool nvenc_iterative_overlay_targets_frame(bool needs_overlay, boo
 	       target_frame_idx == show_frame_idx;
 }
 
+static inline int8_t nvenc_iterative_roi_qp_delta(bool av1, double priority)
+{
+	if (!isfinite(priority))
+		return 0;
+
+	const int qp_min = av1 ? -128 : -51;
+	const int qp_max = av1 ? 127 : 51;
+	double delta = -(double)(av1 ? 128 : 51) * priority;
+	if (delta < qp_min)
+		delta = qp_min;
+	else if (delta > qp_max)
+		delta = qp_max;
+	return (int8_t)delta;
+}
+
 struct nvenc_iterative_measurement {
 	double luma_psnr;
 	uint64_t bitstream_size;

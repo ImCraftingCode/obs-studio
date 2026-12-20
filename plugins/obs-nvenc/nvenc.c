@@ -1822,13 +1822,7 @@ static void roi_cb(void *param, struct obs_encoder_roi *roi)
 	    roi->bottom <= roi->top || !isfinite(roi->priority))
 		return;
 
-	const int qp_limit = rp->av1 ? 128 : 51;
-	double delta = -(double)qp_limit * roi->priority;
-	if (delta < -qp_limit)
-		delta = -qp_limit;
-	else if (delta > qp_limit - 1)
-		delta = qp_limit - 1;
-	const int8_t qp_val = (int8_t)delta;
+	const int8_t qp_val = nvenc_iterative_roi_qp_delta(rp->av1, roi->priority);
 
 	const uint32_t roi_left = roi->left / rp->mb_size;
 	const uint32_t roi_top = roi->top / rp->mb_size;

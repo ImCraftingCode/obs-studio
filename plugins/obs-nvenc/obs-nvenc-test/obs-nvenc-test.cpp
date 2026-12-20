@@ -826,6 +826,15 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_overlay_dts(100, 0, &overlay_dts))
 		return false;
 
+	/* ROI deltas preserve the full signed codec range, including +51 for
+	 * H.264/HEVC and +127 for AV1. */
+	if (nvenc_iterative_roi_qp_delta(false, -1.0) != 51 ||
+	    nvenc_iterative_roi_qp_delta(false, 1.0) != -51 ||
+	    nvenc_iterative_roi_qp_delta(true, -1.0) != 127 ||
+	    nvenc_iterative_roi_qp_delta(true, 1.0) != -128 ||
+	    nvenc_iterative_roi_qp_delta(true, NAN) != 0)
+		return false;
+
 	/* A bracket proposal must be legal and must not repeat an evaluated delta. */
 	struct nvenc_iterative_measurement bracket[] = {
 		{38.0, 180, -4, 0, true},
