@@ -2151,8 +2151,7 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 }
 
 
-static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc,
-					      )
+static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
 {
 	if (!enc->iterative_reconfigure_pending)
 		return true;
