@@ -116,6 +116,7 @@ struct nvenc_data {
 	/* Frames retained while external lookahead is priming or draining. */
 	DARRAY(struct nvenc_iterative_frame *) iterative_frames;
 	size_t iterative_next_surface;
+	bool iterative_lookahead_started;
 	bool iterative_lookahead_eos_sent;
 	bool iterative_external_lookahead;
 

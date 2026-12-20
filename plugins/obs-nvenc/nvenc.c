@@ -1728,7 +1728,8 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 	enc->packet_timebase_num = packet->timebase_num;
 
 	if (enc->iterative_enabled) {
-		if (enc->iterative_external_lookahead && !enc->iterative_lookahead_eos_sent) {
+		if (enc->iterative_external_lookahead && enc->iterative_lookahead_started &&
+		    !enc->iterative_lookahead_eos_sent) {
 #ifdef NVENC_12_1_OR_LATER
 			NV_ENC_LOOKAHEAD_PIC_PARAMS lookahead = {NV_ENC_LOOKAHEAD_PIC_PARAMS_VER};
 			lookahead.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
@@ -2376,6 +2377,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 			nvenc_unmap_iterative_input(enc, surface, "nvEncUnmapInputResource(lookahead submission failure)");
 			return false;
 		}
+		enc->iterative_lookahead_started = true;
 		lookahead_ready = status == NV_ENC_SUCCESS;
 #else
 		error("External lookahead requires NVENC SDK 12.1 or later.");
