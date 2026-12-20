@@ -784,6 +784,22 @@ static bool iterative_selection_logic_tests()
 
 
 
+
+	/* AV1 non-displayable: earlier deferred frame, not self/later/equal/non-deferred. */
+	if (!nvenc_iterative_is_av1_non_displayable(5, 3, true) ||
+	    nvenc_iterative_is_av1_non_displayable(5, 3, false) ||
+	    nvenc_iterative_is_av1_non_displayable(5, 5, true) ||
+	    nvenc_iterative_is_av1_non_displayable(5, 6, true) ||
+	    nvenc_iterative_is_av1_non_displayable(5, 5, false))
+		return false;
+
+	/* Multiple older frames: only the deferred older one triggers overlay. */
+	const bool older_a_deferred = nvenc_iterative_is_av1_non_displayable(10, 4, true);
+	const bool older_b_not_deferred = nvenc_iterative_is_av1_non_displayable(10, 7, false);
+	const bool later = nvenc_iterative_is_av1_non_displayable(10, 12, true);
+	if (!older_a_deferred || older_b_not_deferred || later)
+		return false;
+
 	/* Production lookahead policy. */
 	/* HEVC iterative UHQ: preset lookahead drives the request. */
 	if (!nvenc_lookahead_requested(true, true, true, false, false) ||

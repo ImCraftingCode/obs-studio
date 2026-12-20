@@ -1167,8 +1167,12 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 	av1_config->inputBitDepth = is_10_bit(enc) ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
 	av1_config->outputBitDepth = av1_config->inputBitDepth;
 #endif
-	av1_config->numFwdRefs = 1;
-	av1_config->numBwdRefs = 1;
+	/* Preserve the UHQ/hierarchical preset's reference counts. Ordinary
+	 * non-UHQ configurations use the documented single fwd/bwd defaults. */
+	if (!enc->uhq_tuning) {
+		av1_config->numFwdRefs = 1;
+		av1_config->numBwdRefs = 1;
+	}
 	av1_config->repeatSeqHdr = 1;
 
 #ifdef NVENC_13_0_OR_LATER
@@ -1241,6 +1245,11 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 
 	enc->in_format = get_preferred_format(pref_format);
 
+	if (enc->codec == CODEC_AV1 && enc->in_format == VIDEO_FORMAT_I444) {
+		/* AV1 Main is 4:2:0. A generic YUV444 capability does not
+		 * authorize I444 into the Main profile. Fall back to NV12. */
+		enc->in_format = VIDEO_FORMAT_NV12;
+	}
 	if (enc->in_format == VIDEO_FORMAT_I444 && !support_444) {
 		NV_FAIL(obs_module_text("444Unsupported"));
 		return false;
@@ -2660,15 +2669,14 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		const uint32_t candidate_index = frame->candidate_completed;
 		if (enc->codec == CODEC_AV1 && !skipped_output) {
-			/* SDK: a non-displayable frame occurs when this output's
-			 * frame was submitted with DISABLE_ENC_STATE_ADVANCE and
-			 * one or more earlier frames returned NEED_MORE_INPUT.
-			 * Mark overlay needed when any older retained frame is
-			 * still deferred. */
+			/* SDK: non-displayable when this frame was submitted with
+			 * DISABLE_ENC_STATE_ADVANCE and an earlier frame was deferred.
+			 * Use the shared helper so production and tests share the decision. */
 			for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 				const struct nvenc_iterative_frame *older = enc->iterative_frames.array[i];
-				if (older && older != frame && older->deferred &&
-				    older->frame_idx < frame->frame_idx) {
+				if (older && older != frame &&
+				    nvenc_iterative_is_av1_non_displayable(frame->frame_idx, older->frame_idx,
+									   older->deferred)) {
 					frame->needs_overlay = true;
 					break;
 				}
