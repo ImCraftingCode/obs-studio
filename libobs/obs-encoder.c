@@ -683,7 +683,7 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 	if (encoder->initialized)
 		return true;
 
-	obs_encoder_shutdown(encoder);
+	obs_encoder_shutdown_internal(encoder);
 
 	maybe_set_up_gpu_rescale(encoder);
 
