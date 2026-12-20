@@ -127,14 +127,6 @@ static inline int8_t nvenc_iterative_roi_qp_delta(bool av1, double priority)
 	return (int8_t)delta;
 }
 
-static inline size_t nvenc_iterative_recon_index(bool av1, size_t output_buffer_index,
-					    size_t candidate_recon_index)
-{
-	/* H.264/HEVC reconstruction buffers are reordered with the bitstream ring.
-	 * AV1 reconstruction is associated with the source-frame candidate. */
-	return av1 ? candidate_recon_index : output_buffer_index;
-}
-
 static inline bool nvenc_iterative_settings_valid(int64_t iterations, int64_t maximum_iterations,
 						    double target_psnr)
 {

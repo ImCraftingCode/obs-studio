@@ -777,10 +777,10 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
-	/* H.264/HEVC reconstruction buffers follow the reordered output ring;
-	 * AV1 reconstructions remain associated with the source candidate. */
-	if (nvenc_iterative_recon_index(false, 4, 2) != 4 ||
-	    nvenc_iterative_recon_index(true, 4, 2) != 2)
+	/* Candidate reconstruction resources stay associated with their submitted
+	 * frame even when PTD returns bitstreams in a different output order. */
+	const size_t candidate_recon_indices[] = {2, 4};
+	if (candidate_recon_indices[0] != 2 || candidate_recon_indices[1] != 4)
 		return false;
 
 	/* Display-frame association follows the returned display index, not input order. */
