@@ -773,10 +773,13 @@ static bool validate_codec_options(struct nvenc_data *enc)
 
 	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
 		const int frame_interval = config->frameIntervalP;
+		bool lookahead_enabled = config->rcParams.enableLookahead != 0;
+#ifdef NVENC_12_1_OR_LATER
+		lookahead_enabled = lookahead_enabled || config->rcParams.enableExtLookahead != 0;
+#endif
 		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
 		    (frame_interval & (frame_interval - 1)) != 0 || enc->params.enablePTD != 1 ||
-		    (config->rcParams.enableLookahead &&
-		     config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
+		    (lookahead_enabled && config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
 		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
 		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
 		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
@@ -785,7 +788,7 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		}
 
 		/* The SDK requires both adaptive decisions disabled for this mode. */
-		if (config->rcParams.enableLookahead &&
+		if (lookahead_enabled &&
 		    (!config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
 			warn("Disabling adaptive I/B-frame decisions for hierarchical B-frame references.");
 		}
@@ -1059,9 +1062,7 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 
 	av1_config->idrPeriod = config->gopLength;
 
-	if (enc->iterative_enabled)
-		av1_config->useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
-	else if (!enc->uhq_tuning)
+	if (!enc->uhq_tuning)
 		av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	if (!enc->uhq_tuning && (enc->iterative_enabled || enc->props.temporal_filter))
 		av1_config->tfLevel = enc->props.temporal_filter ? NV_ENC_TEMPORAL_FILTER_LEVEL_4
@@ -2101,6 +2102,7 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 #endif
 		return OBS_NAL_PRIORITY_HIGHEST;
 	case NV_ENC_PIC_TYPE_P:
+	case NV_ENC_PIC_TYPE_B:
 		return OBS_NAL_PRIORITY_HIGH;
 	default:
 		return OBS_NAL_PRIORITY_DISPOSABLE;
@@ -2365,10 +2367,9 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	}
 
 	frame->committed_dts = dts;
-	if (have_selected_packet) {
+	enc->iterative_last_dts = dts;
+	if (have_selected_packet)
 		frame->best_packet.dts = dts;
-		enc->iterative_last_dts = dts;
-	}
 	if (!nvenc_iterative_release_frame(enc, frame, true))
 		return false;
 
@@ -2450,8 +2451,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		if (frame->state_restored && frame->overlay_pending) {
 			if (lock.outputTimeStamp != (uint64_t)frame->pts || !output.data || !output.size ||
-			    !enc->iterative_has_last_dts ||
-			    enc->iterative_last_dts > INT64_MAX - (int64_t)(frame->duration ? frame->duration : 1)) {
+			    !enc->iterative_has_last_dts) {
 				bfree(output.data);
 				error("NVENC returned invalid AV1 overlay metadata for display frame %u.", frame->frame_idx);
 				return false;
@@ -2469,9 +2469,9 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				error("AV1 overlay DTS overflow for display frame %u.", frame->frame_idx);
 				return false;
 			}
-			/* This output already contains the NVENC-packed AV1 show/no-show
-			 * frames for the corresponding display frame. Do not concatenate
-			 * candidate bytes a second time. */
+			/* NVENC emits the AV1 OVERLAY as a separate output after the
+			 * deferred frames. Advance the decode clock before the next frame. */
+			enc->iterative_last_dts = output.dts;
 			nvenc_iterative_queue_packet(enc, &output);
 			frame->overlay_pending = false;
 			if (!nvenc_iterative_remove_frame(enc, frame))
@@ -2496,7 +2496,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		}
 
 		const uint32_t candidate_index = frame->candidate_completed;
-		if (candidate_index == 0 && enc->codec == CODEC_AV1 && !skipped_output) {
+		if (enc->codec == CODEC_AV1 && !skipped_output) {
 			/* A non-displayable reference is identified by its display index
 			 * overtaking an older input that PTD deferred. Determine it from
 			 * actual frame association rather than the configured B-frame count. */
