@@ -1579,8 +1579,11 @@ static void nvenc_destroy(void *data)
 #else
 	cuda_opengl_free(enc);
 #endif
-	for (size_t i = 0; i < enc->iterative_frames.num; i++)
-		nvenc_iterative_release_frame(enc, enc->iterative_frames.array[i], false);
+	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
+		nvenc_iterative_release_frame(enc, frame, false);
+		bfree(frame);
+	}
 	da_free(enc->iterative_frames);
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
