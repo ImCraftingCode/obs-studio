@@ -2204,7 +2204,7 @@ static bool nvenc_iterative_pack_hidden_packets(struct nvenc_data *enc, struct n
 	return true;
 }
 
-static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
+static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_PIC_TYPE picture_type)
 {
 	switch (picture_type) {
 	case NV_ENC_PIC_TYPE_I:
@@ -2546,7 +2546,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		}
 		output.pts = (int64_t)lock.outputTimeStamp;
 		output.keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
-		output.priority = nvenc_iterative_packet_priority(lock.pictureType);
+		output.priority = nvenc_iterative_packet_priority(enc, lock.pictureType);
 
 		NVENCSTATUS unlock_status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
 		if (NV_FAILED(unlock_status)) {
@@ -2617,19 +2617,20 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				return false;
 			}
 
+			int64_t seed_dts = 0;
 			if (!nvenc_iterative_initial_decode_dts(frame->pts, enc->codec == CODEC_AV1,
 								(uint32_t)enc->props.bf,
 								frame->duration ? frame->duration : 1,
-								&frame->committed_dts)) {
+								&seed_dts)) {
 				bfree(output.data);
 				error("Cannot calculate initial decode timestamp for iterative seed frame %u.",
 				      frame->frame_idx);
 				return false;
 			}
-			enc->iterative_last_dts = frame->committed_dts;
+			enc->iterative_last_dts = seed_dts;
 			enc->iterative_has_last_dts = true;
 			if (output.data && output.size) {
-				output.dts = frame->committed_dts;
+				output.dts = seed_dts;
 				nvenc_iterative_queue_packet(enc, &output);
 			}
 			if (!nvenc_iterative_remove_frame(enc, frame))
