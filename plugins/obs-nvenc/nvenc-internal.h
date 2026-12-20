@@ -2,6 +2,7 @@
 
 #include "cuda-helpers.h"
 #include "nvenc-helpers.h"
+#include "nvenc-iterative-selection.h"
 
 #include <util/deque.h>
 #include <opts-parser.h>
@@ -82,11 +83,27 @@ struct nvenc_packet {
 	int priority;
 };
 
+#define NVENC_ITERATIVE_MAX_CANDIDATES 32
+
 struct nvenc_iterative_frame {
 	size_t input_surface_idx;
+	uint32_t frame_idx;
 	int64_t pts;
+	uint64_t duration;
 	uint8_t *source_luma;
 	uint32_t source_luma_pitch;
+	uint32_t candidate_submitted;
+	uint32_t candidate_completed;
+	uint32_t candidate_state_idx[NVENC_ITERATIVE_MAX_CANDIDATES];
+	int32_t candidate_qp_delta[NVENC_ITERATIVE_MAX_CANDIDATES];
+	struct nvenc_iterative_measurement measurements[NVENC_ITERATIVE_MAX_CANDIDATES];
+	struct nvenc_iterative_measurement best_measurement;
+	struct nvenc_packet best_packet;
+	bool seed;
+	bool lookahead_ready;
+	bool encode_submitted;
+	bool state_restored;
+	bool hidden;
 };
 
 struct nvenc_data {
@@ -115,7 +132,13 @@ struct nvenc_data {
 
 	/* Frames retained while external lookahead is priming or draining. */
 	DARRAY(struct nvenc_iterative_frame *) iterative_frames;
+	DARRAY(size_t) iterative_recon_queue;
+	bool iterative_state_slots[NVENC_ITERATIVE_MAX_CANDIDATES];
+	uint32_t iterative_state_buffer_count;
+	uint32_t iterative_ready_outputs;
 	size_t iterative_next_surface;
+	size_t iterative_next_recon_surface;
+	uint32_t iterative_next_display_frame_idx;
 	bool iterative_lookahead_started;
 	bool iterative_lookahead_eos_sent;
 	bool iterative_external_lookahead;
