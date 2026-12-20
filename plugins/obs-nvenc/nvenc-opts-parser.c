@@ -241,6 +241,7 @@ static bool is_obs_managed_option(const char *name)
 		"enableTemporalAQ",
 		"aqStrength",
 		"enableLookahead",
+		"enableExtLookahead",
 		"lookaheadDepth",
 		"lookaheadLevel",
 		"useBFramesAsRef",
