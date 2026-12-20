@@ -52,6 +52,8 @@ struct nvenc_properties {
 	int64_t lookahead_level;
 	int64_t aq_mode;
 	int64_t aq_strength;
+	int64_t iterative_max_iterations;
+	double iterative_target_psnr;
 
 	const char *rate_control;
 	const char *preset;
@@ -65,6 +67,7 @@ struct nvenc_properties {
 	bool disable_scenecut;
 	bool repeat_headers;
 	bool force_cuda_tex;
+	bool iterative_encoding;
 
 	struct obs_options opts;
 	obs_data_t *data;
@@ -97,6 +100,9 @@ struct nvenc_data {
 	bool can_change_bitrate;
 	bool non_texture;
 	bool uhq_tuning;
+	bool iterative_enabled;
+	uint32_t iterative_frame_idx;
+	uint32_t iterative_max_iterations;
 	bool eos_sent;
 	int64_t packet_timebase_num;
 
@@ -193,6 +199,10 @@ struct nv_texture {
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet);
+bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
+			     struct encoder_packet *packet, bool *received_packet);
+bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
+			  size_t destination_pitch);
 
 /* ------------------------------------------------------------------------- */
 /* Backend-specific functions                                                */

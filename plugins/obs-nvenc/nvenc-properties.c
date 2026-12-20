@@ -197,6 +197,8 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->lookahead_level = obs_data_get_int(settings, "lookahead_level");
 	props->aq_mode = obs_data_get_int(settings, "aq_mode");
 	props->aq_strength = obs_data_get_int(settings, "aq_strength");
+	props->iterative_max_iterations = obs_data_get_int(settings, "iterative_max_iterations");
+	props->iterative_target_psnr = obs_data_get_double(settings, "iterative_target_psnr");
 
 	props->rate_control = obs_data_get_string(settings, "rate_control");
 	props->preset = obs_data_get_string(settings, "preset");
@@ -209,6 +211,7 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->disable_scenecut = obs_data_get_bool(settings, "disable_scenecut");
 	props->repeat_headers = obs_data_get_bool(settings, "repeat_headers");
 	props->force_cuda_tex = obs_data_get_bool(settings, "force_cuda_tex");
+	props->iterative_encoding = obs_data_get_bool(settings, "iterative_encoding");
 
 	if (obs_data_has_user_value(settings, "opts")) {
 		props->opts_str = obs_data_get_string(settings, "opts");
@@ -246,6 +249,9 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 	obs_data_set_default_int(settings, "aq_strength", 8);
 	obs_data_set_default_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
+	obs_data_set_default_int(settings, "iterative_max_iterations", 3);
+	obs_data_set_default_double(settings, "iterative_target_psnr", 40.0);
+	obs_data_set_default_bool(settings, "iterative_encoding", false);
 
 	obs_data_set_default_string(settings, "rate_control", "cbr");
 	obs_data_set_default_string(settings, "preset", "p5");
@@ -462,6 +468,18 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	add_tune("ll");
 	add_tune("ull");
 #undef add_tune
+
+	if (caps->iterative_encoding && caps->recon_output) {
+		p = obs_properties_add_bool(props, "iterative_encoding", obs_module_text("IterativeEncoding"));
+		obs_property_set_long_description(p, obs_module_text("IterativeEncoding.ToolTip"));
+		p = obs_properties_add_float(props, "iterative_target_psnr", obs_module_text("IterativeTargetPSNR"),
+					     25.0, 55.0, 0.1);
+		obs_property_float_set_suffix(p, " dB");
+		obs_property_set_long_description(p, obs_module_text("IterativeTargetPSNR.ToolTip"));
+		p = obs_properties_add_int(props, "iterative_max_iterations", obs_module_text("IterativeMaxIterations"), 1,
+					   16, 1);
+		obs_property_set_long_description(p, obs_module_text("IterativeMaxIterations.ToolTip"));
+	}
 
 	p = obs_properties_add_list(props, "multipass", obs_module_text("Multipass"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
