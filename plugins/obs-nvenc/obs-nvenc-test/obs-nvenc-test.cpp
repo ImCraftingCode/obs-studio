@@ -791,13 +791,6 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_candidate_better(&below[2], &skipped, target))
 		return false;
 
-	/* AV1 no-show frame fragments must fit in one output packet. */
-	size_t packed_size = 0;
-	if (!nvenc_iterative_size_add(100, 40, &packed_size) || packed_size != 140 ||
-	    !nvenc_iterative_size_add(packed_size, 60, &packed_size) || packed_size != 200 ||
-	    nvenc_iterative_size_add(SIZE_MAX, 1, &packed_size))
-		return false;
-
 	/* H.264/HEVC recon buffers follow the reordered bitstream output ring;
 	 * AV1 recon buffers stay associated with the candidate's own surface. */
 	const size_t candidate_recon_indices[] = {2, 4};
@@ -886,9 +879,12 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_next_decode_dts(INT64_MAX, 1, &next_dts))
 		return false;
 
-	/* AV1 overlay decode timestamp follows the most recently committed DTS. */
-	int64_t overlay_dts = 0;
-	if (!nvenc_iterative_next_decode_dts(100, 2, &overlay_dts) || overlay_dts != 102 ||
+	/* AV1 hidden reference, intervening B frame and OVERLAY remain in
+	 * NVENC decode order, with distinct monotonically increasing DTS values. */
+	int64_t hidden_dts = 0, bframe_dts = 0, overlay_dts = 0;
+	if (!nvenc_iterative_next_decode_dts(100, 2, &hidden_dts) || hidden_dts != 102 ||
+	    !nvenc_iterative_next_decode_dts(hidden_dts, 2, &bframe_dts) || bframe_dts != 104 ||
+	    !nvenc_iterative_next_decode_dts(bframe_dts, 2, &overlay_dts) || overlay_dts != 106 ||
 	    nvenc_iterative_next_decode_dts(INT64_MAX, 1, &overlay_dts) ||
 	    nvenc_iterative_next_decode_dts(100, 0, &overlay_dts))
 		return false;

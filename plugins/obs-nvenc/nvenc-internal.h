@@ -150,7 +150,6 @@ struct nvenc_data {
 	DARRAY(struct nvenc_packet) packets;
 	struct nvenc_packet current_packet;
 	bool current_packet_valid;
-	DARRAY(struct nvenc_packet) iterative_hidden_packets;
 	DARRAY(struct nv_cuda_surface) surfaces;
 	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
 	NV_ENC_BUFFER_FORMAT surface_format;

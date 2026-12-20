@@ -161,15 +161,6 @@ static inline bool nvenc_iterative_next_decode_dts(int64_t last_dts, uint64_t du
 	return true;
 }
 
-static inline bool nvenc_iterative_size_add(size_t current_size, size_t added_size, size_t *total_size)
-{
-	if (!total_size || added_size > SIZE_MAX - current_size)
-		return false;
-
-	*total_size = current_size + added_size;
-	return true;
-}
-
 static inline int8_t nvenc_iterative_roi_qp_delta(bool av1, double priority)
 {
 	if (!isfinite(priority))
