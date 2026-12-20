@@ -2138,8 +2138,13 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 #endif
 		return OBS_NAL_PRIORITY_HIGHEST;
 	case NV_ENC_PIC_TYPE_P:
-	case NV_ENC_PIC_TYPE_B:
 		return OBS_NAL_PRIORITY_HIGH;
+	case NV_ENC_PIC_TYPE_B:
+		/* B pictures are references only when the configured mode permits it.
+		 * Preserve them conservatively as reference-priority in those modes. */
+		return enc->props.bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED
+			       ? OBS_NAL_PRIORITY_HIGH
+			       : OBS_NAL_PRIORITY_DISPOSABLE;
 	default:
 		return OBS_NAL_PRIORITY_DISPOSABLE;
 	}
