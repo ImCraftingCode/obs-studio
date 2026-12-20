@@ -726,7 +726,9 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (!enc->uhq_tuning && enc->props.temporal_filter)
+	if (enc->iterative_enabled)
+		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+	else if (!enc->uhq_tuning && enc->props.temporal_filter)
 		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
@@ -836,7 +838,9 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (!enc->uhq_tuning && enc->props.temporal_filter)
+	if (enc->iterative_enabled)
+		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+	else if (!enc->uhq_tuning && enc->props.temporal_filter)
 		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
@@ -951,7 +955,9 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 	if (!enc->uhq_tuning) {
 		av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	}
-	if (!enc->uhq_tuning && enc->props.temporal_filter)
+	if (enc->iterative_enabled)
+		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+	else if (!enc->uhq_tuning && enc->props.temporal_filter)
 		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	av1_config->colorRange = (voi->range == VIDEO_RANGE_FULL);
@@ -1156,11 +1162,19 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
-	enc->iterative_max_iterations = (uint32_t)enc->props.iterative_max_iterations;
-	if (enc->iterative_max_iterations < 1)
+	if (enc->props.iterative_max_iterations < 1)
 		enc->iterative_max_iterations = 1;
-	if (enc->iterative_max_iterations > 16)
+	else if (enc->props.iterative_max_iterations > 16)
 		enc->iterative_max_iterations = 16;
+	else
+		enc->iterative_max_iterations = (uint32_t)enc->props.iterative_max_iterations;
+
+	if (!isfinite(enc->props.iterative_target_psnr))
+		enc->props.iterative_target_psnr = 40.0;
+	else if (enc->props.iterative_target_psnr < 25.0)
+		enc->props.iterative_target_psnr = 25.0;
+	else if (enc->props.iterative_target_psnr > 55.0)
+		enc->props.iterative_target_psnr = 55.0;
 
 	NV_ENCODE_API_FUNCTION_LIST init = {NV_ENCODE_API_FUNCTION_LIST_VER};
 
@@ -1718,7 +1732,7 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 	const uint64_t sample_count = (uint64_t)width * height;
 
 	for (uint32_t y = 0; y < height; y++) {
-		const uint8_t *source_row = frame->data[0] + y * frame->linesize[0];
+		const uint8_t *source_row = frame->data[0] + (ptrdiff_t)y * frame->linesize[0];
 		const uint8_t *recon_row = reconstructed + y * reconstructed_pitch;
 
 		if (ten_bit) {
@@ -1924,6 +1938,23 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 			break;
 		}
 
+		status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+		if (NV_FAILED(status)) {
+			bfree(output.data);
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnlockBitstream(iterative)");
+			goto cleanup;
+		}
+		bitstream_locked = false;
+		locked_bitstream = NULL;
+
+		/* NVENC requires the reconstructed resource to be unmapped before
+		 * any CUDA read or processing of its contents. */
+		if (!cuda_unmap_recon_surface(enc, recon)) {
+			bfree(output.data);
+			goto cleanup;
+		}
+		recon_mapped = false;
+
 		if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
 			bfree(output.data);
 			error("Failed to read back reconstructed luma for iterative candidate %u", candidate);
@@ -1938,23 +1969,15 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 			goto cleanup;
 		}
 
-		status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
-		if (NV_FAILED(status)) {
-			bfree(output.data);
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnlockBitstream(iterative)");
-			goto cleanup;
-		}
-		bitstream_locked = false;
-		locked_bitstream = NULL;
-
-		if (!cuda_unmap_recon_surface(enc, recon)) {
-			bfree(output.data);
-			goto cleanup;
-		}
-		recon_mapped = false;
-
-		if (psnr > best_psnr || (psnr == best_psnr &&
-					 (best_packet.data == NULL || output.size < best_packet.size))) {
+		if (psnr >= target_psnr) {
+			/* Candidate order is high QP to low QP: the first passing
+			 * candidate is the lowest-bitrate candidate meeting the target. */
+			bfree(best_packet.data);
+			best_packet = output;
+			best_psnr = psnr;
+			best_state = candidate;
+		} else if (psnr > best_psnr ||
+			   (psnr == best_psnr && (best_packet.data == NULL || output.size < best_packet.size))) {
 			bfree(best_packet.data);
 			best_packet = output;
 			best_psnr = psnr;
