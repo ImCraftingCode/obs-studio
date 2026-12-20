@@ -758,6 +758,18 @@ static bool iterative_selection_logic_tests()
 		return false;
 
 
+	/* Persisted iterative settings are rejected instead of silently clamped. */
+	if (!nvenc_iterative_settings_valid(2, 16, 25.0) ||
+	    !nvenc_iterative_settings_valid(16, 16, 55.0) ||
+	    !nvenc_iterative_settings_valid(32, 32, 40.0) ||
+	    nvenc_iterative_settings_valid(1, 16, 40.0) ||
+	    nvenc_iterative_settings_valid(17, 16, 40.0) ||
+	    nvenc_iterative_settings_valid(33, 32, 40.0) ||
+	    nvenc_iterative_settings_valid(3, 16, 24.9) ||
+	    nvenc_iterative_settings_valid(3, 16, 55.1) ||
+	    nvenc_iterative_settings_valid(3, 16, NAN))
+		return false;
+
 	/* A skipped/empty packet must never beat a real quality candidate. */
 	struct nvenc_iterative_measurement skipped = {0.0, 0, 0, 6, true};
 	if (nvenc_iterative_candidate_better(&skipped, &below[2], target))

@@ -302,14 +302,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	if (enc->iterative_enabled) {
 		const int64_t maximum_iterations = enc->codec == CODEC_AV1 ? 32 : 16;
-		if (enc->props.iterative_max_iterations < 2 ||
-		    enc->props.iterative_max_iterations > maximum_iterations) {
-			NV_FAIL(obs_module_text("IterativeIterationsInvalid"));
-			return false;
-		}
-		if (!isfinite(enc->props.iterative_target_psnr) ||
-		    enc->props.iterative_target_psnr < 25.0 || enc->props.iterative_target_psnr > 55.0) {
-			NV_FAIL(obs_module_text("IterativeTargetPSNRInvalid"));
+		if (!nvenc_iterative_settings_valid(enc->props.iterative_max_iterations, maximum_iterations,
+						    enc->props.iterative_target_psnr)) {
+			if (enc->props.iterative_max_iterations < 2 ||
+			    enc->props.iterative_max_iterations > maximum_iterations)
+				NV_FAIL(obs_module_text("IterativeIterationsInvalid"));
+			else
+				NV_FAIL(obs_module_text("IterativeTargetPSNRInvalid"));
 			return false;
 		}
 	}
@@ -1276,12 +1275,11 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
 	const uint32_t max_iterative_iterations = codec == CODEC_AV1 ? 32U : 16U;
-	int64_t configured_iterations = enc->props.iterative_max_iterations;
-	if (configured_iterations < 2)
-		configured_iterations = 2;
-	else if ((uint64_t)configured_iterations > max_iterative_iterations)
-		configured_iterations = max_iterative_iterations;
-	enc->iterative_max_iterations = (uint32_t)configured_iterations;
+	const int64_t configured_iterations = enc->props.iterative_max_iterations;
+	enc->iterative_max_iterations =
+		configured_iterations >= 0 && (uint64_t)configured_iterations <= max_iterative_iterations
+			? (uint32_t)configured_iterations
+			: 0;
 	enc->iterative_state_buffer_count = codec == CODEC_AV1 ? 32U : 16U;
 
 	NV_ENCODE_API_FUNCTION_LIST init = {NV_ENCODE_API_FUNCTION_LIST_VER};

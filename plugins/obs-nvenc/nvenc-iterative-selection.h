@@ -135,6 +135,13 @@ static inline size_t nvenc_iterative_recon_index(bool av1, size_t output_buffer_
 	return av1 ? candidate_recon_index : output_buffer_index;
 }
 
+static inline bool nvenc_iterative_settings_valid(int64_t iterations, int64_t maximum_iterations,
+						    double target_psnr)
+{
+	return iterations >= 2 && maximum_iterations >= 2 && iterations <= maximum_iterations &&
+	       isfinite(target_psnr) && target_psnr >= 25.0 && target_psnr <= 55.0;
+}
+
 struct nvenc_iterative_measurement {
 	double luma_psnr;
 	uint64_t bitstream_size;
