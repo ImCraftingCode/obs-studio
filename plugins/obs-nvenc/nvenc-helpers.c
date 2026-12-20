@@ -16,6 +16,7 @@ NV_CREATE_INSTANCE_FUNC nv_create_instance = NULL;
 
 /* Will be populated with results from obs-nvenc-test */
 static struct encoder_caps encoder_capabilities[3];
+static struct encoder_caps *encoder_device_capabilities;
 static bool codec_supported[3];
 static int num_devices;
 static int *encoder_device_indices;
@@ -243,8 +244,18 @@ bool init_nvenc(obs_encoder_t *encoder)
 
 struct encoder_caps *get_encoder_caps(enum codec_type codec)
 {
-	struct encoder_caps *caps = &encoder_capabilities[codec];
-	return caps;
+	if (codec < CODEC_H264 || codec > CODEC_AV1)
+		return NULL;
+	return &encoder_capabilities[codec];
+}
+
+struct encoder_caps *get_encoder_caps_for_device(enum codec_type codec, int encoder_device_index)
+{
+	if (codec < CODEC_H264 || codec > CODEC_AV1 || !encoder_device_capabilities ||
+	    encoder_device_index < 0 || encoder_device_index >= num_devices)
+		return NULL;
+
+	return &encoder_device_capabilities[(size_t)encoder_device_index * 3 + (size_t)codec];
 }
 
 int num_encoder_devices(void)
@@ -262,7 +273,13 @@ int encoder_cuda_device_index(int encoder_device_index)
 
 bool is_codec_supported(enum codec_type codec)
 {
-	return codec_supported[codec];
+	return codec >= CODEC_H264 && codec <= CODEC_AV1 && codec_supported[codec];
+}
+
+bool is_codec_supported_for_device(enum codec_type codec, int encoder_device_index)
+{
+	struct encoder_caps *caps = get_encoder_caps_for_device(codec, encoder_device_index);
+	return caps && caps->codec_supported;
 }
 
 bool has_broken_split_encoding(void)
@@ -272,12 +289,15 @@ bool has_broken_split_encoding(void)
 	return driver_version_major < 555;
 }
 
-static void read_codec_caps(config_t *config, enum codec_type codec, const char *section)
+static void read_codec_caps(config_t *config, const char *section, struct encoder_caps *caps,
+			    bool update_global_support, enum codec_type codec)
 {
-	struct encoder_caps *caps = &encoder_capabilities[codec];
-
-	codec_supported[codec] = config_get_bool(config, section, "codec_supported");
-	if (!codec_supported[codec])
+	memset(caps, 0, sizeof(*caps));
+	caps->codec_supported = config_has_user_value(config, section, "codec_supported") &&
+				config_get_bool(config, section, "codec_supported");
+	if (update_global_support)
+		codec_supported[codec] = caps->codec_supported;
+	if (!caps->codec_supported)
 		return;
 
 	caps->bframes = (int)config_get_int(config, section, "bframes");
@@ -360,12 +380,22 @@ static bool nvenc_check(void)
 	}
 
 	int *device_indices = bzalloc(sizeof(*device_indices) * (size_t)supported_devices);
+	struct encoder_caps *device_capabilities =
+		bzalloc(sizeof(*device_capabilities) * (size_t)supported_devices * 3);
+	if (!device_indices || !device_capabilities) {
+		error("Failed to allocate NVENC device capability data.");
+		bfree(device_indices);
+		bfree(device_capabilities);
+		success = false;
+		goto fail;
+	}
 	for (int idx = 0; idx < supported_devices; idx++) {
 		char key[64];
 		snprintf(key, sizeof(key), "nvenc_device_%d_cuda_index", idx);
 		if (!config_has_user_value(config, "general", key)) {
 			error("NVENC test did not report the CUDA index for supported device %d.", idx);
 			bfree(device_indices);
+			bfree(device_capabilities);
 			success = false;
 			goto fail;
 		}
@@ -382,6 +412,7 @@ static bool nvenc_check(void)
 			if (device_indices[previous] == cuda_index) {
 				error("NVENC test reported duplicate CUDA index %d.", cuda_index);
 				bfree(device_indices);
+				bfree(device_capabilities);
 				success = false;
 				goto fail;
 			}
@@ -390,13 +421,28 @@ static bool nvenc_check(void)
 		device_indices[idx] = cuda_index;
 	}
 
+	for (int device_idx = 0; device_idx < supported_devices; device_idx++) {
+		const int cuda_index = device_indices[device_idx];
+		for (int codec_idx = CODEC_H264; codec_idx <= CODEC_AV1; codec_idx++) {
+			char section[64];
+			const char *codec_name = codec_idx == CODEC_H264 ? "h264" :
+						 (codec_idx == CODEC_HEVC ? "hevc" : "av1");
+			snprintf(section, sizeof(section), "device.%d.%s", cuda_index, codec_name);
+			read_codec_caps(config, section,
+					&device_capabilities[(size_t)device_idx * 3 + (size_t)codec_idx],
+					false, (enum codec_type)codec_idx);
+		}
+	}
+
 	bfree(encoder_device_indices);
+	bfree(encoder_device_capabilities);
 	encoder_device_indices = device_indices;
+	encoder_device_capabilities = device_capabilities;
 	num_devices = supported_devices;
 
-	read_codec_caps(config, CODEC_H264, "h264");
-	read_codec_caps(config, CODEC_HEVC, "hevc");
-	read_codec_caps(config, CODEC_AV1, "av1");
+	read_codec_caps(config, "h264", &encoder_capabilities[CODEC_H264], true, CODEC_H264);
+	read_codec_caps(config, "hevc", &encoder_capabilities[CODEC_HEVC], true, CODEC_HEVC);
+	read_codec_caps(config, "av1", &encoder_capabilities[CODEC_AV1], true, CODEC_AV1);
 
 	const char *nvenc_ver = config_get_string(config, "general", "nvenc_ver");
 	const char *cuda_ver = config_get_string(config, "general", "cuda_ver");
@@ -444,6 +490,8 @@ void obs_nvenc_unload(void)
 {
 	bfree(encoder_device_indices);
 	encoder_device_indices = NULL;
+	bfree(encoder_device_capabilities);
+	encoder_device_capabilities = NULL;
 	num_devices = 0;
 	pthread_mutex_destroy(&init_mutex);
 }

@@ -47,6 +47,7 @@ static const char *get_codec_name(enum codec_type type)
 }
 
 struct encoder_caps {
+	bool codec_supported;
 	int bframes;
 	int bref_modes;
 	int engines;
@@ -83,9 +84,11 @@ bool nv_fail2(obs_encoder_t *encoder, void *session, const char *format, ...);
 bool nv_failed2(obs_encoder_t *encoder, void *session, NVENCSTATUS err, const char *func, const char *call);
 
 struct encoder_caps *get_encoder_caps(enum codec_type codec);
+struct encoder_caps *get_encoder_caps_for_device(enum codec_type codec, int encoder_device_index);
 int num_encoder_devices(void);
 int encoder_cuda_device_index(int encoder_device_index);
 bool is_codec_supported(enum codec_type codec);
+bool is_codec_supported_for_device(enum codec_type codec, int encoder_device_index);
 bool has_broken_split_encoding(void);
 
 void register_encoders(void);
