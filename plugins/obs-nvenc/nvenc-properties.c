@@ -363,20 +363,6 @@ static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_
 	return true;
 }
 
-static bool iterative_encoding_modified(obs_properties_t *props, obs_property_t *p, obs_data_t *settings)
-{
-	UNUSED_PARAMETER(p);
-
-	const bool enabled = obs_data_get_bool(settings, "iterative_encoding");
-	obs_property_t *target = obs_properties_get(props, "iterative_target_psnr");
-	obs_property_t *iterations = obs_properties_get(props, "iterative_max_iterations");
-	if (target)
-		obs_property_set_visible(target, enabled);
-	if (iterations)
-		obs_property_set_visible(iterations, enabled);
-	return true;
-}
-
 static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
@@ -486,7 +472,6 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->iterative_encoding && caps->recon_output) {
 		p = obs_properties_add_bool(props, "iterative_encoding", obs_module_text("IterativeEncoding"));
 		obs_property_set_long_description(p, obs_module_text("IterativeEncoding.ToolTip"));
-		obs_property_set_modified_callback(p, iterative_encoding_modified);
 		p = obs_properties_add_float(props, "iterative_target_psnr", obs_module_text("IterativeTargetPSNR"),
 					     25.0, 55.0, 0.1);
 		obs_property_float_set_suffix(p, " dB");
@@ -494,7 +479,6 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 		p = obs_properties_add_int(props, "iterative_max_iterations", obs_module_text("IterativeMaxIterations"), 1,
 					   16, 1);
 		obs_property_set_long_description(p, obs_module_text("IterativeMaxIterations.ToolTip"));
-		iterative_encoding_modified(props, NULL, settings);
 	}
 
 	p = obs_properties_add_list(props, "multipass", obs_module_text("Multipass"), OBS_COMBO_TYPE_LIST,
