@@ -601,8 +601,9 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 
 	if (enc->iterative_enabled) {
 		const bool success = nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
-		/* A retained surface remains busy until its queued frame is encoded. */
-		if (success && !surf->mapped_res)
+		/* A retained surface remains busy while mapped. Once it is unmapped,
+		 * release it even when the encode attempt failed. */
+		if (!surf->mapped_res)
 			surf->iterative_busy = false;
 		return success;
 	}
