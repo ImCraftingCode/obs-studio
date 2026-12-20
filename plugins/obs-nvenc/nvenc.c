@@ -1163,8 +1163,8 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
-	if (enc->props.iterative_max_iterations < 1)
-		enc->iterative_max_iterations = 1;
+	if (enc->props.iterative_max_iterations < 2)
+		enc->iterative_max_iterations = 2;
 	else if (enc->props.iterative_max_iterations > 16)
 		enc->iterative_max_iterations = 16;
 	else
