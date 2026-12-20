@@ -949,9 +949,12 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	hevc_config->sliceMode = 3;
 	hevc_config->sliceModeData = 1;
 
-	if (enc->iterative_enabled)
-		hevc_config->useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
-	else if (!enc->uhq_tuning)
+	/*
+	 * Preserve the UHQ preset's selected B-reference structure. For other
+	 * tunings, apply the user's requested mode; iterative PTD uses the same
+	 * frameIdxDisplay and state-buffer ordering as ordinary PTD submissions.
+	 */
+	if (!enc->uhq_tuning)
 		hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
 	if (!enc->uhq_tuning && (enc->iterative_enabled || enc->props.temporal_filter))
 		hevc_config->tfLevel = enc->props.temporal_filter ? NV_ENC_TEMPORAL_FILTER_LEVEL_4
