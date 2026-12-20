@@ -5,6 +5,7 @@
 #include <util/dstr.h>
 
 #include <stdio.h>
+#include <math.h>
 
 /* ========================================================================= */
 
@@ -1151,6 +1152,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->codec = codec;
 	enc->first_packet = true;
 	enc->non_texture = !texture;
+	enc->iterative_frame_idx = 1;
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
@@ -1704,6 +1706,307 @@ static void add_roi(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 	enc->roi_increment = increment;
 	params->qpDeltaMap = enc->roi_map;
 	params->qpDeltaMapSize = (uint32_t)map_size;
+}
+
+static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const uint8_t *reconstructed,
+				    size_t reconstructed_pitch, uint32_t width, uint32_t height, bool ten_bit)
+{
+	if (!frame || !frame->data[0] || !reconstructed || !frame->linesize[0])
+		return -1.0;
+
+	uint64_t squared_error = 0;
+	const uint64_t sample_count = (uint64_t)width * height;
+
+	for (uint32_t y = 0; y < height; y++) {
+		const uint8_t *source_row = frame->data[0] + y * frame->linesize[0];
+		const uint8_t *recon_row = reconstructed + y * reconstructed_pitch;
+
+		if (ten_bit) {
+			const uint16_t *source = (const uint16_t *)source_row;
+			const uint16_t *recon = (const uint16_t *)recon_row;
+			for (uint32_t x = 0; x < width; x++) {
+				const int32_t difference = (int32_t)(source[x] >> 6) - (int32_t)(recon[x] >> 6);
+				squared_error += (uint64_t)(difference * difference);
+			}
+		} else {
+			for (uint32_t x = 0; x < width; x++) {
+				const int32_t difference = (int32_t)source_row[x] - (int32_t)recon_row[x];
+				squared_error += (uint64_t)(difference * difference);
+			}
+		}
+	}
+
+	if (!squared_error)
+		return 99.0;
+
+	const double peak = ten_bit ? 1023.0 : 255.0;
+	const double mse = (double)squared_error / (double)sample_count;
+	return 10.0 * log10((peak * peak) / mse);
+}
+
+bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
+			    struct encoder_packet *packet, bool *received_packet)
+{
+	if (!enc || !frame || !surface || !surface->mapped_res || !packet || !received_packet ||
+	    !enc->recon_surfaces.num || !enc->iterative_max_iterations)
+		return false;
+
+	enc->packet_timebase_num = packet->timebase_num;
+	*received_packet = false;
+
+	/* Cache the sequence header exactly once, as the normal encode path does. */
+	if (enc->first_packet) {
+		NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
+		uint8_t buffer[NV_MAX_SEQ_HDR_LEN] = {0};
+		uint32_t size = 0;
+
+		payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+		payload.spsppsBuffer = buffer;
+		payload.inBufferSize = sizeof(buffer);
+		payload.outSPSPPSPayloadSize = &size;
+
+		if (NV_FAILED(nv.nvEncGetSequenceParams(enc->session, &payload)))
+			return false;
+		if (!size || size > sizeof(buffer)) {
+			error("Invalid iterative NVENC sequence header size: %u", size);
+			return false;
+		}
+
+		enc->header = bmemdup(buffer, size);
+		if (!enc->header)
+			return false;
+		enc->header_size = size;
+		enc->first_packet = false;
+	}
+
+	NV_ENC_PIC_PARAMS base_params = {NV_ENC_PIC_PARAMS_VER};
+	base_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+	base_params.inputBuffer = surface->mapped_res;
+	base_params.inputTimeStamp = (uint64_t)frame->pts;
+	base_params.inputWidth = enc->cx;
+	base_params.inputHeight = enc->cy;
+	base_params.inputPitch = enc->cx;
+	base_params.bufferFmt = enc->surface_format;
+	base_params.frameIdx = enc->iterative_frame_idx;
+	base_params.encodePicFlags = NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
+				     NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
+
+	/* Preserve any user/OBS region-of-interest map and add a uniform candidate
+	 * delta on top of it. NVENC consumes one signed byte per codec block. */
+	add_roi(enc, &base_params);
+	if (!base_params.qpDeltaMap || !base_params.qpDeltaMapSize)
+		return false;
+
+	int8_t *candidate_map = bmalloc(base_params.qpDeltaMapSize);
+	uint8_t *reconstructed = bmalloc((size_t)enc->cx * enc->cy *
+					 (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1));
+	if (!candidate_map || !reconstructed) {
+		bfree(candidate_map);
+		bfree(reconstructed);
+		return false;
+	}
+
+	const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+	const size_t reconstructed_pitch = (size_t)enc->cx * (ten_bit ? 2 : 1);
+	const int qp_min = enc->codec == CODEC_AV1 ? -128 : -51;
+	const int qp_max = enc->codec == CODEC_AV1 ? 127 : 51;
+	const double target_psnr = enc->props.iterative_target_psnr > 0.0
+				   ? enc->props.iterative_target_psnr
+				   : 40.0;
+
+	struct nvenc_packet best_packet = {0};
+	double best_psnr = -1.0;
+	uint32_t best_state = 0;
+	size_t output_index = enc->next_bitstream;
+	bool success = false;
+	bool recon_mapped = false;
+	bool bitstream_locked = false;
+	struct nv_bitstream *locked_bitstream = NULL;
+	struct nv_cuda_recon_surface *recon = NULL;
+
+	for (uint32_t candidate = 0; candidate < enc->iterative_max_iterations; candidate++) {
+		const int qp_delta = ((int)enc->iterative_max_iterations - 1 - (int)(candidate * 2)) * 2;
+		for (uint32_t i = 0; i < base_params.qpDeltaMapSize; i++) {
+			int value = (int)base_params.qpDeltaMap[i] + qp_delta;
+			if (value < qp_min)
+				value = qp_min;
+			else if (value > qp_max)
+				value = qp_max;
+			candidate_map[i] = (int8_t)value;
+		}
+
+		recon = &enc->recon_surfaces.array[output_index];
+		if (!cuda_map_recon_surface(enc, recon)) {
+			error("Failed to map NVENC reconstructed-frame surface for candidate %u", candidate);
+			goto cleanup;
+		}
+		recon_mapped = true;
+
+		struct nv_bitstream *bitstream = &enc->bitstreams.array[output_index];
+		locked_bitstream = bitstream;
+		NV_ENC_PIC_PARAMS params = base_params;
+		params.qpDeltaMap = candidate_map;
+		params.qpDeltaMapSize = base_params.qpDeltaMapSize;
+		params.outputBitstream = bitstream->ptr;
+		params.outputReconBuffer = recon->mapped_res;
+		params.stateBufferIdx = candidate;
+
+		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		if (status != NV_ENC_SUCCESS) {
+			if (status == NV_ENC_ERR_NEED_MORE_INPUT)
+				error("Iterative NVENC unexpectedly buffered an IP-only frame; candidate output is not available.");
+			else
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(iterative)");
+			goto cleanup;
+		}
+
+		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
+		lock.outputBitstream = bitstream->ptr;
+		lock.doNotWait = false;
+		if (NV_FAILED(nv.nvEncLockBitstream(enc->session, &lock))) {
+			error("Failed to lock iterative NVENC candidate bitstream %u", candidate);
+			goto cleanup;
+		}
+
+		bitstream_locked = true;
+		if (lock.frameIdxDisplay != base_params.frameIdx) {
+			error("Iterative NVENC returned display frame %u for candidate frame %u; frame reordering is not enabled in this mode.",
+			      lock.frameIdxDisplay, base_params.frameIdx);
+			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+			bitstream_locked = false;
+			goto cleanup;
+		}
+
+		struct nvenc_packet output = {0};
+		if (!lock.bitstreamSizeInBytes ||
+		    !(output.data = bmemdup(lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes))) {
+			error("Iterative NVENC returned an empty bitstream for candidate %u", candidate);
+			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+			bitstream_locked = false;
+			goto cleanup;
+		}
+		output.size = lock.bitstreamSizeInBytes;
+		output.pts = (int64_t)lock.outputTimeStamp;
+		output.dts = output.pts;
+		output.keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
+
+		switch (lock.pictureType) {
+		case NV_ENC_PIC_TYPE_I:
+		case NV_ENC_PIC_TYPE_BI:
+		case NV_ENC_PIC_TYPE_IDR:
+#ifdef NVENC_12_2_OR_LATER
+		case NV_ENC_PIC_TYPE_SWITCH:
+#endif
+			output.priority = OBS_NAL_PRIORITY_HIGHEST;
+			break;
+		case NV_ENC_PIC_TYPE_P:
+			output.priority = OBS_NAL_PRIORITY_HIGH;
+			break;
+		default:
+			output.priority = OBS_NAL_PRIORITY_DISPOSABLE;
+			break;
+		}
+
+		if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
+			bfree(output.data);
+			error("Failed to read back iterative NVENC reconstructed luma for candidate %u", candidate);
+			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+			bitstream_locked = false;
+			goto cleanup;
+		}
+
+		const double psnr = nvenc_measure_luma_psnr(frame, reconstructed, reconstructed_pitch,
+						   enc->cx, enc->cy, ten_bit);
+		if (psnr < 0.0) {
+			bfree(output.data);
+			error("Unable to calculate iterative NVENC luma PSNR for candidate %u", candidate);
+			nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+			bitstream_locked = false;
+			goto cleanup;
+		}
+
+		status = nv.nvEncUnlockBitstream(enc->session, bitstream->ptr);
+		bitstream_locked = false;
+		if (NV_FAILED(status)) {
+			bfree(output.data);
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnlockBitstream(iterative)");
+			goto cleanup;
+		}
+
+			if (!cuda_unmap_recon_surface(enc, recon)) {
+			bfree(output.data);
+			goto cleanup;
+		}
+		recon_mapped = false;
+
+		if (psnr > best_psnr || (psnr == best_psnr &&
+					 (best_packet.data == NULL || output.size < best_packet.size))) {
+			bfree(best_packet.data);
+			best_packet = output;
+			best_psnr = psnr;
+			best_state = candidate;
+		} else {
+			bfree(output.data);
+		}
+
+		if (++output_index == enc->buf_count)
+			output_index = 0;
+
+		if (psnr >= target_psnr)
+			break;
+	}
+
+	if (!best_packet.data) {
+		error("Iterative NVENC did not produce a candidate packet.");
+		goto cleanup;
+	}
+
+	NV_ENC_RESTORE_ENCODER_STATE_PARAMS restore = {NV_ENC_RESTORE_ENCODER_STATE_PARAMS_VER};
+	restore.bufferIdx = best_state;
+	restore.state = NV_ENC_STATE_RESTORE_FULL;
+	NVENCSTATUS restore_status = nv.nvEncRestoreEncoderState(enc->session, &restore);
+	if (restore_status != NV_ENC_SUCCESS) {
+		nv_failed(enc->encoder, restore_status, __FUNCTION__, "nvEncRestoreEncoderState");
+		goto cleanup;
+	}
+
+	if (surface->mapped_res) {
+		NVENCSTATUS unmap_status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+		if (NV_FAILED(unmap_status)) {
+			nv_failed(enc->encoder, unmap_status, __FUNCTION__, "nvEncUnmapInputResource(iterative input)");
+			goto cleanup;
+		}
+		surface->mapped_res = NULL;
+	}
+
+	enc->iterative_frame_idx++;
+	enc->encode_started = true;
+	enc->eos_sent = false;
+	enc->next_bitstream = output_index;
+	da_push_back(enc->packets, &best_packet);
+	memset(&best_packet, 0, sizeof(best_packet));
+	nvenc_take_packet(enc, packet, received_packet);
+	success = true;
+
+cleanup:
+	if (bitstream_locked && locked_bitstream) {
+		NVENCSTATUS status = nv.nvEncUnlockBitstream(enc->session, locked_bitstream->ptr);
+		if (NV_FAILED(status))
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnlockBitstream(iterative cleanup)");
+	}
+	if (recon_mapped && recon)
+		cuda_unmap_recon_surface(enc, recon);
+	if (surface->mapped_res) {
+		NVENCSTATUS unmap_status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+		if (NV_FAILED(unmap_status))
+			nv_failed(enc->encoder, unmap_status, __FUNCTION__, "nvEncUnmapInputResource(iterative input cleanup)");
+		surface->mapped_res = NULL;
+	}
+	bfree(candidate_map);
+	bfree(reconstructed);
+	if (!success)
+		bfree(best_packet.data);
+	return success;
 }
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
