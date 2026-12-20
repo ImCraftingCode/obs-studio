@@ -52,6 +52,8 @@ static const cuda_function cuda_functions[] = {
 	{offsetof(CudaFunctions, cuArray3DCreate), "cuArray3DCreate_v2"},
 	{offsetof(CudaFunctions, cuArrayDestroy), "cuArrayDestroy"},
 	{offsetof(CudaFunctions, cuMemcpy2D), "cuMemcpy2D_v2"},
+	{offsetof(CudaFunctions, cuMemAllocPitch), "cuMemAllocPitch_v2"},
+	{offsetof(CudaFunctions, cuMemFree), "cuMemFree_v2"},
 
 	{offsetof(CudaFunctions, cuGetErrorName), "cuGetErrorName"},
 	{offsetof(CudaFunctions, cuGetErrorString), "cuGetErrorString"},

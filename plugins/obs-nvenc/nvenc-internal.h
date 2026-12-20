@@ -106,6 +106,7 @@ struct nvenc_data {
 	struct nvenc_packet current_packet;
 	bool current_packet_valid;
 	DARRAY(struct nv_cuda_surface) surfaces;
+	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
 
@@ -167,7 +168,15 @@ struct nv_bitstream {
 struct nv_cuda_surface {
 	CUarray tex;
 	NV_ENC_REGISTERED_PTR res;
-	NV_ENC_INPUT_PTR *mapped_res;
+	NV_ENC_INPUT_PTR mapped_res;
+	bool iterative_busy;
+};
+
+struct nv_cuda_recon_surface {
+	CUdeviceptr ptr;
+	size_t pitch;
+	NV_ENC_REGISTERED_PTR res;
+	NV_ENC_INPUT_PTR mapped_res;
 };
 
 #ifdef _WIN32
@@ -206,6 +215,10 @@ void cuda_ctx_free(struct nvenc_data *enc);
 
 bool cuda_init_surfaces(struct nvenc_data *enc);
 void cuda_free_surfaces(struct nvenc_data *enc);
+bool cuda_init_recon_surfaces(struct nvenc_data *enc);
+void cuda_free_recon_surfaces(struct nvenc_data *enc);
+bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
+bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
 
 bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet);
 

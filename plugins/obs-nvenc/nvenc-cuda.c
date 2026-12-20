@@ -220,6 +220,117 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 }
 
+bool cuda_init_recon_surfaces(struct nvenc_data *enc)
+{
+	if (enc->surface_format != NV_ENC_BUFFER_FORMAT_NV12 &&
+	    enc->surface_format != NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
+		NV_FAIL("Iterative encoding requires NV12 or P010 input.");
+		return false;
+	}
+
+	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1;
+	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
+	const size_t height = (size_t)enc->cy + enc->cy / 2;
+
+	da_reserve(enc->recon_surfaces, enc->buf_count);
+	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
+	bool success = true;
+
+	for (uint32_t i = 0; i < enc->buf_count; i++) {
+		struct nv_cuda_recon_surface surface = {0};
+
+		if (!cuda_error_check(enc,
+				      cu->cuMemAllocPitch(&surface.ptr, &surface.pitch, row_bytes, height,
+							  (unsigned int)bytes_per_sample),
+				      __FUNCTION__, "cuMemAllocPitch")) {
+			success = false;
+			break;
+		}
+
+		NV_ENC_REGISTER_RESOURCE reg = {0};
+		reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+		reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+		reg.width = enc->cx;
+		reg.height = enc->cy;
+		reg.pitch = (uint32_t)surface.pitch;
+		reg.resourceToRegister = (void *)(uintptr_t)surface.ptr;
+		reg.bufferFormat = enc->surface_format;
+		reg.bufferUsage = NV_ENC_OUTPUT_RECON;
+
+		if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &reg))) {
+			cu->cuMemFree(surface.ptr);
+			success = false;
+			break;
+		}
+
+		surface.res = reg.registeredResource;
+		da_push_back(enc->recon_surfaces, &surface);
+	}
+
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
+
+	if (!success)
+		cuda_free_recon_surfaces(enc);
+
+	return success;
+}
+
+bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface)
+{
+	if (!surface || !surface->res || surface->mapped_res)
+		return false;
+
+	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+	map.registeredResource = surface->res;
+	map.mappedBufferFmt = enc->surface_format;
+
+	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
+		return false;
+
+	surface->mapped_res = map.mappedResource;
+	return true;
+}
+
+bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface)
+{
+	if (!surface || !surface->mapped_res)
+		return true;
+
+	NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(recon)");
+		return false;
+	}
+
+	surface->mapped_res = NULL;
+	return true;
+}
+
+void cuda_free_recon_surfaces(struct nvenc_data *enc)
+{
+	if (!enc->cu_ctx || !enc->recon_surfaces.num)
+		return;
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return;
+
+	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
+		struct nv_cuda_recon_surface *surface = &enc->recon_surfaces.array[i];
+		cuda_unmap_recon_surface(enc, surface);
+		if (surface->res) {
+			nv.nvEncUnregisterResource(enc->session, surface->res);
+			surface->res = NULL;
+		}
+		if (surface->ptr) {
+			cu->cuMemFree(surface->ptr);
+			surface->ptr = 0;
+		}
+	}
+
+	cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent");
+}
+
 void cuda_free_surfaces(struct nvenc_data *enc)
 {
 	if (!enc->cu_ctx || !enc->surfaces.num)
