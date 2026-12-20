@@ -499,6 +499,14 @@ static void set_property_enabled(obs_properties_t *props, const char *property_n
 		obs_property_set_enabled(property, enabled);
 }
 
+static const char *const nvenc_codec_properties[] = {
+	"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
+	"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
+	"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
+	"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
+	"iterative_max_iterations", "opts",
+};
+
 static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t *settings, enum codec_type codec)
 {
 	if (!props || !settings)
@@ -512,13 +520,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (!caps)
 		return;
 
-static const char *const nvenc_codec_properties[] = {
-	"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
-	"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
-	"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
-	"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
-	"iterative_max_iterations", "opts",
-};
+
 
 
 	if (!caps->codec_supported) {
