@@ -808,6 +808,7 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_outputs_ready_after_restore(false, false) != 0 ||
 	    nvenc_iterative_outputs_ready_after_restore(true, false) != 1 ||
 	    nvenc_iterative_outputs_ready_after_restore(false, true) != 1 ||
+	    nvenc_iterative_outputs_ready_after_restore(true, true) != 1 ||
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 

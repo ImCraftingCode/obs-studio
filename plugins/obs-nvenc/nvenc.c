@@ -2375,9 +2375,9 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	frame->overlay_pending = frame->needs_overlay;
 
 	/*
-	 * AV1 non-displayable reference data is packed by NVENC into the following
-	 * show-frame output buffer. Keep only the display association until its
-	 * OVERLAY output arrives; candidate bytes must not be emitted separately.
+	 * Emit the selected no-show frame now. NVENC emits its corresponding
+	 * OVERLAY only after the deferred frames have been encoded; retain this
+	 * record until that separate output is returned.
 	 */
 	if (have_selected_packet)
 		nvenc_iterative_queue_packet(enc, &frame->best_packet);
