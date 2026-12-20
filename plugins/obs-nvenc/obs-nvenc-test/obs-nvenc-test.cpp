@@ -834,11 +834,10 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 1))
 		return false;
 
-	/* A frame occupies one PTS tick even when the OBS timebase numerator
-	 * is 1001 (for example, 60000/1001 FPS). */
+	/* OBS PTS advances by fps_den ticks per frame: 1001 ticks at 60000/1001. */
 	int64_t next_dts = 0;
-	if (!nvenc_iterative_next_decode_dts(-2002, 1, &next_dts) || next_dts != -2001 ||
-	    !nvenc_iterative_next_decode_dts(next_dts, 1, &next_dts) || next_dts != -2000 ||
+	if (!nvenc_iterative_next_decode_dts(-2002, 1001, &next_dts) || next_dts != -1001 ||
+	    !nvenc_iterative_next_decode_dts(next_dts, 1001, &next_dts) || next_dts != 0 ||
 	    nvenc_iterative_next_decode_dts(INT64_MAX, 1, &next_dts))
 		return false;
 
