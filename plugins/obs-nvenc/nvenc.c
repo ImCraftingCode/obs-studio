@@ -129,9 +129,9 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc)
 	NV_ENC_RECONFIGURE_PARAMS params = {0};
 	params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
 	params.reInitEncodeParams = enc->params;
-	/* This call changes only bitrate/quality rate-control values. Preserve the
-	 * current GOP and reference chain; no IDR is required for a rate change. */
-	params.resetEncoder = 1;
+	/* A bitrate-only change does not require resetting rate-control state.
+	 * The SDK requires resetEncoder=1 to force an IDR with PTD enabled. */
+	params.resetEncoder = 0;
 
 	if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params)))
 		return false;
