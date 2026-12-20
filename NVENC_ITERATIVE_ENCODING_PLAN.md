@@ -31,6 +31,8 @@
 
 ## Implemented changes and current source findings
 
+- Seed frame (first picture, F1=0 per SDK table) is submitted via nvenc_encode_base without DISABLE_ENC_STATE_ADVANCE. It now claims its output-ring slot with the same per-slot ownership used by later candidates, so drain release is uniform.
+
 - The OBS encoder flush callback is appended to the encoder-info structure; registration/copying is size-aware. Stop disconnects input, repeatedly drains delayed packets while output callbacks remain registered, and destroys the encoder context afterward.
 - NVENC texture and software encoder registrations expose flush. Packet delivery uses an owned queue plus an encoder-owned current packet. The iterative destruction drain no longer frees a returned packet view that is still owned by the encoder.
 - Iterative texture encoding deliberately routes through the CUDA software-frame path so the original input can be retained. The existing D3D11/OpenGL texture paths remain for non-iterative encoding.

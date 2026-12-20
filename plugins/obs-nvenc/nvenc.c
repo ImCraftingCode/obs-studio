@@ -2780,6 +2780,11 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 		frame->encode_submitted = true;
 
 		if (frame->seed) {
+			/* SDK table: the first picture is submitted without
+			 * DISABLE_ENC_STATE_ADVANCE (F1=0). It establishes
+			 * the initial state; subsequent pictures use the
+			 * candidate path. The seed still claims its ring slot
+			 * so ownership matches later candidates. */
 			frame->frame_idx = enc->iterative_frame_idx;
 			struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
 			struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
@@ -3095,6 +3100,13 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	/* Track only frames accepted by NVENC; input setup can fail before this point. */
 	enc->encode_started = true;
+	if (enc->iterative_enabled) {
+		const size_t seed_index = enc->next_bitstream;
+		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index)) {
+			error("Iterative seed could not claim output ring slot %zu.", seed_index);
+			return false;
+		}
+	}
 	enc->buffers_queued++;
 	if (enc->iterative_enabled) {
 		enc->iterative_frame_idx++;
