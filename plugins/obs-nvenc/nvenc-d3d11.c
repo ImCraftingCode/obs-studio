@@ -20,50 +20,75 @@ static HANDLE get_lib(struct nvenc_data *enc, const char *lib)
 	return mod;
 }
 
-typedef HRESULT(WINAPI *CREATEDXGIFACTORY1PROC)(REFIID, void **);
-
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
-	HMODULE dxgi = get_lib(enc, "DXGI.dll");
+	UNUSED_PARAMETER(settings);
+
 	HMODULE d3d11 = get_lib(enc, "D3D11.dll");
-	CREATEDXGIFACTORY1PROC create_dxgi;
 	PFN_D3D11_CREATE_DEVICE create_device;
-	IDXGIFactory1 *factory;
-	IDXGIAdapter *adapter;
-	ID3D11Device *device;
-	ID3D11DeviceContext *context;
+	IDXGIDevice *dxgi_device = NULL;
+	IDXGIAdapter *adapter = NULL;
+	ID3D11Device *obs_device;
+	ID3D11Device *device = NULL;
+	ID3D11DeviceContext *context = NULL;
 	HRESULT hr;
 
-	if (!dxgi || !d3d11) {
+	if (!d3d11)
 		return false;
-	}
 
-	create_dxgi = (CREATEDXGIFACTORY1PROC)GetProcAddress(dxgi, "CreateDXGIFactory1");
 	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
-
-	if (!create_dxgi || !create_device) {
-		error("Failed to load D3D11/DXGI procedures");
+	if (!create_device) {
+		error("Failed to load D3D11CreateDevice");
 		return false;
 	}
 
-	hr = create_dxgi(&IID_IDXGIFactory1, &factory);
-	if (FAILED(hr)) {
-		error_hr("CreateDXGIFactory1 failed");
+	/* Create the encoder device on the same adapter that OBS renders on. */
+	obs_enter_graphics();
+	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11) {
+		obs_leave_graphics();
+		error("OBS is not using the Direct3D 11 graphics device");
 		return false;
 	}
 
-	hr = factory->lpVtbl->EnumAdapters(factory, 0, &adapter);
-	factory->lpVtbl->Release(factory);
-	if (FAILED(hr)) {
-		error_hr("EnumAdapters failed");
+	obs_device = (ID3D11Device *)gs_get_device_obj();
+	if (!obs_device) {
+		obs_leave_graphics();
+		error("Failed to retrieve the OBS Direct3D 11 device");
+		return false;
+	}
+
+	hr = obs_device->lpVtbl->QueryInterface(obs_device, &IID_IDXGIDevice, (void **)&dxgi_device);
+	if (SUCCEEDED(hr) && dxgi_device)
+		hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+	else if (SUCCEEDED(hr))
+		hr = E_NOINTERFACE;
+
+	if (dxgi_device)
+		dxgi_device->lpVtbl->Release(dxgi_device);
+	obs_leave_graphics();
+
+	if (FAILED(hr) || !adapter) {
+		if (adapter)
+			adapter->lpVtbl->Release(adapter);
+		if (FAILED(hr))
+			error_hr("Failed to retrieve the OBS rendering adapter");
+		else
+			error("OBS rendering adapter query returned no adapter");
 		return false;
 	}
 
 	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
 			   &context);
 	adapter->lpVtbl->Release(adapter);
-	if (FAILED(hr)) {
-		error_hr("D3D11CreateDevice failed");
+	if (FAILED(hr) || !device || !context) {
+		if (context)
+			context->lpVtbl->Release(context);
+		if (device)
+			device->lpVtbl->Release(device);
+		if (FAILED(hr))
+			error_hr("D3D11CreateDevice failed");
+		else
+			error("D3D11CreateDevice returned incomplete device interfaces");
 		return false;
 	}
 
@@ -217,6 +242,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	IDXGIKeyedMutex *km;
 	struct nv_texture *nvtex;
 	struct nv_bitstream *bs;
+	HRESULT hr;
 
 	if (texture->handle == GS_INVALID_HANDLE) {
 		error("Encode failed: bad texture handle");
@@ -235,16 +261,34 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
-
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	hr = km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	if (hr != S_OK) {
+		if (hr == WAIT_ABANDONED) {
+			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAbandoned"));
+		} else if (hr == WAIT_TIMEOUT) {
+			error("AcquireSync timed out while waiting for the shared-texture mutex.");
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
+		} else {
+			error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
+		}
+		*next_key = lock_key;
+		return false;
+	}
 
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 
-	km->lpVtbl->ReleaseSync(km, *next_key);
+	hr = km->lpVtbl->ReleaseSync(km, *next_key);
+	if (hr != S_OK) {
+		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
+		      (unsigned long)hr);
+		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+		return false;
+	}
 
 	/* ------------------------------------ */
 	/* map output tex so nvenc can use it   */

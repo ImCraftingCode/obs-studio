@@ -84,10 +84,12 @@ static inline int nv_get_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
 		return 0;
 
 	NV_ENC_CAPS_PARAM param = {NV_ENC_CAPS_PARAM_VER};
-	int v;
+	int v = 0;
 
 	param.capsToQuery = cap;
-	nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &v);
+	if (NV_FAILED(nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &v)))
+		return 0;
+
 	return v;
 }
 
@@ -170,7 +172,9 @@ static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_
 	params->encodeConfig = &enc->config;
 	params->tuningInfo = nv_tuning;
 #ifdef NVENC_12_1_OR_LATER
-	params->splitEncodeMode = (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode;
+	params->splitEncodeMode = enc->codec == CODEC_H264
+				  ? NV_ENC_SPLIT_AUTO_MODE
+				  : (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode;
 #endif
 }
 
@@ -243,6 +247,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
 
+	if (lossless && !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE)) {
+		NV_FAIL(obs_module_text("LosslessUnsupported"));
+		return false;
+	}
+
 	NVENCSTATUS err;
 
 	video_t *video = obs_encoder_video(enc->encoder);
@@ -258,13 +267,27 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	NV_ENC_TUNING_INFO nv_tuning = get_nv_tuning(enc->props.tune);
 	NV_ENC_MULTI_PASS nv_multipass = get_nv_multipass(enc->props.multipass);
 
+	if (nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY && enc->codec == CODEC_H264) {
+		warn("UHQ tuning is supported only for HEVC and AV1; using High Quality tuning for H.264.");
+		nv_tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+	}
+
 	if (lossless) {
 		nv_tuning = NV_ENC_TUNING_INFO_LOSSLESS;
 		nv_multipass = NV_ENC_MULTI_PASS_DISABLED;
-		enc->props.adaptive_quantization = false;
+		enc->props.aq_mode = NVENC_AQ_DISABLED;
+		enc->props.lookahead = false;
+		enc->props.temporal_filter = false;
+		enc->props.bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
 		enc->props.cqp = 0;
 		enc->props.rate_control = "Lossless";
 	}
+
+#ifdef NVENC_12_2_OR_LATER
+	enc->uhq_tuning = nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY;
+#else
+	enc->uhq_tuning = false;
+#endif
 
 	/* -------------------------- */
 	/* get preset default config  */
@@ -284,7 +307,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->config = preset_config.presetCfg;
 
 	int keyint = (int)enc->props.keyint_sec * voi->fps_num / voi->fps_den;
-	get_user_arg_int(enc, "keyint", &keyint);
+	if (!obs_data_has_user_value(settings, "keyint_sec")) {
+		get_user_arg_int(enc, "keyint", &keyint);
+		get_user_arg_int(enc, "gopLength", &keyint);
+	}
 
 	uint32_t gop_size = keyint > 0 ? keyint : 250;
 
@@ -292,35 +318,63 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	initialize_params(enc, &nv_preset, nv_tuning, voi->width, voi->height, voi->fps_num, voi->fps_den);
 
-#ifdef NVENC_12_2_OR_LATER
-	/* Force at least 4 b-frames when using the UHQ tune */
-	if (nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY && enc->props.bf < 4) {
-		warn("Forcing number of b-frames to 4 for UHQ tune.");
-		enc->props.bf = 4;
-	}
-#endif
-
 	config->gopLength = gop_size;
-	config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+	if (enc->uhq_tuning) {
+		/* UHQ selects a codec- and GPU-specific B-frame structure in the preset. */
+		if (config->frameIntervalP <= 1) {
+			NV_FAIL(obs_module_text("UHQPresetInvalid"));
+			return false;
+		}
+		enc->props.bf = config->frameIntervalP - 1;
+	} else if (enc->props.frame_interval_p_override >= 0) {
+		const int legacy_frame_interval_p = (int)enc->props.frame_interval_p_override;
+		/* frameIntervalP=0 is the SDK's I-only pattern; 1 is IPP. */
+		config->frameIntervalP = legacy_frame_interval_p;
+		enc->props.bf = legacy_frame_interval_p > 1 ? legacy_frame_interval_p - 1 : 0;
+	} else {
+		config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+	}
 
-	/* lookahead */
+	/* Look-ahead */
 
-	const bool use_profile_lookahead = config->rcParams.enableLookahead;
-	bool lookahead = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD) &&
-			 (enc->props.lookahead || use_profile_lookahead);
+	const int max_bframes = nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES);
+	if (enc->props.bf < 0 || enc->props.bf > max_bframes) {
+		NV_FAIL(obs_module_text("BFramesUnsupported"));
+		return false;
+	}
+
+	const bool lookahead_supported = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD) != 0;
+	const bool lookahead_requested = enc->uhq_tuning ? config->rcParams.enableLookahead != 0
+							 : enc->props.lookahead;
+	if (enc->uhq_tuning && !lookahead_requested) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
+	if (lookahead_requested && !lookahead_supported) {
+		NV_FAIL(obs_module_text("LookAheadUnsupported"));
+		return false;
+	}
+	bool lookahead = lookahead_requested;
 
 	if (lookahead) {
-		rc_lookahead = use_profile_lookahead ? config->rcParams.lookaheadDepth : 8;
+		const int max_lookahead_depth = max(0, 31 - (int)enc->props.bf);
+		rc_lookahead = enc->uhq_tuning ? (int)config->rcParams.lookaheadDepth
+					       : (int)enc->props.lookahead_depth;
 
-		/* Due to the additional calculations required to handle lookahead,
-		 * get the user override here (if any). */
-		get_user_arg_int(enc, "lookaheadDepth", &rc_lookahead);
+		if (rc_lookahead < 1 || max_lookahead_depth < 1 ||
+		    rc_lookahead > max_lookahead_depth) {
+			if (enc->uhq_tuning) {
+				NV_FAIL(obs_module_text("UHQPresetInvalid"));
+				return false;
+			}
+			NV_FAIL(obs_module_text("LookAheadDepthInvalid"));
+			return false;
+		}
 	}
 
 	int buf_count = max(4, config->frameIntervalP * 2 * 2);
-	if (lookahead) {
+	if (lookahead)
 		buf_count = max(buf_count, config->frameIntervalP + rc_lookahead + EXTRA_BUFFERS);
-	}
 
 	buf_count = min(64, buf_count);
 	enc->buf_count = buf_count;
@@ -329,25 +383,73 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->output_delay = output_delay;
 
 	if (lookahead) {
-		const int lkd_bound = output_delay - config->frameIntervalP - 4;
-		if (lkd_bound >= 0) {
+		if (!enc->uhq_tuning) {
 			config->rcParams.enableLookahead = 1;
-			config->rcParams.lookaheadDepth = min(rc_lookahead, lkd_bound);
+			config->rcParams.lookaheadDepth = rc_lookahead;
+#ifdef NVENC_12_2_OR_LATER
+			if (enc->props.lookahead) {
+				const int requested_level = (int)enc->props.lookahead_level;
+				const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
+				if (requested_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
+				    requested_level > NV_ENC_LOOKAHEAD_LEVEL_3 || requested_level > max_level) {
+					NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
+					return false;
+				}
+				config->rcParams.lookaheadLevel = (NV_ENC_LOOKAHEAD_LEVEL)requested_level;
+			}
+#endif
 			config->rcParams.disableIadapt = 0;
 			config->rcParams.disableBadapt = 0;
 		} else {
-			lookahead = false;
+#ifdef NVENC_12_2_OR_LATER
+			const int preset_level = (int)config->rcParams.lookaheadLevel;
+			const int max_level = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL);
+			if (preset_level < NV_ENC_LOOKAHEAD_LEVEL_0 ||
+			    preset_level > NV_ENC_LOOKAHEAD_LEVEL_3 || preset_level > max_level) {
+				NV_FAIL(obs_module_text("LookAheadLevelUnsupported"));
+				return false;
+			}
+#else
+			NV_FAIL(obs_module_text("UHQPresetInvalid"));
+			return false;
+#endif
 		}
+	} else if (!enc->uhq_tuning) {
+		config->rcParams.enableLookahead = 0;
 	}
 
-	enc->config.rcParams.disableIadapt = enc->props.disable_scenecut;
+	if (enc->uhq_tuning) {
+		/* UHQ uses a fixed GOP structure with no adaptive I/B-frame decisions. */
+		config->rcParams.disableIadapt = 1;
+		config->rcParams.disableBadapt = 1;
+	} else {
+		config->rcParams.disableIadapt = enc->props.disable_scenecut;
+	}
 
-	/* psycho aq */
-
-	if (enc->props.adaptive_quantization) {
+	/* Spatial and Temporal AQ are alternatives, not simultaneous switches. */
+	config->rcParams.enableAQ = 0;
+	config->rcParams.enableTemporalAQ = 0;
+	switch (enc->props.aq_mode) {
+	case NVENC_AQ_DISABLED:
+		break;
+	case NVENC_AQ_SPATIAL:
+		if (enc->props.aq_strength < 1 || enc->props.aq_strength > 15) {
+			NV_FAIL(obs_module_text("AQStrengthInvalid"));
+			return false;
+		}
 		config->rcParams.enableAQ = 1;
-		config->rcParams.aqStrength = 8;
-		config->rcParams.enableTemporalAQ = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ);
+		config->rcParams.aqStrength = (uint32_t)enc->props.aq_strength;
+		break;
+	case NVENC_AQ_TEMPORAL:
+		if (!nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)) {
+			NV_FAIL(obs_module_text("TemporalAQUnsupported"));
+			return false;
+		}
+		config->rcParams.enableTemporalAQ = 1;
+		break;
+	default:
+		NV_FAIL(obs_module_text("AQModeInvalid"));
+		return false;
 	}
 
 	/* -------------------------- */
@@ -383,6 +485,34 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	config->rcParams.multiPass = nv_multipass;
 	config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
+#ifdef NVENC_12_1_OR_LATER
+	if (enc->codec != CODEC_H264) {
+		const NV_ENC_SPLIT_ENCODE_MODE split_mode = (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode;
+		switch (split_mode) {
+		case NV_ENC_SPLIT_AUTO_MODE:
+		case NV_ENC_SPLIT_AUTO_FORCED_MODE:
+		case NV_ENC_SPLIT_TWO_FORCED_MODE:
+		case NV_ENC_SPLIT_THREE_FORCED_MODE:
+		case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+		case NV_ENC_SPLIT_DISABLE_MODE:
+			break;
+		default:
+			NV_FAIL(obs_module_text("SplitEncodeInsufficientEngines"));
+			return false;
+		}
+
+		/* The SDK explicitly falls back to the available engine count for
+		 * forced strip modes. Only require a usable engine, not one per strip. */
+		if (split_mode != NV_ENC_SPLIT_AUTO_MODE && split_mode != NV_ENC_SPLIT_DISABLE_MODE) {
+			const int available_engines = nv_get_cap(enc, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+			if (available_engines < 1 || has_broken_split_encoding()) {
+				NV_FAIL(obs_module_text("SplitEncodeInsufficientEngines"));
+				return false;
+			}
+		}
+	}
+#endif
+
 	/* -------------------------- */
 	/* log settings	              */
 
@@ -409,10 +539,12 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\twidth:        %d\n", enc->cx);
 	dstr_catf(&log, "\theight:       %d\n", enc->cy);
 	dstr_catf(&log, "\tb-frames:     %ld\n", enc->props.bf);
-	dstr_catf(&log, "\tb-ref-mode:   %ld\n", enc->props.bframe_ref_mode);
-	dstr_catf(&log, "\tlookahead:    %s (%d frames)\n", lookahead ? "true" : "false",
-		  config->rcParams.lookaheadDepth);
-	dstr_catf(&log, "\taq:           %s\n", enc->props.adaptive_quantization ? "true" : "false");
+	dstr_catf(&log, "\tlookahead:    %s (%d frames, level %d)\n", lookahead ? "true" : "false",
+		  config->rcParams.lookaheadDepth,
+		  (int)config->rcParams.lookaheadLevel);
+	dstr_catf(&log, "\taq:           %s\n",
+		  enc->props.aq_mode == NVENC_AQ_SPATIAL ? "spatial" :
+		  (enc->props.aq_mode == NVENC_AQ_TEMPORAL ? "temporal" : "disabled"));
 
 	if (enc->props.split_encode) {
 		dstr_catf(&log, "\tsplit encode: %ld\n", enc->props.split_encode);
@@ -423,6 +555,107 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	info("settings:\n%s", log.array);
 	dstr_free(&log);
 
+	return true;
+}
+
+static bool validate_codec_options(struct nvenc_data *enc)
+{
+	NV_ENC_BFRAME_REF_MODE bframe_ref_mode;
+	NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level;
+	NV_ENC_CONFIG *config = &enc->config;
+
+	switch (enc->codec) {
+	case CODEC_H264:
+		bframe_ref_mode = enc->config.encodeCodecConfig.h264Config.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.h264Config.tfLevel;
+		break;
+	case CODEC_HEVC:
+		bframe_ref_mode = enc->config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.hevcConfig.tfLevel;
+		break;
+	case CODEC_AV1:
+		bframe_ref_mode = enc->config.encodeCodecConfig.av1Config.useBFramesAsRef;
+		temporal_filter_level = enc->config.encodeCodecConfig.av1Config.tfLevel;
+		break;
+	default:
+		return false;
+	}
+
+	if (bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED) {
+		if (bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_EACH &&
+		    bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_MIDDLE &&
+		    bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
+			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
+			return false;
+		}
+
+		const int supported_ref_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE);
+		if ((supported_ref_modes & (int)bframe_ref_mode) != (int)bframe_ref_mode) {
+			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
+			return false;
+		}
+		if (config->frameIntervalP <= 1) {
+			NV_FAIL(obs_module_text("BFrameRefRequiresBFrames"));
+			return false;
+		}
+	}
+
+	if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0) {
+		if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
+		    !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
+			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
+			return false;
+		}
+		if (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay) {
+			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
+			return false;
+		}
+	}
+
+	if (enc->uhq_tuning &&
+	    config->frameIntervalP - 1 > nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES)) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
+
+	if (enc->uhq_tuning &&
+	    (!config->rcParams.enableLookahead || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
+	     !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
+		NV_FAIL(obs_module_text("UHQPresetInvalid"));
+		return false;
+	}
+
+	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
+		const int frame_interval = config->frameIntervalP;
+		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
+		    (frame_interval & (frame_interval - 1)) != 0 || enc->params.enablePTD != 1 ||
+		    (config->rcParams.enableLookahead &&
+		     config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
+		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
+		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
+		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameSettingsConflict"));
+			return false;
+		}
+
+		/* The SDK requires both adaptive decisions disabled for this mode. */
+		if (config->rcParams.enableLookahead &&
+		    (!config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
+			warn("Disabling adaptive I/B-frame decisions for hierarchical B-frame references.");
+		}
+		config->rcParams.disableIadapt = 1;
+		config->rcParams.disableBadapt = 1;
+	}
+
+	enc->props.bframe_ref_mode = bframe_ref_mode;
+	enc->props.temporal_filter = temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+
+	info("final codec options:\n"
+	     "\tb-frame reference mode: %d\n"
+	     "\ttemporal filter: %s (level %d)",
+	     (int)bframe_ref_mode,
+	     enc->props.temporal_filter ? "enabled" : "disabled",
+	     (int)temporal_filter_level);
 	return true;
 }
 
@@ -452,7 +685,11 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	h264_config->sliceMode = 3;
 	h264_config->sliceModeData = 1;
 
-	h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	if (!enc->uhq_tuning) {
+		h264_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
+		h264_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
 	if (config->rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
@@ -524,6 +761,8 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
@@ -556,7 +795,11 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	hevc_config->sliceMode = 3;
 	hevc_config->sliceModeData = 1;
 
-	hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	if (!enc->uhq_tuning) {
+		hevc_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
+		hevc_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	/* Enable CBR padding */
 	if (config->rcParams.rateControlMode == NV_ENC_PARAMS_RC_CBR)
@@ -643,6 +886,8 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
@@ -665,7 +910,11 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 
 	av1_config->idrPeriod = config->gopLength;
 
-	av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	if (!enc->uhq_tuning) {
+		av1_config->useBFramesAsRef = (NV_ENC_BFRAME_REF_MODE)enc->props.bframe_ref_mode;
+	}
+	if (!enc->uhq_tuning && enc->props.temporal_filter)
+		av1_config->tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 
 	av1_config->colorRange = (voi->range == VIDEO_RANGE_FULL);
 
@@ -737,6 +986,8 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!validate_codec_options(enc))
+		return false;
 
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
@@ -944,9 +1195,12 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 	const bool force_tex = false;
 #endif
 
-	if (gpu_set && gpu >= devices) {
-		if (devices == 1) {
-			blog(LOG_WARNING, "[obs-nvenc] Nonzero GPU index when only one device is available, ignoring.");
+	if (gpu_set && (gpu < -1 || gpu >= devices)) {
+		if (gpu >= devices && devices == 1) {
+			blog(LOG_WARNING,
+			     "[obs-nvenc] Saved GPU index is invalid because only one NVENC device is available; using it instead.");
+			if (texture)
+				goto reroute;
 		} else {
 			struct dstr error_message;
 			char gpu_str[16];
@@ -962,11 +1216,11 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 			obs_encoder_set_last_error(encoder, error_message.array);
 			dstr_free(&error_message);
 
-			blog(LOG_ERROR, "[obs-nvenc] User has set invalid GPU index (%d >= %d)", gpu, devices);
+			blog(LOG_ERROR, "[obs-nvenc] User has set invalid GPU index (%d; valid range is -1..%d)", gpu, devices - 1);
 			return NULL;
 		}
 	} else if (gpu_set && gpu != -1 && texture && !force_tex) {
-		blog(LOG_INFO, "[obs-nvenc] different GPU selected by user, falling back to non-texture encoder");
+		blog(LOG_INFO, "[obs-nvenc] explicit GPU index selected, falling back to non-texture encoder");
 		goto reroute;
 	}
 
@@ -1054,8 +1308,12 @@ static void nvenc_destroy(void *data)
 	if (enc->encode_started) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		nv.nvEncEncodePicture(enc->session, &params);
-		get_encoded_packet(enc, true);
+		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT)
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+
+		if (!get_encoded_packet(enc, true))
+			error("Failed to retrieve pending NVENC output during encoder destruction.");
 	}
 
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
@@ -1068,8 +1326,11 @@ static void nvenc_destroy(void *data)
 #endif
 	cuda_free_surfaces(enc);
 
-	if (enc->session)
-		nv.nvEncDestroyEncoder(enc->session);
+	if (enc->session) {
+		NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder");
+		enc->session = NULL;
+	}
 
 #ifdef _WIN32
 	d3d11_free(enc);
@@ -1128,17 +1389,9 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 
 		/* ---------------- */
 
-		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
-		lock.outputBitstream = bs->ptr;
-		lock.doNotWait = false;
-
-		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
-			return false;
-		}
-
 		if (enc->first_packet) {
 			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
-			uint8_t buf[256];
+			uint8_t buf[NV_MAX_SEQ_HDR_LEN] = {0};
 			uint32_t size = 0;
 
 			payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
@@ -1146,10 +1399,29 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			payload.inBufferSize = sizeof(buf);
 			payload.outSPSPPSPayloadSize = &size;
 
-			nv.nvEncGetSequenceParams(s, &payload);
+			if (NV_FAILED(nv.nvEncGetSequenceParams(s, &payload)))
+				return false;
+
+			if (!size || size > sizeof(buf)) {
+				error("Invalid sequence header size returned by NVENC: %u (maximum %zu)", size,
+				      sizeof(buf));
+				return false;
+			}
+
 			enc->header = bmemdup(buf, size);
+			if (!enc->header)
+				return false;
+
 			enc->header_size = size;
 			enc->first_packet = false;
+		}
+
+		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
+		lock.outputBitstream = bs->ptr;
+		lock.doNotWait = false;
+
+		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
+			return false;
 		}
 
 		da_copy_array(enc->packet_data, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
@@ -1351,6 +1623,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		return false;
 	}
 
+	/* Track only frames accepted by NVENC; input setup can fail before this point. */
+	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	enc->encode_started = true;
 	enc->buffers_queued++;
 

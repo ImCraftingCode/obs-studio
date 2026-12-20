@@ -19,8 +19,9 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	CUdevice device;
 
 	int gpu = (int)obs_data_get_int(settings, "device");
-	/* Ignore invalid GPU indices */
-	if (gpu >= num_encoder_devices()) {
+	/* The UI index addresses NVENC-capable devices, not raw CUDA ordinals. */
+	if (gpu < -1 || gpu >= num_encoder_devices()) {
+		info("Ignoring invalid NVENC device index %d; using the first supported device.", gpu);
 		gpu = 0;
 	}
 #ifndef _WIN32
@@ -38,11 +39,18 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 		NV_FAIL("No CUDA devices found");
 		return false;
 	}
+
+	const int cuda_device_index = encoder_cuda_device_index(gpu);
+	if (cuda_device_index < 0 || cuda_device_index >= count) {
+		NV_FAIL("No CUDA device mapping found for NVENC device %d", gpu);
+		return false;
+	}
+
 #ifdef _WIN32
-	CU_FAILED(cu->cuDeviceGet(&device, gpu))
+	CU_FAILED(cu->cuDeviceGet(&device, cuda_device_index))
 #else
 	if (!texture || force_cuda_tex) {
-		CU_FAILED(cu->cuDeviceGet(&device, gpu))
+		CU_FAILED(cu->cuDeviceGet(&device, cuda_device_index))
 	} else {
 		unsigned int ctx_count = 0;
 		CUdevice devices[2];
@@ -93,8 +101,9 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 void cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (enc->cu_ctx) {
-		cu->cuCtxPopCurrent(NULL);
+		/* The context was popped after creation; do not pop another context from this thread. */
 		cu->cuCtxDestroy(enc->cu_ctx);
+		enc->cu_ctx = NULL;
 	}
 }
 
@@ -108,7 +117,7 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	desc.Width = enc->cx;
 	desc.Height = enc->cy;
 	desc.Depth = 0;
-	desc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
+	desc.Flags = CUDA_ARRAY3D_SURFACE_LDST | CUDA_ARRAY3D_VIDEO_ENCODE_DECODE;
 	desc.NumChannels = 1;
 
 	if (!enc->non_texture) {
@@ -151,6 +160,8 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 
 	if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &res))) {
+		cu->cuArrayDestroy(nvsurf->tex);
+		nvsurf->tex = NULL;
 		return false;
 	}
 
@@ -175,40 +186,52 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	da_reserve(enc->surfaces, enc->buf_count);
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
+	bool success = true;
 	for (uint32_t i = 0; i < enc->buf_count; i++) {
-		struct nv_cuda_surface buf;
+		struct nv_cuda_surface buf = {0};
 		if (!cuda_surface_init(enc, &buf)) {
-			return false;
+			success = false;
+			break;
 		}
 
 		da_push_back(enc->surfaces, &buf);
 	}
-	CU_FAILED(cu->cuCtxPopCurrent(NULL))
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
 
-	return true;
+	return success;
 }
 
 static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
+	if (nvsurf->mapped_res) {
+		nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
+		nvsurf->mapped_res = NULL;
+	}
+
 	if (nvsurf->res) {
-		if (nvsurf->mapped_res) {
-			nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
-		}
 		nv.nvEncUnregisterResource(enc->session, nvsurf->res);
+		nvsurf->res = NULL;
+	}
+
+	if (nvsurf->tex) {
 		cu->cuArrayDestroy(nvsurf->tex);
+		nvsurf->tex = NULL;
 	}
 }
 
 void cuda_free_surfaces(struct nvenc_data *enc)
 {
-	if (!enc->cu_ctx)
+	if (!enc->cu_ctx || !enc->surfaces.num)
 		return;
 
-	cu->cuCtxPushCurrent(enc->cu_ctx);
-	for (size_t i = 0; i < enc->surfaces.num; i++) {
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return;
+
+	for (size_t i = 0; i < enc->surfaces.num; i++)
 		cuda_surface_free(enc, &enc->surfaces.array[i]);
-	}
-	cu->cuCtxPopCurrent(NULL);
+
+	cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -217,6 +240,7 @@ void cuda_free_surfaces(struct nvenc_data *enc)
 static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surf)
 {
 	bool success = true;
+	bool host_registered[3] = {false};
 	size_t height = enc->cy;
 	size_t width = enc->cx;
 	CUDA_MEMCPY2D m = {0};
@@ -234,62 +258,71 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 		 * rather than CUDA doing an internal copy to page-locked
 		 * memory before actually DMA-ing to the GPU. */
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
+		host_registered[1] = true;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
 		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
+		host_registered[1] = true;
 
 		// P010 lines are double the size (16 bit per pixel)
 		m.WidthInBytes *= 2;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
 		m.Height /= 2;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else { // I444
 		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
+		host_registered[0] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height, 0))
+		host_registered[1] = true;
 		CU_CHECK(cu->cuMemHostRegister(frame->data[2], frame->linesize[2] * height, 0))
+		host_registered[2] = true;
 
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[1];
 		m.srcHost = frame->data[1];
 		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 
 		m.srcPitch = frame->linesize[2];
 		m.srcHost = frame->data[2];
 		m.dstY += height;
-		CU_FAILED(cu->cuMemcpy2D(&m))
+		CU_CHECK(cu->cuMemcpy2D(&m))
 	}
 
 unmap:
-	if (frame->data[0])
-		cu->cuMemHostUnregister(frame->data[0]);
-	if (frame->data[1])
-		cu->cuMemHostUnregister(frame->data[1]);
-	if (frame->data[2])
-		cu->cuMemHostUnregister(frame->data[2]);
+	for (size_t i = 0; i < 3; i++) {
+		if (host_registered[i] &&
+		    !cuda_error_check(enc, cu->cuMemHostUnregister(frame->data[i]), __FUNCTION__,
+				      "cuMemHostUnregister")) {
+			success = false;
+		}
+	}
 
-	CU_FAILED(cu->cuCtxPopCurrent(NULL))
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
 
 	return success;
 }
@@ -302,8 +335,6 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 
 	bs = &enc->bitstreams.array[enc->next_bitstream];
 	surf = &enc->surfaces.array[enc->next_bitstream];
-
-	deque_push_back(&enc->dts_list, &frame->pts, sizeof(frame->pts));
 
 	/* ------------------------------------ */
 	/* copy to CUDA surface                 */

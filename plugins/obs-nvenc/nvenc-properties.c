@@ -1,5 +1,186 @@
 #include "nvenc-internal.h"
 
+#include <errno.h>
+#include <stdlib.h>
+
+#include <util/dstr.h>
+
+static bool parse_legacy_option_int(const struct obs_option *option, int64_t *value)
+{
+	if (!option->value)
+		return false;
+
+	char *end = NULL;
+	errno = 0;
+	long long parsed = strtoll(option->value, &end, 10);
+	if (errno || end == option->value || *end != '\0')
+		return false;
+
+	*value = (int64_t)parsed;
+	return true;
+}
+
+static bool is_legacy_migrated_option(const char *name)
+{
+	static const char *const names[] = {
+		"frameIntervalP", "enableLookahead", "lookaheadDepth", "lookaheadLevel",
+		"enableAQ", "enableTemporalAQ", "aqStrength", "useBFramesAsRef", "tfLevel",
+	};
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (strcmp(name, names[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void migrate_legacy_int_setting(obs_data_t *settings, const char *name, int64_t *destination,
+				       int64_t value)
+{
+	obs_data_set_int(settings, name, value);
+	*destination = value;
+}
+
+static void migrate_legacy_bool_setting(obs_data_t *settings, const char *name, bool *destination, bool value)
+{
+	obs_data_set_bool(settings, name, value);
+	*destination = value;
+}
+
+static void migrate_legacy_nvenc_options(struct nvenc_properties *props, obs_data_t *settings)
+{
+	bool legacy_enable_aq_seen = false;
+	bool legacy_enable_temporal_aq_seen = false;
+	bool legacy_enable_aq = false;
+	bool legacy_enable_temporal_aq = false;
+	const bool legacy_adaptive_quantization =
+		obs_data_has_user_value(settings, "adaptive_quantization") &&
+		obs_data_get_bool(settings, "adaptive_quantization");
+
+	for (size_t idx = 0; idx < props->opts.count; idx++) {
+		const struct obs_option *option = &props->opts.options[idx];
+		int64_t value;
+
+		if (!parse_legacy_option_int(option, &value)) {
+			if (is_legacy_migrated_option(option->name))
+				blog(LOG_WARNING, "[obs-nvenc] Could not migrate legacy option \"%s=%s\"; ignoring it.",
+				     option->name, option->value ? option->value : "");
+			continue;
+		}
+
+		if (strcmp(option->name, "frameIntervalP") == 0) {
+			if (value < 0 || value > 32) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy frameIntervalP=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "frame_interval_p_override",
+						   &props->frame_interval_p_override, value);
+		} else if (strcmp(option->name, "enableLookahead") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableLookahead=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_bool_setting(settings, "lookahead", &props->lookahead, value != 0);
+		} else if (strcmp(option->name, "lookaheadDepth") == 0) {
+			if (value < 1 || value > 31) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy lookaheadDepth=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "lookahead_depth", &props->lookahead_depth, value);
+		} else if (strcmp(option->name, "lookaheadLevel") == 0) {
+			if (value < NV_ENC_LOOKAHEAD_LEVEL_0 || value > NV_ENC_LOOKAHEAD_LEVEL_3) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy lookaheadLevel=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "lookahead_level", &props->lookahead_level, value);
+		} else if (strcmp(option->name, "aqStrength") == 0) {
+			if (value < 1 || value > 15) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring out-of-range legacy aqStrength=%lld.",
+				     (long long)value);
+				continue;
+			}
+			migrate_legacy_int_setting(settings, "aq_strength", &props->aq_strength, value);
+		} else if (strcmp(option->name, "enableAQ") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableAQ=%lld.", (long long)value);
+				continue;
+			}
+			legacy_enable_aq_seen = true;
+			legacy_enable_aq = value != 0;
+		} else if (strcmp(option->name, "enableTemporalAQ") == 0) {
+			if (value != 0 && value != 1) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring invalid legacy enableTemporalAQ=%lld.",
+				     (long long)value);
+				continue;
+			}
+			legacy_enable_temporal_aq_seen = true;
+			legacy_enable_temporal_aq = value != 0;
+		} else if (strcmp(option->name, "useBFramesAsRef") == 0) {
+			migrate_legacy_int_setting(settings, "bframe_ref_mode", &props->bframe_ref_mode, value);
+		} else if (strcmp(option->name, "tfLevel") == 0) {
+			if (value != NV_ENC_TEMPORAL_FILTER_LEVEL_0 && value != NV_ENC_TEMPORAL_FILTER_LEVEL_4) {
+				blog(LOG_WARNING, "[obs-nvenc] Ignoring unsupported legacy tfLevel=%lld.", (long long)value);
+				continue;
+			}
+			migrate_legacy_bool_setting(settings, "temporal_filter", &props->temporal_filter,
+						    value == NV_ENC_TEMPORAL_FILTER_LEVEL_4);
+		}
+	}
+
+	const bool legacy_aq_option_seen = legacy_enable_aq_seen || legacy_enable_temporal_aq_seen;
+	const bool spatial_aq = legacy_enable_aq_seen ? legacy_enable_aq : legacy_adaptive_quantization;
+	const bool temporal_aq = legacy_enable_temporal_aq_seen && legacy_enable_temporal_aq;
+	if (legacy_aq_option_seen) {
+		const enum nvenc_aq_mode mode =
+			spatial_aq ? NVENC_AQ_SPATIAL : (temporal_aq ? NVENC_AQ_TEMPORAL : NVENC_AQ_DISABLED);
+		migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, mode);
+		if (spatial_aq && temporal_aq)
+			blog(LOG_WARNING, "[obs-nvenc] Legacy profile enabled both Spatial and Temporal AQ; preserving Spatial AQ.");
+	} else if (!obs_data_has_user_value(settings, "aq_mode") && legacy_adaptive_quantization) {
+		migrate_legacy_int_setting(settings, "aq_mode", &props->aq_mode, NVENC_AQ_SPATIAL);
+	}
+}
+
+static void remove_migrated_legacy_options(struct nvenc_properties *props, obs_data_t *settings)
+{
+	bool removed = false;
+	bool first = true;
+	struct dstr remaining = {0};
+
+	for (size_t idx = 0; idx < props->opts.count; idx++) {
+		const struct obs_option *option = &props->opts.options[idx];
+		if (is_legacy_migrated_option(option->name)) {
+			removed = true;
+			continue;
+		}
+
+		if (!first)
+			dstr_cat(&remaining, " ");
+		dstr_catf(&remaining, "%s=%s", option->name, option->value);
+		first = false;
+	}
+
+	/* Preserve tokens the legacy parser did not recognise. */
+	for (size_t idx = 0; idx < props->opts.ignored_word_count; idx++) {
+		if (!first)
+			dstr_cat(&remaining, " ");
+		dstr_cat(&remaining, props->opts.ignored_words[idx]);
+		first = false;
+	}
+
+	if (removed) {
+		obs_free_options(props->opts);
+		obs_data_set_string(settings, "opts", remaining.array ? remaining.array : "");
+		props->opts_str = obs_data_get_string(settings, "opts");
+		props->opts = obs_parse_options(props->opts_str);
+	}
+	dstr_free(&remaining);
+}
+
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 {
 	props->bitrate = obs_data_get_int(settings, "bitrate");
@@ -8,9 +189,14 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->cqp = obs_data_get_int(settings, "cqp");
 	props->device = obs_data_get_int(settings, "device");
 	props->bf = obs_data_get_int(settings, "bf");
+	props->frame_interval_p_override = obs_data_get_int(settings, "frame_interval_p_override");
 	props->bframe_ref_mode = obs_data_get_int(settings, "bframe_ref_mode");
 	props->split_encode = obs_data_get_int(settings, "split_encode");
 	props->target_quality = obs_data_get_int(settings, "target_quality");
+	props->lookahead_depth = obs_data_get_int(settings, "lookahead_depth");
+	props->lookahead_level = obs_data_get_int(settings, "lookahead_level");
+	props->aq_mode = obs_data_get_int(settings, "aq_mode");
+	props->aq_strength = obs_data_get_int(settings, "aq_strength");
 
 	props->rate_control = obs_data_get_string(settings, "rate_control");
 	props->preset = obs_data_get_string(settings, "preset");
@@ -18,8 +204,8 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 	props->tune = obs_data_get_string(settings, "tune");
 	props->multipass = obs_data_get_string(settings, "multipass");
 
-	props->adaptive_quantization = obs_data_get_bool(settings, "adaptive_quantization");
 	props->lookahead = obs_data_get_bool(settings, "lookahead");
+	props->temporal_filter = obs_data_get_bool(settings, "temporal_filter");
 	props->disable_scenecut = obs_data_get_bool(settings, "disable_scenecut");
 	props->repeat_headers = obs_data_get_bool(settings, "repeat_headers");
 	props->force_cuda_tex = obs_data_get_bool(settings, "force_cuda_tex");
@@ -28,12 +214,14 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 		props->opts_str = obs_data_get_string(settings, "opts");
 		props->opts = obs_parse_options(props->opts_str);
 	}
+	migrate_legacy_nvenc_options(props, settings);
+	if (obs_data_has_user_value(settings, "opts"))
+		remove_migrated_legacy_options(props, settings);
 
 	/* Retain settings object until destroyed since we use its strings. */
 	obs_data_addref(settings);
 	props->data = settings;
 }
-
 static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 {
 	struct encoder_caps *caps = get_encoder_caps(codec);
@@ -41,19 +229,34 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate", 10000);
 	obs_data_set_default_int(settings, "max_bitrate", 10000);
 	obs_data_set_default_int(settings, "target_quality", 20);
-	obs_data_set_default_int(settings, "keyint_sec", 0);
+	obs_data_set_default_int(settings, "keyint_sec", 2);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_int(settings, "device", -1);
-	obs_data_set_default_int(settings, "bf", caps->bframes > 0 ? 2 : 0);
+	const int default_bframes = caps->bframes > 1 ? 2 : caps->bframes;
+	obs_data_set_default_int(settings, "bf", default_bframes);
+	obs_data_set_default_int(settings, "frame_interval_p_override", -1);
+
+	/* Keep optional quality/performance features opt-in. */
+	obs_data_set_default_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
+	obs_data_set_default_int(settings, "lookahead_depth", 31 - default_bframes);
+	const int default_lookahead_level =
+		caps->lookahead_level < NV_ENC_LOOKAHEAD_LEVEL_0 ? NV_ENC_LOOKAHEAD_LEVEL_0 :
+		caps->lookahead_level > NV_ENC_LOOKAHEAD_LEVEL_3 ? NV_ENC_LOOKAHEAD_LEVEL_3 : caps->lookahead_level;
+	obs_data_set_default_int(settings, "lookahead_level", default_lookahead_level);
+	obs_data_set_default_int(settings, "aq_mode", NVENC_AQ_DISABLED);
+	obs_data_set_default_int(settings, "aq_strength", 8);
+	obs_data_set_default_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
 
 	obs_data_set_default_string(settings, "rate_control", "cbr");
 	obs_data_set_default_string(settings, "preset", "p5");
-	obs_data_set_default_string(settings, "multipass", "qres");
+	obs_data_set_default_string(settings, "multipass", "disabled");
 	obs_data_set_default_string(settings, "tune", "hq");
 	obs_data_set_default_string(settings, "profile", codec != CODEC_H264 ? "main" : "high");
 
-	obs_data_set_default_bool(settings, "adaptive_quantization", true);
-	obs_data_set_default_bool(settings, "lookahead", caps->lookahead);
+	/* Preserve the legacy key for saved profiles, but do not enable it by default. */
+	obs_data_set_default_bool(settings, "adaptive_quantization", false);
+	obs_data_set_default_bool(settings, "lookahead", false);
+	obs_data_set_default_bool(settings, "temporal_filter", false);
 
 	/* Hidden options */
 	obs_data_set_default_bool(settings, "repeat_headers", false);
@@ -78,6 +281,82 @@ void av1_nvenc_defaults(obs_data_t *settings)
 	nvenc_defaults_base(CODEC_AV1, settings);
 }
 
+static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings);
+
+static bool lookahead_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const bool visible = obs_data_get_bool(settings, "lookahead") &&
+			     strcmp(obs_data_get_string(settings, "rate_control"), "lossless") != 0;
+	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
+	obs_property_t *level = obs_properties_get(ppts, "lookahead_level");
+	if (depth)
+		obs_property_set_visible(depth, visible);
+	if (level)
+		obs_property_set_visible(level, visible);
+
+	/* Recalculate the legal depth when look-ahead is enabled or disabled. */
+	bframes_modified(ppts, NULL, settings);
+	return true;
+}
+
+static bool aq_mode_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const bool visible = obs_data_get_int(settings, "aq_mode") == NVENC_AQ_SPATIAL &&
+			     strcmp(obs_data_get_string(settings, "rate_control"), "lossless") != 0;
+	obs_property_set_visible(obs_properties_get(ppts, "aq_strength"), visible);
+	return true;
+}
+
+static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	/* A direct B-frame edit supersedes the migrated legacy GOP pattern.
+	 * A NULL property means this callback came from lookahead_modified(). */
+	if (p)
+		obs_data_set_int(settings, "frame_interval_p_override", -1);
+
+	const int bframes = (int)obs_data_get_int(settings, "bf");
+	const int depth_limit = 31 - bframes;
+	const int max_lookahead_depth = depth_limit > 0 ? depth_limit : 0;
+	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
+	if (depth) {
+		obs_property_int_set_limits(depth, max_lookahead_depth > 0 ? 1 : 0, max_lookahead_depth, 1);
+
+		/* Keep the displayed value within the limit after the B-frame count changes. */
+		const int current_depth = (int)obs_data_get_int(settings, "lookahead_depth");
+		if (max_lookahead_depth > 0 && current_depth > max_lookahead_depth)
+			obs_data_set_int(settings, "lookahead_depth", max_lookahead_depth);
+	}
+	return true;
+}
+
+static bool tuning_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+
+	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	static const char *const preset_managed_properties[] = {
+		"bf",
+		"bframe_ref_mode",
+		"lookahead",
+		"lookahead_depth",
+		"lookahead_level",
+		"temporal_filter",
+	};
+
+	for (size_t i = 0; i < sizeof(preset_managed_properties) / sizeof(preset_managed_properties[0]); i++) {
+		obs_property_t *property = obs_properties_get(ppts, preset_managed_properties[i]);
+		if (property)
+			obs_property_set_enabled(property, !uhq);
+	}
+
+	return true;
+}
+
 static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
@@ -98,8 +377,24 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	obs_property_set_visible(p, !lossless);
 	p = obs_properties_get(ppts, "tune");
 	obs_property_set_visible(p, !lossless);
-	p = obs_properties_get(ppts, "adaptive_quantization");
+	p = obs_properties_get(ppts, "multipass");
+	if (p)
+		obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "bframe_ref_mode");
+	if (p)
+		obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "aq_mode");
 	obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "lookahead");
+	if (p)
+		obs_property_set_visible(p, !lossless);
+	p = obs_properties_get(ppts, "temporal_filter");
+	if (p)
+		obs_property_set_visible(p, !lossless);
+
+	lookahead_modified(ppts, NULL, settings);
+	aq_mode_modified(ppts, NULL, settings);
+	tuning_modified(ppts, NULL, settings);
 
 	return true;
 }
@@ -155,11 +450,13 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 
 	p = obs_properties_add_list(props, "tune", obs_module_text("Tuning"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
+	obs_property_set_modified_callback(p, tuning_modified);
 
 #define add_tune(val) obs_property_list_add_string(p, obs_module_text("Tuning." val), val)
-	/* The UHQ tune is only supported on Turing or later. */
-	if (caps->uhq)
+	/* UHQ tuning is supported only for HEVC and AV1 on Turing or later. */
+	if (caps->uhq && (codec == CODEC_HEVC || codec == CODEC_AV1))
 		add_tune("uhq");
+	obs_property_set_long_description(p, obs_module_text("Tuning.ToolTip"));
 
 	add_tune("hq");
 	add_tune("ll");
@@ -168,6 +465,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 
 	p = obs_properties_add_list(props, "multipass", obs_module_text("Multipass"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(p, obs_module_text("Multipass.ToolTip"));
 
 #define add_multipass(val) obs_property_list_add_string(p, obs_module_text("Multipass." val), val)
 	add_multipass("disabled");
@@ -196,18 +494,58 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	}
 #undef add_profile
 
-	p = obs_properties_add_bool(props, "lookahead", obs_module_text("LookAhead"));
-	obs_property_set_long_description(p, obs_module_text("LookAhead.ToolTip"));
+	if (caps->lookahead) {
+		p = obs_properties_add_bool(props, "lookahead", obs_module_text("LookAhead"));
+		obs_property_set_long_description(p, obs_module_text("LookAhead.ToolTip"));
+		obs_property_set_modified_callback(p, lookahead_modified);
 
-	p = obs_properties_add_bool(props, "adaptive_quantization", obs_module_text("AdaptiveQuantization"));
-	obs_property_set_long_description(p, obs_module_text("AdaptiveQuantization.ToolTip"));
+		p = obs_properties_add_int(props, "lookahead_depth", obs_module_text("LookAheadDepth"), 1,
+					   31, 1);
+		obs_property_int_set_suffix(p, " frames");
+		obs_property_set_visible(p, false);
+		obs_property_set_long_description(p, obs_module_text("LookAheadDepth.ToolTip"));
+
+		p = obs_properties_add_list(props, "lookahead_level", obs_module_text("LookAheadLevel"),
+					    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		obs_property_list_add_int(p, obs_module_text("LookAheadLevel.0"), NV_ENC_LOOKAHEAD_LEVEL_0);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_1)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.1"), NV_ENC_LOOKAHEAD_LEVEL_1);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_2)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.2"), NV_ENC_LOOKAHEAD_LEVEL_2);
+		if (caps->lookahead_level >= NV_ENC_LOOKAHEAD_LEVEL_3)
+			obs_property_list_add_int(p, obs_module_text("LookAheadLevel.3"), NV_ENC_LOOKAHEAD_LEVEL_3);
+		obs_property_set_visible(p, false);
+		obs_property_set_long_description(p, obs_module_text("LookAheadLevel.ToolTip"));
+	}
+
+	p = obs_properties_add_list(props, "aq_mode", obs_module_text("AQMode"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p, obs_module_text("AQMode.Disabled"), NVENC_AQ_DISABLED);
+	obs_property_list_add_int(p, obs_module_text("AQMode.Spatial"), NVENC_AQ_SPATIAL);
+	if (caps->temporal_aq)
+		obs_property_list_add_int(p, obs_module_text("AQMode.Temporal"), NVENC_AQ_TEMPORAL);
+	obs_property_set_long_description(p, obs_module_text("AQMode.ToolTip"));
+	obs_property_set_modified_callback(p, aq_mode_modified);
+
+	p = obs_properties_add_int(props, "aq_strength", obs_module_text("AQStrength"), 1, 15, 1);
+	obs_property_int_set_suffix(p, " / 15");
+	obs_property_set_long_description(p, obs_module_text("AQStrength.ToolTip"));
+	obs_property_set_visible(p, false);
+
+	if (caps->temporal_filter) {
+		p = obs_properties_add_bool(props, "temporal_filter", obs_module_text("TemporalFilter"));
+		obs_property_set_long_description(p, obs_module_text("TemporalFilter.ToolTip"));
+	}
 
 	if (num_encoder_devices() > 1) {
-		obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices(), 1);
+		p = obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices() - 1, 1);
+		obs_property_set_long_description(p, obs_module_text("GPU.ToolTip"));
 	}
 
 	if (caps->bframes > 0) {
-		obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
+		p = obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
+		obs_property_set_long_description(p, obs_module_text("BFrames.ToolTip"));
+		obs_property_set_modified_callback(p, bframes_modified);
 	}
 
 	/* H.264 supports this, but seems to cause issues with some decoders,
@@ -219,14 +557,21 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 		obs_property_list_add_int(p, obs_module_text("BframeRefMode.Disabled"),
 					  NV_ENC_BFRAME_REF_MODE_DISABLED);
 
-		if (caps->bref_modes & 1) {
+		if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH) {
 			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Each"),
 						  NV_ENC_BFRAME_REF_MODE_EACH);
 		}
-		if (caps->bref_modes & 2) {
+		if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE) {
 			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Middle"),
 						  NV_ENC_BFRAME_REF_MODE_MIDDLE);
 		}
+#ifdef NVENC_13_1_OR_LATER
+		if (codec == CODEC_AV1 && (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL)) {
+			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Hierarchical"),
+						  NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
+		}
+#endif
+		obs_property_set_long_description(p, obs_module_text("BframeRefMode.ToolTip"));
 	}
 
 #ifdef NVENC_12_1_OR_LATER
@@ -237,6 +582,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	    (codec == CODEC_HEVC || codec == CODEC_AV1)) {
 		p = obs_properties_add_list(props, "split_encode", obs_module_text("SplitEncode"), OBS_COMBO_TYPE_LIST,
 					    OBS_COMBO_FORMAT_INT);
+		obs_property_set_long_description(p, obs_module_text("SplitEncode.ToolTip"));
 
 		obs_property_list_add_int(p, obs_module_text("SplitEncode.Auto"), NV_ENC_SPLIT_AUTO_MODE);
 		obs_property_list_add_int(p, obs_module_text("SplitEncode.Disabled"), NV_ENC_SPLIT_DISABLE_MODE);

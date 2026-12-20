@@ -22,6 +22,10 @@ static NvencFunctions *nvenc = nullptr;
 NV_ENCODE_API_FUNCTION_LIST nv = {NV_ENCODE_API_FUNCTION_LIST_VER};
 static constexpr uint32_t NVENC_CONFIGURED_VERSION = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
 
+#if NVENCAPI_MAJOR_VERSION > 13 || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION >= 1)
+#define NVENC_13_1_OR_LATER
+#endif
+
 /* NVML stuff */
 #define NVML_SUCCESS 0
 #define NVML_DEVICE_UUID_V2_BUFFER_SIZE 96
@@ -52,19 +56,20 @@ typedef nvmlReturn_t (*NVML_GET_ENCODER_SESSIONS)(nvmlDevice_t, unsigned *, void
 typedef nvmlReturn_t (*NVML_GET_ENCODER_CAPACITY)(nvmlDevice_t, nvmlEncoderType, unsigned *);
 typedef nvmlReturn_t (*NVML_GET_ENCODER_UTILISATION)(nvmlDevice_t, unsigned *, unsigned *);
 
-/* Only Kepler is defined in NVIDIA's documentation, but it's also the main one we care about. */
+/* Values from NVML's public nvmlDeviceArchitecture_t definitions. */
 constexpr uint32_t NVML_DEVICE_ARCH_KEPLER = 2;
 
 const unordered_map<uint32_t, const string_view> arch_to_name = {
 	{NVML_DEVICE_ARCH_KEPLER, "Kepler"},
-	{3, "Kepler"},
-	{4, "Maxwell"},
+	{3, "Maxwell"},
+	{4, "Pascal"},
 	{5, "Volta"},
 	{6, "Turing"},
 	{7, "Ampere"},
 	{8, "Ada"},
 	{9, "Hopper"},
 	{10, "Blackwell"},
+	{13, "Rubin"},
 };
 
 /* List of capabilities to be queried per codec */
@@ -80,7 +85,7 @@ static const vector<pair<NV_ENC_CAPS, string>> capabilities = {
 	{NV_ENC_CAPS_SUPPORT_YUV444_ENCODE, "yuv_444"},
 	{NV_ENC_CAPS_WIDTH_MAX, "max_width"},
 	{NV_ENC_CAPS_HEIGHT_MAX, "max_height"},
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 	/* SDK 12.2+ features */
 	{NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER, "temporal_filter"},
 	{NV_ENC_CAPS_SUPPORT_LOOKAHEAD_LEVEL, "lookahead_level"},
@@ -205,11 +210,15 @@ private:
 };
 
 struct CUDACtx {
-	CUcontext ctx;
+	CUcontext ctx = nullptr;
 
 	CUDACtx() = default;
 
-	~CUDACtx() { cu->cuCtxDestroy(ctx); }
+	~CUDACtx()
+	{
+		if (ctx && cu)
+			cu->cuCtxDestroy(ctx);
+	}
 
 	bool Init(int adapter_idx)
 	{
@@ -218,7 +227,12 @@ struct CUDACtx {
 			return false;
 		}
 
-		return cu->cuCtxCreate(&ctx, 0, dev) == CUDA_SUCCESS;
+		CUcontext created_ctx = nullptr;
+		if (cu->cuCtxCreate(&created_ctx, 0, dev) != CUDA_SUCCESS)
+			return false;
+
+		ctx = created_ctx;
+		return true;
 	}
 
 	string GetPCIBusId()
@@ -255,7 +269,11 @@ struct NVSession {
 
 	NVSession() = default;
 
-	~NVSession() { nv.nvEncDestroyEncoder(ptr); }
+	~NVSession()
+	{
+		if (ptr && nv.nvEncDestroyEncoder)
+			nv.nvEncDestroyEncoder(ptr);
+	}
 
 	NVENCSTATUS OpenSession(const CUDACtx &ctx)
 	{
@@ -265,7 +283,12 @@ struct NVSession {
 		params.device = ctx.ctx;
 		params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
 
-		return nv.nvEncOpenEncodeSessionEx(&params, &ptr);
+		void *created_session = nullptr;
+		const NVENCSTATUS status = nv.nvEncOpenEncodeSessionEx(&params, &created_session);
+		if (status == NV_ENC_SUCCESS)
+			ptr = created_session;
+
+		return status;
 	}
 };
 
@@ -335,7 +358,8 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 	}
 
 	auto res = nvSession.OpenSession(cudaCtx);
-	session_limit = session_limit || res == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY;
+	session_limit = session_limit || res == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY ||
+			res == NV_ENC_ERR_OUT_OF_MEMORY;
 	if (res != NV_ENC_SUCCESS) {
 		return false;
 	}
@@ -376,10 +400,15 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 
 			device_info.caps[codec_name][name] = v;
-			caps[codec_name][name] = std::max(v, caps[codec_name][name]);
+			if (cap == NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) {
+				/* This capability is a bitmask: preserve each supported mode across GPUs. */
+				caps[codec_name][name] |= v;
+			} else {
+				caps[codec_name][name] = std::max(v, caps[codec_name][name]);
+			}
 		}
 
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 		/* Explicitly check if UHQ tuning is supported since temporal filtering query is true for all codecs. */
 		NV_ENC_PRESET_CONFIG preset_config = {};
 		preset_config.version = NV_ENC_PRESET_CONFIG_VER;
@@ -389,7 +418,70 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 								  NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY,
 								  &preset_config);
 
-		device_info.caps[codec_name]["uhq"] = res == NV_ENC_SUCCESS ? 1 : 0;
+		bool uhq_supported = res == NV_ENC_SUCCESS && codec_name != "h264";
+		if (uhq_supported) {
+			const NV_ENC_CONFIG &config = preset_config.presetCfg;
+			NV_ENC_BFRAME_REF_MODE bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
+			NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+
+			if (codec_name == "h264") {
+				bframe_ref_mode = config.encodeCodecConfig.h264Config.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.h264Config.tfLevel;
+			} else if (codec_name == "hevc") {
+				bframe_ref_mode = config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.hevcConfig.tfLevel;
+			} else if (codec_name == "av1") {
+				bframe_ref_mode = config.encodeCodecConfig.av1Config.useBFramesAsRef;
+				temporal_filter_level = config.encodeCodecConfig.av1Config.tfLevel;
+			} else {
+				uhq_supported = false;
+			}
+
+			const int preset_bframes = config.frameIntervalP - 1;
+			bool preset_bframe_ref_valid = false;
+			switch (bframe_ref_mode) {
+			case NV_ENC_BFRAME_REF_MODE_DISABLED:
+				preset_bframe_ref_valid = true;
+				break;
+			case NV_ENC_BFRAME_REF_MODE_EACH:
+			case NV_ENC_BFRAME_REF_MODE_MIDDLE:
+				preset_bframe_ref_valid =
+					(device_info.caps[codec_name]["bref"] & (int)bframe_ref_mode) != 0;
+				break;
+#ifdef NVENC_13_1_OR_LATER
+			case NV_ENC_BFRAME_REF_MODE_HIERARCHICAL:
+				if (codec_name == "av1") {
+					const int frame_interval = config.frameIntervalP;
+					const bool power_of_two_interval =
+						frame_interval >= 2 && frame_interval <= 32 &&
+						(frame_interval & (frame_interval - 1)) == 0;
+					const bool lookahead_compatible = !config.rcParams.enableLookahead ||
+						config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
+					preset_bframe_ref_valid =
+						(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
+						power_of_two_interval && lookahead_compatible &&
+						config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
+				}
+				break;
+#endif
+			default:
+				break;
+			}
+			uhq_supported = uhq_supported && config.frameIntervalP >= 5 &&
+				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
+				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
+				       config.rcParams.lookaheadDepth <= 31 - preset_bframes &&
+				       config.rcParams.lookaheadLevel >= NV_ENC_LOOKAHEAD_LEVEL_0 &&
+				       config.rcParams.lookaheadLevel <= NV_ENC_LOOKAHEAD_LEVEL_3 &&
+				       config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
+				       device_info.caps[codec_name]["lookahead"] &&
+				       config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
+				       !config.rcParams.zeroReorderDelay && preset_bframe_ref_valid &&
+				       device_info.caps[codec_name]["temporal_filter"] &&
+				       temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+		}
+
+		device_info.caps[codec_name]["uhq"] = uhq_supported ? 1 : 0;
 		caps[codec_name]["uhq"] = std::max(device_info.caps[codec_name]["uhq"], caps[codec_name]["uhq"]);
 #endif
 	}
@@ -397,7 +489,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 	return true;
 }
 
-bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
+bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos, vector<int> &encoder_device_indices)
 {
 	/* NVENC API init */
 	if (!init_nvenc()) {
@@ -458,11 +550,14 @@ bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
 	device_infos.resize(cuda_devices);
 	for (int idx = 0; idx < cuda_devices; idx++) {
 		if (get_adapter_caps(idx, caps, device_infos[idx], nvml, session_limit)) {
+			encoder_device_indices.push_back(idx);
 			nvenc_devices++;
 		}
 	}
 
-	if (session_limit) {
+	/* A session-limit failure on one adapter must not disable NVENC on
+	 * another adapter which successfully opened an encode session. */
+	if (!nvenc_devices && session_limit) {
 		printf("reason=session_limit\n");
 		return false;
 	}
@@ -473,6 +568,9 @@ bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos)
 	}
 
 	printf("nvenc_devices=%d\n", nvenc_devices);
+	for (size_t idx = 0; idx < encoder_device_indices.size(); idx++) {
+		printf("nvenc_device_%zu_cuda_index=%d\n", idx, encoder_device_indices[idx]);
+	}
 	if (!nvenc_devices) {
 		printf("reason=no_supported_devices\n");
 		return false;
@@ -501,6 +599,7 @@ int check_thread()
 	int ret = 0;
 	codec_caps_map caps;
 	vector<device_info> device_infos;
+	vector<int> encoder_device_indices;
 
 	caps["h264"]["codec_supported"] = 0;
 	caps["hevc"]["codec_supported"] = 0;
@@ -508,7 +607,7 @@ int check_thread()
 
 	printf("[general]\n");
 
-	if (nvenc_checks(caps, device_infos)) {
+	if (nvenc_checks(caps, device_infos, encoder_device_indices)) {
 		printf("nvenc_supported=true\n");
 	} else {
 		printf("nvenc_supported=false\n");

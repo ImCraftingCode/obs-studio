@@ -10,6 +10,9 @@ typedef CUresult CUDAAPI tcuMemHostUnregister(void *p);
 
 #define CUDA_ERROR_INVALID_GRAPHICS_CONTEXT 219
 #define CUDA_ARRAY3D_SURFACE_LDST 0x02
+#ifndef CUDA_ARRAY3D_VIDEO_ENCODE_DECODE
+#define CUDA_ARRAY3D_VIDEO_ENCODE_DECODE 0x100
+#endif
 
 typedef struct CudaFunctions {
 	tcuInit *cuInit;

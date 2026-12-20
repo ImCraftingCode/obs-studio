@@ -31,6 +31,12 @@
 /* ------------------------------------------------------------------------- */
 /* Main Implementation Structure                                             */
 
+enum nvenc_aq_mode {
+	NVENC_AQ_DISABLED,
+	NVENC_AQ_SPATIAL,
+	NVENC_AQ_TEMPORAL,
+};
+
 struct nvenc_properties {
 	int64_t bitrate;
 	int64_t max_bitrate;
@@ -38,9 +44,14 @@ struct nvenc_properties {
 	int64_t cqp;
 	int64_t device;
 	int64_t bf;
+	int64_t frame_interval_p_override;
 	int64_t bframe_ref_mode;
 	int64_t split_encode;
 	int64_t target_quality;
+	int64_t lookahead_depth;
+	int64_t lookahead_level;
+	int64_t aq_mode;
+	int64_t aq_strength;
 
 	const char *rate_control;
 	const char *preset;
@@ -49,8 +60,8 @@ struct nvenc_properties {
 	const char *multipass;
 	const char *opts_str;
 
-	bool adaptive_quantization;
 	bool lookahead;
+	bool temporal_filter;
 	bool disable_scenecut;
 	bool repeat_headers;
 	bool force_cuda_tex;
@@ -76,6 +87,7 @@ struct nvenc_data {
 	bool first_packet;
 	bool can_change_bitrate;
 	bool non_texture;
+	bool uhq_tuning;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;

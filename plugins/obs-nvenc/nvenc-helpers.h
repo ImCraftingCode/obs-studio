@@ -10,16 +10,20 @@
 
 #define NVCODEC_CONFIGURED_VERSION ((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION)
 
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 1
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
 #define NVENC_12_1_OR_LATER
 #endif
 
-#if NVENCAPI_MAJOR_VERSION > 12 || NVENCAPI_MINOR_VERSION >= 2
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 #define NVENC_12_2_OR_LATER
 #endif
 
 #if NVENCAPI_MAJOR_VERSION >= 13
 #define NVENC_13_0_OR_LATER
+#endif
+
+#if NVENCAPI_MAJOR_VERSION > 13 || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION >= 1)
+#define NVENC_13_1_OR_LATER
 #endif
 
 enum codec_type {
@@ -78,6 +82,7 @@ bool nv_failed2(obs_encoder_t *encoder, void *session, NVENCSTATUS err, const ch
 
 struct encoder_caps *get_encoder_caps(enum codec_type codec);
 int num_encoder_devices(void);
+int encoder_cuda_device_index(int encoder_device_index);
 bool is_codec_supported(enum codec_type codec);
 bool has_broken_split_encoding(void);
 

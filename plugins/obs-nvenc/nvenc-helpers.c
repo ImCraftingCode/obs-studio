@@ -1,11 +1,13 @@
 #include "obs-nvenc.h"
 #include "nvenc-helpers.h"
 
-#include <util/platform.h>
-#include <util/threading.h>
+#include <stdio.h>
+
 #include <util/config-file.h>
 #include <util/dstr.h>
+#include <util/platform.h>
 #include <util/pipe.h>
+#include <util/threading.h>
 
 static void *nvenc_lib = NULL;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -16,6 +18,7 @@ NV_CREATE_INSTANCE_FUNC nv_create_instance = NULL;
 static struct encoder_caps encoder_capabilities[3];
 static bool codec_supported[3];
 static int num_devices;
+static int *encoder_device_indices;
 static int driver_version_major;
 static int driver_version_minor;
 
@@ -249,6 +252,14 @@ int num_encoder_devices(void)
 	return num_devices;
 }
 
+int encoder_cuda_device_index(int encoder_device_index)
+{
+	if (!encoder_device_indices || encoder_device_index < 0 || encoder_device_index >= num_devices)
+		return -1;
+
+	return encoder_device_indices[encoder_device_index];
+}
+
 bool is_codec_supported(enum codec_type codec)
 {
 	return codec_supported[codec];
@@ -337,7 +348,50 @@ static bool nvenc_check(void)
 		goto fail;
 	}
 
-	num_devices = (int)config_get_int(config, "general", "nvenc_devices");
+	const int supported_devices = (int)config_get_int(config, "general", "nvenc_devices");
+	const int cuda_devices = (int)config_get_int(config, "general", "cuda_devices");
+	if (supported_devices <= 0 || supported_devices > cuda_devices) {
+		error("NVENC test returned an invalid supported-device count (%d of %d CUDA devices).",
+		      supported_devices, cuda_devices);
+		success = false;
+		goto fail;
+	}
+
+	int *device_indices = bzalloc(sizeof(*device_indices) * (size_t)supported_devices);
+	for (int idx = 0; idx < supported_devices; idx++) {
+		char key[64];
+		snprintf(key, sizeof(key), "nvenc_device_%d_cuda_index", idx);
+		if (!config_has_user_value(config, "general", key)) {
+			error("NVENC test did not report the CUDA index for supported device %d.", idx);
+			bfree(device_indices);
+			success = false;
+			goto fail;
+		}
+
+		const int cuda_index = (int)config_get_int(config, "general", key);
+		if (cuda_index < 0 || cuda_index >= cuda_devices) {
+			error("NVENC test reported an invalid CUDA index (%d) for supported device %d.", cuda_index, idx);
+			bfree(device_indices);
+			success = false;
+			goto fail;
+		}
+
+		for (int previous = 0; previous < idx; previous++) {
+			if (device_indices[previous] == cuda_index) {
+				error("NVENC test reported duplicate CUDA index %d.", cuda_index);
+				bfree(device_indices);
+				success = false;
+				goto fail;
+			}
+		}
+
+		device_indices[idx] = cuda_index;
+	}
+
+	bfree(encoder_device_indices);
+	encoder_device_indices = device_indices;
+	num_devices = supported_devices;
+
 	read_codec_caps(config, CODEC_H264, "h264");
 	read_codec_caps(config, CODEC_HEVC, "hevc");
 	read_codec_caps(config, CODEC_AV1, "av1");
@@ -386,5 +440,8 @@ void obs_nvenc_load(void)
 
 void obs_nvenc_unload(void)
 {
+	bfree(encoder_device_indices);
+	encoder_device_indices = NULL;
+	num_devices = 0;
 	pthread_mutex_destroy(&init_mutex);
 }
