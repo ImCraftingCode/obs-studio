@@ -2452,6 +2452,7 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 		restore.outputBitstream = enc->bitstreams.array[output_index].ptr;
 		status = nv.nvEncRestoreEncoderState(enc->session, &restore);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_OUTPUT) {
+			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncRestoreEncoderState(AV1 additional output)");
 			return false;
 		}

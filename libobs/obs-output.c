@@ -2879,6 +2879,9 @@ static void *end_data_capture_thread(void *data)
 			stop_raw_video(output->video, default_raw_video_callback, output);
 		if (has_audio)
 			stop_raw_audio(output);
+		/* Raw callbacks are disconnected; complete the stop transition. */
+		os_atomic_set_bool(&output->data_active, false);
+		os_atomic_set_bool(&output->draining, false);
 	}
 
 	if (flag_service(output))
