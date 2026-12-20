@@ -1776,7 +1776,18 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	 */
 	if (enc->iterative_frame_idx == 0) {
 		struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
-		return nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, packet, received_packet);
+		const bool encoded = nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts,
+						 packet, received_packet);
+
+		/* Release the input if submission or retrieval failed before the
+		 * normal output path unmapped it. */
+		if (!encoded && surface->mapped_res) {
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
+			if (NV_FAILED(status))
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(first iterative frame)");
+			surface->mapped_res = NULL;
+		}
+		return encoded;
 	}
 
 	int8_t *candidate_map = NULL;
