@@ -87,7 +87,7 @@ static inline bool nvenc_iterative_reconfigure_safe(const bool *state_slots, uin
 	return true;
 }
 
-static inline bool nvenc_iterative_mark_deferred_candidate(bool needs_more_input, bool *frame_deferred,
+static inline bool nvenc_iterative_mark_deferred_submission(bool needs_more_input, bool *frame_deferred,
 						     uint32_t *deferred_count)
 {
 	if (!frame_deferred || !deferred_count || *frame_deferred)
@@ -102,7 +102,7 @@ static inline bool nvenc_iterative_mark_deferred_candidate(bool needs_more_input
 	return true;
 }
 
-static inline bool nvenc_iterative_resolve_deferred_candidate(bool *frame_deferred, uint32_t *deferred_count)
+static inline bool nvenc_iterative_resolve_deferred_submission(bool *frame_deferred, uint32_t *deferred_count)
 {
 	if (!frame_deferred || !deferred_count)
 		return false;
@@ -130,6 +130,25 @@ static inline uint32_t nvenc_iterative_outputs_ready_after_restore(bool deferred
 static inline uint32_t nvenc_iterative_ready_frames_after_lookahead_eos(uint32_t unsubmitted_frames)
 {
 	return unsubmitted_frames;
+}
+
+static inline bool nvenc_iterative_initial_decode_dts(int64_t pts, bool av1, uint32_t bframes,
+						    uint64_t duration, int64_t *dts)
+{
+	if (!dts || !duration || duration > (uint64_t)INT64_MAX)
+		return false;
+
+	uint64_t offset = 0;
+	if (!av1) {
+		if (bframes && duration > (uint64_t)INT64_MAX / bframes)
+			return false;
+		offset = (uint64_t)bframes * duration;
+	}
+	if (offset > (uint64_t)INT64_MAX || pts < INT64_MIN + (int64_t)offset)
+		return false;
+
+	*dts = pts - (int64_t)offset;
+	return true;
 }
 
 static inline bool nvenc_iterative_next_decode_dts(int64_t last_dts, uint64_t duration, int64_t *overlay_dts)

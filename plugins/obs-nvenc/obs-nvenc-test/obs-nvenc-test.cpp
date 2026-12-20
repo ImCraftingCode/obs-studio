@@ -811,15 +811,15 @@ static bool iterative_selection_logic_tests()
 	 * The frame's deferred state is resolved before its next candidate. */
 	bool candidate_deferred = false;
 	uint32_t deferred_count = 0;
-	if (!nvenc_iterative_mark_deferred_candidate(true, &candidate_deferred, &deferred_count) ||
+	if (!nvenc_iterative_mark_deferred_submission(true, &candidate_deferred, &deferred_count) ||
 	    !candidate_deferred || deferred_count != 1 ||
-	    !nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count) ||
+	    !nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &deferred_count) ||
 	    candidate_deferred || deferred_count != 0 ||
-	    !nvenc_iterative_mark_deferred_candidate(true, &candidate_deferred, &deferred_count) ||
-	    !nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count) ||
-	    nvenc_iterative_resolve_deferred_candidate(&candidate_deferred, &deferred_count))
+	    !nvenc_iterative_mark_deferred_submission(true, &candidate_deferred, &deferred_count) ||
+	    !nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &deferred_count) ||
+	    nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &deferred_count))
 		return false;
-	if (!nvenc_iterative_mark_deferred_candidate(false, &candidate_deferred, &deferred_count) ||
+	if (!nvenc_iterative_mark_deferred_submission(false, &candidate_deferred, &deferred_count) ||
 	    candidate_deferred || deferred_count != 0)
 		return false;
 
@@ -848,6 +848,14 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1, 0, 0) ||
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1, 0) ||
 	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 1))
+		return false;
+
+	/* The first H.264/HEVC decode timestamp includes the configured reorder delay;
+	 * AV1 uses the input PTS directly. */
+	int64_t seed_dts = 0;
+	if (!nvenc_iterative_initial_decode_dts(0, false, 2, 1001, &seed_dts) || seed_dts != -2002 ||
+	    !nvenc_iterative_initial_decode_dts(0, true, 2, 1001, &seed_dts) || seed_dts != 0 ||
+	    nvenc_iterative_initial_decode_dts(INT64_MIN, false, 1, 1, &seed_dts))
 		return false;
 
 	/* OBS PTS advances by fps_den ticks per frame: 1001 ticks at 60000/1001. */

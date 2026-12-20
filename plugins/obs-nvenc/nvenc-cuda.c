@@ -618,5 +618,5 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 		return success;
 	}
 
-	return nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, packet, received_packet);
+	return nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, NULL, packet, received_packet);
 }

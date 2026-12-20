@@ -2322,7 +2322,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	enc->encode_started = true;
 	enc->eos_sent = false;
 
-	if (!nvenc_iterative_mark_deferred_candidate(status == NV_ENC_ERR_NEED_MORE_INPUT,
+	if (!nvenc_iterative_mark_deferred_submission(status == NV_ENC_ERR_NEED_MORE_INPUT,
 						      &frame->deferred, &enc->iterative_deferred_count)) {
 		error("Iterative frame %u entered an invalid deferred-candidate state.", frame->frame_idx);
 		return false;
@@ -2511,6 +2511,42 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			continue;
 		}
 
+		if (frame->seed) {
+			const bool skipped_seed = lock.pictureType == NV_ENC_PIC_TYPE_SKIPPED &&
+						  (!output.data || !output.size);
+			if (lock.outputTimeStamp != (uint64_t)frame->pts ||
+			    ((!output.data || !output.size) && !skipped_seed)) {
+				bfree(output.data);
+				error("NVENC returned invalid iterative seed output for display frame %u.", frame->frame_idx);
+				return false;
+			}
+			if (!nvenc_iterative_resolve_deferred_submission(&frame->deferred,
+									 &enc->iterative_deferred_count)) {
+				bfree(output.data);
+				error("Iterative seed deferred-output accounting underflow for frame %u.", frame->frame_idx);
+				return false;
+			}
+
+			if (!nvenc_iterative_initial_decode_dts(frame->pts, enc->codec == CODEC_AV1,
+								(uint32_t)enc->props.bf,
+								frame->duration ? frame->duration : 1,
+								&frame->committed_dts)) {
+				bfree(output.data);
+				error("Cannot calculate initial decode timestamp for iterative seed frame %u.",
+				      frame->frame_idx);
+				return false;
+			}
+			enc->iterative_last_dts = frame->committed_dts;
+			enc->iterative_has_last_dts = true;
+			if (output.data && output.size) {
+				output.dts = frame->committed_dts;
+				nvenc_iterative_queue_packet(enc, &output);
+			}
+			if (!nvenc_iterative_remove_frame(enc, frame))
+				return false;
+			continue;
+		}
+
 		if (frame->state_restored || frame->candidate_completed >= frame->candidate_submitted ||
 		    !frame->source_luma) {
 			bfree(output.data);
@@ -2541,7 +2577,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 				}
 			}
 		}
-		if (!nvenc_iterative_resolve_deferred_candidate(&frame->deferred, &enc->iterative_deferred_count)) {
+		if (!nvenc_iterative_resolve_deferred_submission(&frame->deferred, &enc->iterative_deferred_count)) {
 			bfree(output.data);
 			error("Iterative deferred-candidate accounting underflow for frame %u candidate %u.",
 			      frame->frame_idx, candidate_index);
@@ -2664,16 +2700,17 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			frame->frame_idx = enc->iterative_frame_idx;
 			struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
 			struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
-			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, packet, received_packet))
+			if (!nvenc_get_sequence_header(enc))
 				return false;
-			if (*received_packet) {
-				enc->iterative_last_dts = packet->dts;
-				enc->iterative_has_last_dts = true;
-			}
-			if (!nvenc_iterative_remove_frame(enc, frame))
+			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, frame,
+					       packet, received_packet))
 				return false;
-			if (*received_packet)
+			if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+				return false;
+			if (enc->packets.num) {
+				nvenc_take_packet(enc, packet, received_packet);
 				return true;
+			}
 			continue;
 		}
 
@@ -2893,9 +2930,16 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 }
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
-		       struct encoder_packet *packet, bool *received_packet)
+		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
+		       bool *received_packet)
 {
+	if (!enc || !bs || !pic || !packet || !received_packet ||
+	    (enc->iterative_enabled && (!iterative_seed || !iterative_seed->seed)) ||
+	    (!enc->iterative_enabled && iterative_seed))
+		return false;
+
 	enc->packet_timebase_num = packet->timebase_num;
+	*received_packet = false;
 
 	NV_ENC_PIC_PARAMS params = {0};
 	params.version = NV_ENC_PIC_PARAMS_VER;
@@ -2942,31 +2986,38 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
 
-	if (enc->iterative_enabled && err == NV_ENC_ERR_NEED_MORE_INPUT) {
-		error("NVENC deferred the initial reference frame; iterative PTD requires this seed to advance state.");
-		return false;
-	}
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		nv_failed(enc->encoder, err, __FUNCTION__, "nvEncEncodePicture");
 		return false;
 	}
 
 	/* Track only frames accepted by NVENC; input setup can fail before this point. */
-	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	enc->encode_started = true;
 	enc->buffers_queued++;
-	if (enc->iterative_enabled)
+	if (enc->iterative_enabled) {
 		enc->iterative_frame_idx++;
-	if (++enc->next_bitstream == enc->buf_count) {
-		enc->next_bitstream = 0;
+		if (!nvenc_iterative_mark_deferred_submission(err == NV_ENC_ERR_NEED_MORE_INPUT,
+							       &iterative_seed->deferred,
+								       &enc->iterative_deferred_count)) {
+			error("NVENC iterative seed entered an invalid deferred-output state.");
+			return false;
+		}
+		if (err == NV_ENC_SUCCESS)
+			enc->iterative_ready_outputs++;
+	} else {
+		deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	}
+	if (++enc->next_bitstream == enc->buf_count)
+		enc->next_bitstream = 0;
+
+	if (enc->iterative_enabled)
+		return true;
 
 	/* ------------------------------------ */
 	/* check for encoded packet and parse   */
 
-	if (!get_encoded_packet(enc, false)) {
+	if (!get_encoded_packet(enc, false))
 		return false;
-	}
 
 	/* ------------------------------------ */
 	/* output encoded packet                */

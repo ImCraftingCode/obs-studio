@@ -238,7 +238,8 @@ struct nv_texture {
 /* Shared functions                                                          */
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
-		       struct encoder_packet *packet, bool *received_packet);
+		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
+		       bool *received_packet);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
