@@ -70,6 +70,15 @@ struct nvenc_properties {
 	obs_data_t *data;
 };
 
+struct nvenc_packet {
+	uint8_t *data;
+	size_t size;
+	int64_t pts;
+	int64_t dts;
+	bool keyframe;
+	int priority;
+};
+
 struct nvenc_data {
 	obs_encoder_t *encoder;
 	enum codec_type codec;
@@ -88,17 +97,18 @@ struct nvenc_data {
 	bool can_change_bitrate;
 	bool non_texture;
 	bool uhq_tuning;
+	bool eos_sent;
+	int64_t packet_timebase_num;
 
 	DARRAY(struct handle_tex) input_textures;
 	DARRAY(struct nv_bitstream) bitstreams;
+	DARRAY(struct nvenc_packet) packets;
+	struct nvenc_packet current_packet;
+	bool current_packet_valid;
 	DARRAY(struct nv_cuda_surface) surfaces;
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
 
-	DARRAY(uint8_t) packet_data;
-	int64_t packet_pts;
-	bool packet_keyframe;
-	int packet_priority;
 
 #ifdef _WIN32
 	DARRAY(struct nv_texture) textures;

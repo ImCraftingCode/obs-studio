@@ -845,6 +845,8 @@ void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, vo
 	pthread_mutex_unlock(&encoder->init_mutex);
 }
 
+static void flush_encoder(struct obs_encoder *encoder);
+
 void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
 {
 	bool last = false;
@@ -860,25 +862,34 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 
 	idx = get_callback_idx(encoder, new_packet, param);
 	if (idx != DARRAY_INVALID) {
-		da_erase(encoder->callbacks, idx);
-		last = (encoder->callbacks.num == 0);
+		last = encoder->callbacks.num == 1;
+		if (!last)
+			da_erase(encoder->callbacks, idx);
 	}
 
 	pthread_mutex_unlock(&encoder->callbacks_mutex);
 
-	encoder->encoder_packet_times.num = 0;
-
 	if (last) {
-		remove_connection(encoder, true);
+		/*
+		 * Stop accepting input first, but retain the final output callback
+		 * while draining encoder-internal delay.
+		 */
+		remove_connection(encoder, false);
+		flush_encoder(encoder);
+
+		pthread_mutex_lock(&encoder->callbacks_mutex);
+		idx = get_callback_idx(encoder, new_packet, param);
+		if (idx != DARRAY_INVALID)
+			da_erase(encoder->callbacks, idx);
+		pthread_mutex_unlock(&encoder->callbacks_mutex);
+
+		encoder->encoder_packet_times.num = 0;
+		obs_encoder_shutdown(encoder);
 		pthread_mutex_unlock(&encoder->init_mutex);
 
 		struct obs_encoder_group *group = encoder->encoder_group;
 
-		/* Destroying the group all the way back here prevents a race
-		 * where destruction of the group can prematurely destroy the
-		 * encoder within internal functions. This is the point where it
-		 * is safe to destroy the group, even if the encoder is then
-		 * also destroyed. */
+		/* Keep group destruction at the point where its encoders are disconnected. */
 		if (group) {
 			pthread_mutex_lock(&group->mutex);
 			if (group->destroy_on_stop && group->num_encoders_started == 0)
@@ -886,11 +897,10 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 			else
 				pthread_mutex_unlock(&group->mutex);
 		}
-
-		/* init_mutex already unlocked */
 		return;
 	}
 
+	encoder->encoder_packet_times.num = 0;
 	pthread_mutex_unlock(&encoder->init_mutex);
 }
 
@@ -1449,6 +1459,30 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		// Count number of video frames successfully encoded
 		if (pkt->type == OBS_ENCODER_VIDEO)
 			encoder->encoded_frames++;
+	}
+}
+
+static void flush_encoder(struct obs_encoder *encoder)
+{
+	if (!encoder->info.flush || !encoder->context.data)
+		return;
+
+	for (;;) {
+		struct encoder_packet packet = {0};
+		bool received = false;
+
+		packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
+		packet.timebase_den = encoder->timebase_den;
+		packet.encoder = encoder;
+
+		if (!encoder->info.flush(encoder->context.data, &packet, &received)) {
+			blog(LOG_ERROR, "Encoder '%s' failed while flushing delayed packets", encoder->context.name);
+			break;
+		}
+		if (!received)
+			break;
+
+		send_off_encoder_packet(encoder, true, true, &packet);
 	}
 }
 

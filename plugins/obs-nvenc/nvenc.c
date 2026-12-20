@@ -1300,19 +1300,22 @@ static void *av1_nvenc_soft_create(obs_data_t *settings, obs_encoder_t *encoder)
 }
 
 static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
+static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet);
 
 static void nvenc_destroy(void *data)
 {
 	struct nvenc_data *enc = data;
 
-	if (enc->encode_started) {
+	if (enc->encode_started && !enc->eos_sent) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT)
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+		else
+			enc->eos_sent = true;
 
-		if (!get_encoded_packet(enc, true))
+		if (enc->eos_sent && !get_encoded_packet(enc, true))
 			error("Failed to retrieve pending NVENC output during encoder destruction.");
 	}
 
@@ -1350,14 +1353,18 @@ static void nvenc_destroy(void *data)
 
 	deque_free(&enc->dts_list);
 
+	if (enc->current_packet_valid)
+		bfree(enc->current_packet.data);
+	for (size_t i = 0; i < enc->packets.num; i++)
+		bfree(enc->packets.array[i].data);
+	da_free(enc->packets);
+
 	da_free(enc->surfaces);
 	da_free(enc->input_textures);
 	da_free(enc->bitstreams);
 #ifdef _WIN32
 	da_free(enc->textures);
 #endif
-	da_free(enc->packet_data);
-
 	obs_free_options(enc->props.opts);
 	obs_data_release(enc->props.data);
 
@@ -1367,8 +1374,6 @@ static void nvenc_destroy(void *data)
 static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 {
 	void *s = enc->session;
-
-	da_resize(enc->packet_data, 0);
 
 	if (!enc->buffers_queued)
 		return true;
@@ -1424,10 +1429,17 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 			return false;
 		}
 
-		da_copy_array(enc->packet_data, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
-
-		enc->packet_pts = (int64_t)lock.outputTimeStamp;
-		enc->packet_keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
+		struct nvenc_packet output = {0};
+		if (lock.bitstreamSizeInBytes) {
+			output.data = bmemdup(lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
+			if (!output.data) {
+				nv.nvEncUnlockBitstream(s, bs->ptr);
+				return false;
+			}
+			output.size = lock.bitstreamSizeInBytes;
+		}
+		output.pts = (int64_t)lock.outputTimeStamp;
+		output.keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
 
 		switch (lock.pictureType) {
 		case NV_ENC_PIC_TYPE_I:
@@ -1450,7 +1462,19 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		}
 
 		if (NV_FAILED(nv.nvEncUnlockBitstream(s, bs->ptr))) {
+			bfree(output.data);
 			return false;
+		}
+
+		int64_t dts = 0;
+		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
+		if (enc->codec != CODEC_AV1)
+			dts -= enc->props.bf * enc->packet_timebase_num;
+
+		if (output.data) {
+			output.dts = dts;
+			output.priority = enc->packet_priority;
+			da_push_back(enc->packets, &output);
 		}
 
 		/* ---------------- */
@@ -1483,6 +1507,58 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		enc->buffers_queued--;
 	}
 
+	return true;
+}
+
+static void nvenc_release_current_packet(struct nvenc_data *enc)
+{
+	if (!enc->current_packet_valid)
+		return;
+	bfree(enc->current_packet.data);
+	memset(&enc->current_packet, 0, sizeof(enc->current_packet));
+	enc->current_packet_valid = false;
+}
+
+static void nvenc_take_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet)
+{
+	nvenc_release_current_packet(enc);
+	*received_packet = false;
+	if (!enc->packets.num)
+		return;
+
+	enc->current_packet = enc->packets.array[0];
+	da_erase(enc->packets, 0);
+	enc->current_packet_valid = true;
+
+	packet->data = enc->current_packet.data;
+	packet->size = enc->current_packet.size;
+	packet->type = OBS_ENCODER_VIDEO;
+	packet->pts = enc->current_packet.pts;
+	packet->dts = enc->current_packet.dts;
+	packet->keyframe = enc->current_packet.keyframe;
+	packet->priority = enc->current_packet.priority;
+	*received_packet = true;
+}
+
+static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet)
+{
+	struct nvenc_data *enc = data;
+	enc->packet_timebase_num = packet->timebase_num;
+
+	if (!enc->eos_sent && enc->encode_started) {
+		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+			return false;
+		}
+		enc->eos_sent = true;
+		if (!get_encoded_packet(enc, true))
+			return false;
+	}
+
+	nvenc_take_packet(enc, packet, received_packet);
 	return true;
 }
 
@@ -1579,6 +1655,8 @@ static void add_roi(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet)
 {
+	enc->packet_timebase_num = packet->timebase_num;
+
 	NV_ENC_PIC_PARAMS params = {0};
 	params.version = NV_ENC_PIC_PARAMS_VER;
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
@@ -1642,26 +1720,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	/* ------------------------------------ */
 	/* output encoded packet                */
 
-	if (enc->packet_data.num) {
-		int64_t dts;
-		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-
-		/* subtract bframe delay from dts for H.264/HEVC */
-		if (enc->codec != CODEC_AV1)
-			dts -= enc->props.bf * packet->timebase_num;
-
-		*received_packet = true;
-		packet->data = enc->packet_data.array;
-		packet->size = enc->packet_data.num;
-		packet->type = OBS_ENCODER_VIDEO;
-		packet->pts = enc->packet_pts;
-		packet->dts = dts;
-		packet->keyframe = enc->packet_keyframe;
-		packet->priority = enc->packet_priority;
-	} else {
-		*received_packet = false;
-	}
-
+	nvenc_take_packet(enc, packet, received_packet);
 	return true;
 }
 
@@ -1706,6 +1765,7 @@ struct obs_encoder_info h264_nvenc_info = {
 	.get_name = h264_nvenc_get_name,
 	.create = h264_nvenc_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
 	.encode_texture2 = d3d11_encode,
@@ -1728,6 +1788,7 @@ struct obs_encoder_info hevc_nvenc_info = {
 	.get_name = hevc_nvenc_get_name,
 	.create = hevc_nvenc_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
 	.encode_texture2 = d3d11_encode,
@@ -1750,6 +1811,7 @@ struct obs_encoder_info av1_nvenc_info = {
 	.get_name = av1_nvenc_get_name,
 	.create = av1_nvenc_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
 	.encode_texture2 = d3d11_encode,
@@ -1770,6 +1832,7 @@ struct obs_encoder_info h264_nvenc_soft_info = {
 	.get_name = h264_nvenc_soft_get_name,
 	.create = h264_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
 	.get_defaults = h264_nvenc_defaults,
@@ -1789,6 +1852,7 @@ struct obs_encoder_info hevc_nvenc_soft_info = {
 	.get_name = hevc_nvenc_soft_get_name,
 	.create = hevc_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
 	.get_defaults = hevc_nvenc_defaults,
@@ -1808,6 +1872,7 @@ struct obs_encoder_info av1_nvenc_soft_info = {
 	.get_name = av1_nvenc_soft_get_name,
 	.create = av1_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
 	.get_defaults = av1_nvenc_defaults,
