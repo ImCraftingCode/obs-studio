@@ -154,7 +154,7 @@ struct winrt_capture {
 		winrt::Windows::Graphics::SizeInt32 frame_content_size{};
 		DXGI_FORMAT frame_format = format;
 
-		try {
+	try {
 			{
 				auto frame = frame_pool.TryGetNextFrame();
 				if (!frame)
@@ -246,7 +246,7 @@ struct winrt_capture {
 			blog(LOG_ERROR, "WGC frame processing (0x%08X): %s", err.code().value,
 			     winrt::to_string(err.message()).c_str());
 			active->store(false);
-		} catch (...) {
+	} catch (...) {
 			blog(LOG_ERROR, "WGC frame processing (0x%08X)", winrt::to_hresult().value);
 			active->store(false);
 		}
@@ -306,33 +306,33 @@ winrt_capture_create_item(IGraphicsCaptureItemInterop *const interop_factory, HW
 {
 	winrt::Windows::Graphics::Capture::GraphicsCaptureItem item = {nullptr};
 	if (window) {
-		try {
+	try {
 			const HRESULT hr = interop_factory->CreateForWindow(
 				window, winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
 				reinterpret_cast<void **>(winrt::put_abi(item)));
 			if (FAILED(hr)) {
 				blog(LOG_ERROR, "CreateForWindow (0x%08X)", hr);
 			}
-		} catch (winrt::hresult_error &err) {
+	} catch (winrt::hresult_error &err) {
 			blog(LOG_ERROR, "CreateForWindow (0x%08X): %s", err.code().value,
 			     winrt::to_string(err.message()).c_str());
-		} catch (...) {
+	} catch (...) {
 			blog(LOG_ERROR, "CreateForWindow (0x%08X)", winrt::to_hresult().value);
 		}
 	} else {
 		assert(monitor);
 
-		try {
+	try {
 			const HRESULT hr = interop_factory->CreateForMonitor(
 				monitor, winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
 				reinterpret_cast<void **>(winrt::put_abi(item)));
 			if (FAILED(hr)) {
 				blog(LOG_ERROR, "CreateForMonitor (0x%08X)", hr);
 			}
-		} catch (winrt::hresult_error &err) {
+	} catch (winrt::hresult_error &err) {
 			blog(LOG_ERROR, "CreateForMonitor (0x%08X): %s", err.code().value,
 			     winrt::to_string(err.message()).c_str());
-		} catch (...) {
+	} catch (...) {
 			blog(LOG_ERROR, "CreateForMonitor (0x%08X)", winrt::to_hresult().value);
 		}
 	}
@@ -380,7 +380,7 @@ try {
 #ifdef WINRT_MIN_UPDATE_INTERVAL
 	if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
 		    L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval")) {
-		try {
+	try {
 			session.MinUpdateInterval(calculate_min_interval());
 		} catch (const winrt::hresult_error &err) {
 			blog(LOG_WARNING, "GraphicsCaptureSession::MinUpdateInterval (0x%08X): %s", err.code().value,
@@ -470,7 +470,7 @@ try {
 #ifdef WINRT_MIN_UPDATE_INTERVAL
 	if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
 		    L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval")) {
-		try {
+	try {
 			session.MinUpdateInterval(calculate_min_interval());
 		} catch (const winrt::hresult_error &err) {
 			blog(LOG_WARNING, "GraphicsCaptureSession::MinUpdateInterval (0x%08X): %s", err.code().value,
@@ -545,51 +545,51 @@ extern "C" EXPORT struct winrt_capture *winrt_capture_init_monitor(BOOL cursor, 
 
 extern "C" EXPORT void winrt_capture_free(struct winrt_capture *capture)
 {
-	if (capture) {
-		struct winrt_capture *current = capture_list;
-		if (current == capture) {
-			capture_list = capture->next;
-		} else {
-			struct winrt_capture *previous;
-			do {
-				previous = current;
-				current = current->next;
-			} while (current != capture);
+	if (!capture)
+		return;
 
-			previous->next = current->next;
-		}
+	/* Pointer-to-pointer walk so head and interior removal share one path.
+	 * Stop at the end of the list; a missing live pointer is not torn down. */
+	struct winrt_capture **link = &capture_list;
+	while (*link && *link != capture)
+		link = &(*link)->next;
 
-		obs_enter_graphics();
-		gs_unregister_loss_callbacks(capture);
-		gs_texture_destroy(capture->texture);
-		obs_leave_graphics();
-
-		capture->closed.revoke();
-
-		try {
-			if (capture->frame_pool) {
-				capture->frame_pool.Close();
-			}
-		} catch (winrt::hresult_error &err) {
-			blog(LOG_ERROR, "Direct3D11CaptureFramePool::Close (0x%08X): %s", err.code().value,
-			     winrt::to_string(err.message()).c_str());
-		} catch (...) {
-			blog(LOG_ERROR, "Direct3D11CaptureFramePool::Close (0x%08X)", winrt::to_hresult().value);
-		}
-
-		try {
-			if (capture->session) {
-				capture->session.Close();
-			}
-		} catch (winrt::hresult_error &err) {
-			blog(LOG_ERROR, "GraphicsCaptureSession::Close (0x%08X): %s", err.code().value,
-			     winrt::to_string(err.message()).c_str());
-		} catch (...) {
-			blog(LOG_ERROR, "GraphicsCaptureSession::Close (0x%08X)", winrt::to_hresult().value);
-		}
-
-		delete capture;
+	if (!*link) {
+		blog(LOG_WARNING, "winrt_capture_free: capture %p is not in the capture list", capture);
+		return;
 	}
+
+	*link = capture->next;
+	capture->next = nullptr;
+
+	obs_enter_graphics();
+	gs_unregister_loss_callbacks(capture);
+	gs_texture_destroy(capture->texture);
+	obs_leave_graphics();
+
+	capture->closed.revoke();
+
+	try {
+		if (capture->frame_pool)
+			capture->frame_pool.Close();
+	} catch (winrt::hresult_error &err) {
+		blog(LOG_ERROR, "Direct3D11CaptureFramePool::Close (0x%08X): %s", err.code().value,
+		     winrt::to_string(err.message()).c_str());
+	} catch (...) {
+		blog(LOG_ERROR, "Direct3D11CaptureFramePool::Close (0x%08X)", winrt::to_hresult().value);
+	}
+
+	try {
+		if (capture->session)
+			capture->session.Close();
+	} catch (winrt::hresult_error &err) {
+		blog(LOG_ERROR, "GraphicsCaptureSession::Close (0x%08X): %s", err.code().value,
+		     winrt::to_string(err.message()).c_str());
+	} catch (...) {
+		blog(LOG_ERROR, "GraphicsCaptureSession::Close (0x%08X)", winrt::to_hresult().value);
+	}
+
+	delete capture;
 }
 
 extern "C" EXPORT BOOL winrt_capture_active(const struct winrt_capture *capture)
