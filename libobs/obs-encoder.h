@@ -348,6 +348,19 @@ struct obs_encoder_info {
 
 	/** Audio encoder only: Returns padding, in samples, that must be skipped at the start of the stream. */
 	uint32_t (*get_priming_samples)(void *data);
+
+	/**
+	 * Flushes delayed output after the input stream has been disconnected.
+	 * The core calls this repeatedly until received_packet is false. Any
+	 * returned packet is delivered through the encoder's normal callbacks.
+	 *
+	 * @param       data             Data associated with this encoder context
+	 * @param[out]  packet           Delayed encoder packet output, if any
+	 * @param[out]  received_packet  Set to true when a packet was received,
+	 *                               false when the encoder is fully drained
+	 * @return                       true on success, false on failure.
+	 */
+	bool (*flush)(void *data, struct encoder_packet *packet, bool *received_packet);
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
