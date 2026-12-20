@@ -1028,8 +1028,9 @@ static bool iterative_selection_logic_tests()
 
 	eos_attempts = 0;
 	eos_status = 1;
-	while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts + 1, 3))
+	do {
 		eos_attempts++;
+	} while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts, 3));
 	if (eos_attempts != 3)
 		return false;
 
