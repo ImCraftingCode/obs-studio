@@ -210,11 +210,15 @@ private:
 };
 
 struct CUDACtx {
-	CUcontext ctx;
+	CUcontext ctx = nullptr;
 
 	CUDACtx() = default;
 
-	~CUDACtx() { cu->cuCtxDestroy(ctx); }
+	~CUDACtx()
+	{
+		if (ctx && cu)
+			cu->cuCtxDestroy(ctx);
+	}
 
 	bool Init(int adapter_idx)
 	{
@@ -260,7 +264,11 @@ struct NVSession {
 
 	NVSession() = default;
 
-	~NVSession() { nv.nvEncDestroyEncoder(ptr); }
+	~NVSession()
+	{
+		if (ptr && nv.nvEncDestroyEncoder)
+			nv.nvEncDestroyEncoder(ptr);
+	}
 
 	NVENCSTATUS OpenSession(const CUDACtx &ctx)
 	{
@@ -536,7 +544,9 @@ bool nvenc_checks(codec_caps_map &caps, vector<device_info> &device_infos, vecto
 		}
 	}
 
-	if (session_limit) {
+	/* A session-limit failure on one adapter must not disable NVENC on
+	 * another adapter which successfully opened an encode session. */
+	if (!nvenc_devices && session_limit) {
 		printf("reason=session_limit\n");
 		return false;
 	}

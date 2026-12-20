@@ -247,6 +247,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
 
+	if (lossless && !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE)) {
+		NV_FAIL(obs_module_text("LosslessUnsupported"));
+		return false;
+	}
+
 	NVENCSTATUS err;
 
 	video_t *video = obs_encoder_video(enc->encoder);
