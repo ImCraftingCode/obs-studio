@@ -327,7 +327,12 @@ static bool bframes_modified(obs_properties_t *ppts, obs_property_t *p, obs_data
 	if (p)
 		obs_data_set_int(settings, "frame_interval_p_override", -1);
 
-	const int bframes = (int)obs_data_get_int(settings, "bf");
+	/* Iterative mode forces IP-only coding at runtime without overwriting the
+	 * user's saved B-frame preference. Its lookahead depth is therefore based
+	 * on the effective frame interval, not the dormant saved B-frame count. */
+	const int bframes = obs_data_get_bool(settings, "iterative_encoding")
+				    ? 0
+				    : (int)obs_data_get_int(settings, "bf");
 	const int depth_limit = 31 - bframes;
 	const int max_lookahead_depth = depth_limit > 0 ? depth_limit : 0;
 	obs_property_t *depth = obs_properties_get(ppts, "lookahead_depth");
@@ -366,14 +371,6 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 	p = obs_properties_get(ppts, "iterative_max_iterations");
 	if (p)
 		obs_property_set_enabled(p, enabled);
-
-	if (enabled) {
-		/* Iterative mode uses the IP-only PTD path; keep the UI state consistent. */
-		obs_data_set_int(settings, "bf", 0);
-		obs_data_set_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
-		obs_data_set_int(settings, "frame_interval_p_override", -1);
-		bframes_modified(ppts, NULL, settings);
-	}
 
 	static const char *const constrained_properties[] = {
 		"bf",
