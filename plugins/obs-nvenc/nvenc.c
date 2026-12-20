@@ -2332,6 +2332,16 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		NV_ENC_LOOKAHEAD_PIC_PARAMS lookahead = {NV_ENC_LOOKAHEAD_PIC_PARAMS_VER};
 		lookahead.inputBuffer = surface->mapped_res;
 		lookahead.bufferFmt = enc->surface_format;
+
+		/* Lookahead flags describe the corresponding encode submission. The
+		 * first retained frame advances encoder state normally; all following
+		 * frames are submitted as iterative candidates with reconstruction. */
+		const bool initial_seed = enc->iterative_frame_idx == 0 && !enc->iterative_frames.num;
+		lookahead.encodePicFlags = initial_seed
+						   ? 0
+						   : NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
+							     NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
+
 		NVENCSTATUS status = nv.nvEncLookaheadPicture(enc->session, &lookahead);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncLookaheadPicture");
