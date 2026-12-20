@@ -289,8 +289,10 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 			error("CUDA returned an invalid pitch (%zu) for reconstructed-frame row size %zu.", surface.pitch,
 			      row_bytes);
 			if (surface.ptr &&
-			    !cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(invalid recon pitch)"))
-				error("Failed to release reconstructed-frame allocation with an invalid pitch.");
+			    !cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(invalid recon pitch)")) {
+				error("Failed to release reconstructed-frame allocation with an invalid pitch; retaining it for teardown.");
+				da_push_back(enc->recon_surfaces, &surface);
+			}
 			success = false;
 			break;
 		}
@@ -306,8 +308,10 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 		reg.bufferUsage = NV_ENC_OUTPUT_RECON;
 
 		if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &reg))) {
-			if (!cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(unregistered recon)"))
-				error("Failed to release reconstructed-frame allocation after NVENC registration failed.");
+			if (!cuda_error_check(enc, cu->cuMemFree(surface.ptr), __FUNCTION__, "cuMemFree(unregistered recon)")) {
+				error("Failed to release reconstructed-frame allocation after NVENC registration failed; retaining it for teardown.");
+				da_push_back(enc->recon_surfaces, &surface);
+			}
 			success = false;
 			break;
 		}
@@ -327,7 +331,7 @@ bool cuda_init_recon_surfaces(struct nvenc_data *enc)
 
 bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface)
 {
-	if (!surface || !surface->res || surface->mapped_res)
+	if (!enc || !enc->session || !surface || !surface->res || surface->mapped_res)
 		return false;
 
 	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
@@ -336,6 +340,10 @@ bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface
 
 	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
 		return false;
+	if (!map.mappedResource) {
+		error("NVENC returned a null mapped reconstruction resource.");
+		return false;
+	}
 
 	surface->mapped_res = map.mappedResource;
 	return true;
@@ -345,6 +353,8 @@ bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surfa
 {
 	if (!surface || !surface->mapped_res)
 		return true;
+	if (!enc || !enc->session)
+		return false;
 
 	NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
 	if (NV_FAILED(status)) {
