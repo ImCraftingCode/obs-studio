@@ -132,6 +132,7 @@ struct nvenc_iterative_measurement {
 	int32_t qp_delta;
 	uint32_t state_buffer_idx;
 	bool valid;
+	bool attempted;
 };
 
 static inline bool nvenc_iterative_candidate_better(const struct nvenc_iterative_measurement *candidate,
@@ -187,7 +188,7 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 
 	for (size_t i = 0; i < count; i++) {
 		const struct nvenc_iterative_measurement *item = &measurements[i];
-		if (!item->valid)
+		if (!item->valid || !item->bitstream_size)
 			continue;
 
 		const double error = fabs(item->luma_psnr - target_psnr);
@@ -212,9 +213,45 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 		}
 	}
 
-	if (!count || !closest) {
-		*next_delta = 0;
-		return 0 >= qp_min && 0 <= qp_max;
+	if (!closest) {
+		/*
+		 * No candidate has produced a measurable bitstream yet. Try larger
+		 * quality improvements first, then enumerate remaining legal deltas.
+		 * Attempted SKIPPED candidates stay in the used set.
+		 */
+		const int32_t initial_steps[] = {16, 32, 48, 64, 96, 128};
+		for (size_t step = 0; step < sizeof(initial_steps) / sizeof(initial_steps[0]); step++) {
+			const int32_t value = -initial_steps[step];
+			if (value < qp_min || value > qp_max)
+				continue;
+			bool used = false;
+			for (size_t i = 0; i < count; i++) {
+				if ((measurements[i].attempted || measurements[i].valid) &&
+				    measurements[i].qp_delta == value) {
+					used = true;
+					break;
+				}
+			}
+			if (!used) {
+				*next_delta = value;
+				return true;
+			}
+		}
+		for (int32_t value = qp_min; value <= qp_max; value++) {
+			bool used = false;
+			for (size_t i = 0; i < count; i++) {
+				if ((measurements[i].attempted || measurements[i].valid) &&
+				    measurements[i].qp_delta == value) {
+					used = true;
+					break;
+				}
+			}
+			if (!used) {
+				*next_delta = value;
+				return true;
+			}
+		}
+		return false;
 	}
 
 	int32_t proposal = closest->qp_delta;
@@ -232,7 +269,8 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 		if (midpoint >= qp_min && midpoint <= qp_max) {
 			bool used = false;
 			for (size_t i = 0; i < count; i++) {
-				if (measurements[i].valid && measurements[i].qp_delta == midpoint) {
+				if ((measurements[i].attempted || measurements[i].valid) &&
+				    measurements[i].qp_delta == midpoint) {
 					used = true;
 					break;
 				}
@@ -272,7 +310,8 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 				continue;
 			bool used = false;
 			for (size_t i = 0; i < count; i++) {
-				if (measurements[i].valid && measurements[i].qp_delta == (int32_t)value) {
+				if ((measurements[i].attempted || measurements[i].valid) &&
+				    measurements[i].qp_delta == (int32_t)value) {
 					used = true;
 					break;
 				}

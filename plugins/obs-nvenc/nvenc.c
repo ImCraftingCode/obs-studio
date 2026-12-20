@@ -2657,7 +2657,8 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			.bitstream_size = output.size,
 			.qp_delta = frame->candidate_qp_delta[candidate_index],
 			.state_buffer_idx = frame->candidate_state_idx[candidate_index],
-			.valid = true,
+			.valid = !skipped_output,
+			.attempted = true,
 		};
 		frame->measurements[candidate_index] = measurement;
 		frame->candidate_completed++;

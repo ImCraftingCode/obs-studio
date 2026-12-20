@@ -710,6 +710,20 @@ static bool iterative_selection_logic_tests()
 
 	/* Feedback direction must follow measured error rather than candidate index. */
 	int32_t next_delta = 0;
+	struct nvenc_iterative_measurement skipped_only[] = {
+		{0.0, 0, 0, 0, false, true},
+	};
+	if (!nvenc_iterative_next_qp_delta(skipped_only, 1, target, -51, 51, &next_delta) ||
+	    next_delta != -16)
+		return false;
+	struct nvenc_iterative_measurement skipped_twice[] = {
+		{0.0, 0, 0, 0, false, true},
+		{0.0, 0, -16, 1, false, true},
+	};
+	if (!nvenc_iterative_next_qp_delta(skipped_twice, 2, target, -51, 51, &next_delta) ||
+	    next_delta != -32)
+		return false;
+
 	if (!nvenc_iterative_next_qp_delta(below, 3, target, -51, 51, &next_delta) || next_delta >= -4)
 		return false;
 	struct nvenc_iterative_measurement above[] = {{43.0, 120, 0, 0, true}};
