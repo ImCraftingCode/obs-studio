@@ -529,7 +529,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 		obs_property_float_set_suffix(p, " dB");
 		obs_property_set_long_description(p, obs_module_text("IterativeTargetPSNR.ToolTip"));
 		p = obs_properties_add_int(props, "iterative_max_iterations", obs_module_text("IterativeMaxIterations"), 2,
-					   16, 1);
+					   codec == CODEC_AV1 ? 32 : 16, 1);
 		obs_property_set_long_description(p, obs_module_text("IterativeMaxIterations.ToolTip"));
 	}
 

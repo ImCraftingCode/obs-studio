@@ -80,19 +80,39 @@ static const char *av1_nvenc_soft_get_name(void *type_data)
 	return "NVIDIA NVENC AV1 (Fallback)";
 }
 
-static inline int nv_get_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
+static inline bool nv_query_cap(struct nvenc_data *enc, NV_ENC_CAPS cap, int *value)
 {
-	if (!enc->session)
-		return 0;
+	if (!enc->session || !value)
+		return false;
 
 	NV_ENC_CAPS_PARAM param = {NV_ENC_CAPS_PARAM_VER};
-	int v = 0;
+	int queried_value = 0;
 
 	param.capsToQuery = cap;
-	if (NV_FAILED(nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &v)))
-		return 0;
+	if (NV_FAILED(nv.nvEncGetEncodeCaps(enc->session, enc->codec_guid, &param, &queried_value)))
+		return false;
 
-	return v;
+	*value = queried_value;
+	return true;
+}
+
+static inline int nv_get_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
+{
+	int value = 0;
+	return nv_query_cap(enc, cap, &value) ? value : -1;
+}
+
+static inline bool nv_has_cap(struct nvenc_data *enc, NV_ENC_CAPS cap)
+{
+	int value = 0;
+	return nv_query_cap(enc, cap, &value) && value != 0;
+}
+
+static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
+{
+	int state_advance_disabled = 1;
+	return nv_query_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE, &state_advance_disabled) &&
+	       state_advance_disabled == 0;
 }
 
 static bool nvenc_update(void *data, obs_data_t *settings)
@@ -249,7 +269,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
 
-	if (lossless && !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE)) {
+	if (lossless && !nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE)) {
 		NV_FAIL(obs_module_text("LosslessUnsupported"));
 		return false;
 	}
@@ -349,8 +369,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	if (enc->iterative_enabled) {
-		if (!nv_get_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE) ||
-		    !nv_get_cap(enc, NV_ENC_CAPS_OUTPUT_RECON_SURFACE)) {
+		if (!nv_supports_iterative_encoding(enc) || !nv_has_cap(enc, NV_ENC_CAPS_OUTPUT_RECON_SURFACE)) {
 			NV_FAIL(obs_module_text("IterativeUnsupported"));
 			return false;
 		}
@@ -382,7 +401,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	const bool lookahead_supported = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD) != 0;
+	const bool lookahead_supported = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_LOOKAHEAD);
 	const bool lookahead_requested = enc->uhq_tuning ? config->rcParams.enableLookahead != 0
 							 : enc->props.lookahead;
 	if (enc->uhq_tuning && !lookahead_requested) {
@@ -480,7 +499,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.aqStrength = (uint32_t)enc->props.aq_strength;
 		break;
 	case NVENC_AQ_TEMPORAL:
-		if (!nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)) {
+		if (!nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)) {
 			NV_FAIL(obs_module_text("TemporalAQUnsupported"));
 			return false;
 		}
@@ -494,7 +513,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	/* -------------------------- */
 	/* rate control               */
 
-	enc->can_change_bitrate = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
+	enc->can_change_bitrate = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
 
 	config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
 	config->rcParams.averageBitRate = bitrate * 1000;
@@ -629,7 +648,7 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		}
 
 		const int supported_ref_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE);
-		if ((supported_ref_modes & (int)bframe_ref_mode) != (int)bframe_ref_mode) {
+		if (supported_ref_modes < 0 || (supported_ref_modes & (int)bframe_ref_mode) != (int)bframe_ref_mode) {
 			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
 			return false;
 		}
@@ -641,7 +660,7 @@ static bool validate_codec_options(struct nvenc_data *enc)
 
 	if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_0) {
 		if (temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
-		    !nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
+		    !nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_TEMPORAL_FILTER)) {
 			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
 			return false;
 		}
@@ -1079,8 +1098,8 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 	UNUSED_PARAMETER(codec);
 	UNUSED_PARAMETER(encoder);
 
-	const bool support_10bit = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
-	const bool support_444 = nv_get_cap(enc, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
+	const bool support_10bit = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
+	const bool support_444 = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
 
 	video_t *video = obs_encoder_video(enc->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1163,12 +1182,13 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
-	if (enc->props.iterative_max_iterations < 2)
-		enc->iterative_max_iterations = 2;
-	else if (enc->props.iterative_max_iterations > 16)
-		enc->iterative_max_iterations = 16;
-	else
-		enc->iterative_max_iterations = (uint32_t)enc->props.iterative_max_iterations;
+	const uint32_t max_iterative_iterations = codec == CODEC_AV1 ? 32U : 16U;
+	int64_t configured_iterations = enc->props.iterative_max_iterations;
+	if (configured_iterations < 2)
+		configured_iterations = 2;
+	else if ((uint64_t)configured_iterations > max_iterative_iterations)
+		configured_iterations = max_iterative_iterations;
+	enc->iterative_max_iterations = (uint32_t)configured_iterations;
 
 	if (!isfinite(enc->props.iterative_target_psnr))
 		enc->props.iterative_target_psnr = 40.0;
