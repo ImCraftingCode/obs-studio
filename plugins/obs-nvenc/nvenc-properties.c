@@ -622,12 +622,14 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	obs_property_t *bframes = obs_properties_get(props, "bf");
 	if (bframes) {
 		obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
-		set_property_enabled(props, "bf", !uhq && !lossless);
+		/* Iterative mode keeps the user's B-frame structure but does not
+		 * allow changing it while the encoder's PTD/state pipeline is active. */
+		set_property_enabled(props, "bf", !uhq && !lossless && !iterative);
 	}
 
 	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
 	if (bref) {
-		set_property_enabled(props, "bframe_ref_mode", !uhq && !lossless);
+		set_property_enabled(props, "bframe_ref_mode", !uhq && !lossless && !iterative);
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
