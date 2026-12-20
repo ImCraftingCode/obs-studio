@@ -1746,15 +1746,30 @@ static void add_roi(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const uint8_t *reconstructed,
 				    size_t reconstructed_pitch, uint32_t width, uint32_t height, bool ten_bit)
 {
-	if (!frame || !frame->data[0] || !reconstructed || !frame->linesize[0])
+	if (!frame || !frame->data[0] || !reconstructed || !width || !height || !frame->linesize[0])
+		return -1.0;
+
+	const size_t bytes_per_sample = ten_bit ? sizeof(uint16_t) : sizeof(uint8_t);
+	if ((size_t)width > SIZE_MAX / bytes_per_sample)
+		return -1.0;
+
+	const size_t row_bytes = (size_t)width * bytes_per_sample;
+	if ((size_t)frame->linesize[0] < row_bytes || reconstructed_pitch < row_bytes)
+		return -1.0;
+	if ((size_t)height > SIZE_MAX / frame->linesize[0] ||
+	    (size_t)height > SIZE_MAX / reconstructed_pitch)
+		return -1.0;
+
+	const uint64_t sample_count = (uint64_t)width * (uint64_t)height;
+	const uint64_t peak_sample = ten_bit ? 1023U : 255U;
+	const uint64_t max_squared_error = peak_sample * peak_sample;
+	if (!sample_count || sample_count > UINT64_MAX / max_squared_error)
 		return -1.0;
 
 	uint64_t squared_error = 0;
-	const uint64_t sample_count = (uint64_t)width * height;
-
 	for (uint32_t y = 0; y < height; y++) {
-		const uint8_t *source_row = frame->data[0] + (ptrdiff_t)y * frame->linesize[0];
-		const uint8_t *recon_row = reconstructed + y * reconstructed_pitch;
+		const uint8_t *source_row = frame->data[0] + (size_t)y * frame->linesize[0];
+		const uint8_t *recon_row = reconstructed + (size_t)y * reconstructed_pitch;
 
 		if (ten_bit) {
 			const uint16_t *source = (const uint16_t *)source_row;
@@ -1888,8 +1903,17 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	candidate_map = bmalloc(base_params.qpDeltaMapSize);
 	const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
-	const size_t reconstructed_pitch = (size_t)enc->cx * (ten_bit ? 2 : 1);
-	const size_t reconstructed_size = reconstructed_pitch * enc->cy;
+	const size_t bytes_per_sample = ten_bit ? sizeof(uint16_t) : sizeof(uint8_t);
+	if (!enc->cx || !enc->cy || (size_t)enc->cx > SIZE_MAX / bytes_per_sample) {
+		error("Invalid dimensions for iterative reconstructed-frame allocation.");
+		goto cleanup;
+	}
+	const size_t reconstructed_pitch = (size_t)enc->cx * bytes_per_sample;
+	if ((size_t)enc->cy > SIZE_MAX / reconstructed_pitch) {
+		error("Iterative reconstructed-frame allocation size overflows size_t.");
+		goto cleanup;
+	}
+	const size_t reconstructed_size = reconstructed_pitch * (size_t)enc->cy;
 	reconstructed = bmalloc(reconstructed_size);
 	if (!candidate_map || !reconstructed) {
 		error("Failed to allocate iterative NVENC candidate buffers.");
