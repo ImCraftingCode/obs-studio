@@ -834,8 +834,8 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 
-	/* Dynamic reconfiguration waits until lookahead-retained frames,
-	 * candidate states, output buffers and deferred display outputs are clear. */
+	/* Only encoder-submitted frames block a rate change; frames retained solely
+	 * by external lookahead may be encoded with the new rate-control config. */
 	bool safe_slots[3] = {false, false, false};
 	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 0))
 		return false;

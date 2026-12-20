@@ -129,8 +129,9 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc)
 	NV_ENC_RECONFIGURE_PARAMS params = {0};
 	params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
 	params.reInitEncodeParams = enc->params;
+	/* This call changes only bitrate/quality rate-control values. Preserve the
+	 * current GOP and reference chain; no IDR is required for a rate change. */
 	params.resetEncoder = 1;
-	params.forceIDR = 1;
 
 	if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params)))
 		return false;
@@ -2156,22 +2157,28 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
 	if (!enc->iterative_reconfigure_pending)
 		return true;
 
+	uint32_t pending_encode_frames = 0;
 	uint32_t pending_display_outputs = 0;
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		const struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
-		if (frame && frame->state_restored && frame->overlay_pending)
+		if (!frame)
+			continue;
+		/*
+		 * Frames retained only by the external-lookahead queue have not yet
+		 * entered PTD encoding. A bitrate reconfigure can be applied before
+		 * those frames are submitted. Submitted frames and AV1 overlays must
+		 * remain drained so a candidate set can never span two RC configs.
+		 */
+		if (frame->encode_submitted)
+			pending_encode_frames++;
+		if (frame->state_restored && frame->overlay_pending)
 			pending_display_outputs++;
 	}
 
-	/*
-	 * External-lookahead inputs, candidate states, delayed output, deferred
-	 * PTD frames and AV1 overlays must all be drained before resetting the
-	 * encoder's rate-control state.
-	 */
 	if (!nvenc_iterative_reconfigure_safe(enc->iterative_state_slots, enc->iterative_state_buffer_count,
-					      (uint32_t)enc->iterative_frames.num,
-					      (uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
-					      enc->iterative_deferred_count, pending_display_outputs))
+					      pending_encode_frames, (uint32_t)enc->buffers_queued,
+					      enc->iterative_ready_outputs, enc->iterative_deferred_count,
+					      pending_display_outputs))
 		return true;
 
 	return nvenc_apply_reconfigure(enc);
