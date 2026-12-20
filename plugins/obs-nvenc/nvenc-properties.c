@@ -708,6 +708,10 @@ static bool nvenc_device_modified(void *priv, obs_properties_t *props, obs_prope
 	UNUSED_PARAMETER(property);
 	const enum codec_type codec = *(const enum codec_type *)priv;
 
+	/* Clear a stale H.264 iterative setting before any generic callback
+	 * (including iterative_modified via rate_control_modified) reads it. */
+	nvenc_sanitize_settings_iterative(codec, settings);
+
 	/*
 	 * A previous GPU selection may have disabled every codec control. Reset
 	 * those enable states before reapplying the current rate-control/tuning
