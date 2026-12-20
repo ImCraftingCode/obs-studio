@@ -2369,7 +2369,8 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	enc->iterative_last_dts = dts;
 	enc->iterative_has_last_dts = true;
 
-	if (!nvenc_iterative_release_frame(enc, frame, frame->needs_overlay))
+	/* Preserve the selected packet until it is either queued or packed. */
+	if (!nvenc_iterative_release_frame(enc, frame, true))
 		return false;
 
 	frame->state_restored = true;
