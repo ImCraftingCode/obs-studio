@@ -1159,7 +1159,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->codec = codec;
 	enc->first_packet = true;
 	enc->non_texture = !texture;
-	enc->iterative_frame_idx = 1;
+	enc->iterative_frame_idx = 0;
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = enc->props.iterative_encoding;
@@ -1769,6 +1769,16 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	enc->packet_timebase_num = packet->timebase_num;
 	*received_packet = false;
 
+	/*
+	 * PTD-managed iterative encoding requires the initial reference frame
+	 * to advance the encoder normally. The first frame is therefore encoded
+	 * once; subsequent IP-only frames use the iterative state buffers.
+	 */
+	if (enc->iterative_frame_idx == 0) {
+		struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
+		return nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, packet, received_packet);
+	}
+
 	int8_t *candidate_map = NULL;
 	uint8_t *reconstructed = NULL;
 	struct nvenc_packet best_packet = {0};
@@ -2063,7 +2073,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.inputHeight = enc->cy;
 	params.inputPitch = enc->cx;
 	params.outputBitstream = bs->ptr;
-	params.frameIdx = (uint32_t)pts;
+	params.frameIdx = enc->iterative_enabled ? enc->iterative_frame_idx : (uint32_t)pts;
 
 	if (enc->non_texture) {
 		params.bufferFmt = enc->surface_format;
@@ -2102,6 +2112,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	enc->encode_started = true;
 	enc->buffers_queued++;
+	if (enc->iterative_enabled)
+		enc->iterative_frame_idx++;
 
 	if (++enc->next_bitstream == enc->buf_count) {
 		enc->next_bitstream = 0;
