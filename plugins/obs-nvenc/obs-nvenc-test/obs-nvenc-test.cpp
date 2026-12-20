@@ -227,7 +227,12 @@ struct CUDACtx {
 			return false;
 		}
 
-		return cu->cuCtxCreate(&ctx, 0, dev) == CUDA_SUCCESS;
+		CUcontext created_ctx = nullptr;
+		if (cu->cuCtxCreate(&created_ctx, 0, dev) != CUDA_SUCCESS)
+			return false;
+
+		ctx = created_ctx;
+		return true;
 	}
 
 	string GetPCIBusId()
@@ -278,7 +283,12 @@ struct NVSession {
 		params.device = ctx.ctx;
 		params.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
 
-		return nv.nvEncOpenEncodeSessionEx(&params, &ptr);
+		void *created_session = nullptr;
+		const NVENCSTATUS status = nv.nvEncOpenEncodeSessionEx(&params, &created_session);
+		if (status == NV_ENC_SUCCESS)
+			ptr = created_session;
+
+		return status;
 	}
 };
 
@@ -348,7 +358,8 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 	}
 
 	auto res = nvSession.OpenSession(cudaCtx);
-	session_limit = session_limit || res == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY;
+	session_limit = session_limit || res == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY ||
+			res == NV_ENC_ERR_OUT_OF_MEMORY;
 	if (res != NV_ENC_SUCCESS) {
 		return false;
 	}
