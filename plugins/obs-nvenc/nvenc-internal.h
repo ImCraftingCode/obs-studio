@@ -99,7 +99,6 @@ struct nvenc_iterative_frame {
 	struct nvenc_iterative_measurement best_measurement;
 	struct nvenc_packet best_packet;
 	int64_t committed_dts;
-	bool seed;
 	bool encode_submitted;
 	bool state_restored;
 	bool deferred;

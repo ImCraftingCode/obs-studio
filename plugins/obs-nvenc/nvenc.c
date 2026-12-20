@@ -1580,6 +1580,38 @@ static void nvenc_destroy(void *data)
 	bfree(enc);
 }
 
+static bool nvenc_get_sequence_header(struct nvenc_data *enc)
+{
+	if (!enc->first_packet)
+		return true;
+
+	NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
+	uint8_t buffer[NV_MAX_SEQ_HDR_LEN] = {0};
+	uint32_t size = 0;
+
+	payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+	payload.spsppsBuffer = buffer;
+	payload.inBufferSize = sizeof(buffer);
+	payload.outSPSPPSPayloadSize = &size;
+
+	if (NV_FAILED(nv.nvEncGetSequenceParams(enc->session, &payload))) {
+		error("Failed to retrieve NVENC sequence parameters.");
+		return false;
+	}
+	if (!size || size > sizeof(buffer)) {
+		error("Invalid NVENC sequence header size: %u (maximum %zu)", size, sizeof(buffer));
+		return false;
+	}
+
+	enc->header = bmemdup(buffer, size);
+	if (!enc->header)
+		return false;
+
+	enc->header_size = size;
+	enc->first_packet = false;
+	return true;
+}
+
 static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 {
 	void *s = enc->session;
@@ -1603,32 +1635,8 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 
 		/* ---------------- */
 
-		if (enc->first_packet) {
-			NV_ENC_SEQUENCE_PARAM_PAYLOAD payload = {0};
-			uint8_t buf[NV_MAX_SEQ_HDR_LEN] = {0};
-			uint32_t size = 0;
-
-			payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
-			payload.spsppsBuffer = buf;
-			payload.inBufferSize = sizeof(buf);
-			payload.outSPSPPSPayloadSize = &size;
-
-			if (NV_FAILED(nv.nvEncGetSequenceParams(s, &payload)))
-				return false;
-
-			if (!size || size > sizeof(buf)) {
-				error("Invalid sequence header size returned by NVENC: %u (maximum %zu)", size,
-				      sizeof(buf));
-				return false;
-			}
-
-			enc->header = bmemdup(buf, size);
-			if (!enc->header)
-				return false;
-
-			enc->header_size = size;
-			enc->first_packet = false;
-		}
+		if (!nvenc_get_sequence_header(enc))
+			return false;
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bs->ptr;
@@ -2143,6 +2151,9 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	    frame->input_surface_idx >= enc->surfaces.num)
 		return false;
 
+	if (!nvenc_get_sequence_header(enc))
+		return false;
+
 	if (!nvenc_iterative_apply_pending_reconfigure(enc))
 		return false;
 
@@ -2644,32 +2655,18 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 		enc->iterative_lookahead_ready_count--;
 		frame->encode_submitted = true;
 
-		if (frame->seed) {
-			frame->frame_idx = enc->iterative_frame_idx;
-			struct nv_cuda_surface *surface = &enc->surfaces.array[frame->input_surface_idx];
-			struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
+		if (!nvenc_iterative_take_frame_index(&enc->iterative_frame_idx, &frame->frame_idx)) {
+			error("NVENC iterative frame index exhausted; refusing to wrap the monotonic frame index.");
+			return false;
+		}
 
-			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts,
-					       packet, received_packet))
-				return false;
-			if (!nvenc_iterative_remove_frame(enc, frame))
-				return false;
-			if (*received_packet)
-				return true;
-		} else {
-			if (!nvenc_iterative_take_frame_index(&enc->iterative_frame_idx, &frame->frame_idx)) {
-				error("NVENC iterative frame index exhausted; refusing to wrap the monotonic frame index.");
-				return false;
-			}
-
-			if (!nvenc_iterative_submit_candidate(enc, frame))
-				return false;
-			if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
-				return false;
-			if (enc->packets.num) {
-				nvenc_take_packet(enc, packet, received_packet);
-				return true;
-			}
+		if (!nvenc_iterative_submit_candidate(enc, frame))
+			return false;
+		if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+			return false;
+		if (enc->packets.num) {
+			nvenc_take_packet(enc, packet, received_packet);
+			return true;
 		}
 	}
 
@@ -2809,21 +2806,16 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	queued->pts = frame->pts;
 	queued->duration = packet->timebase_num > 0 ? (uint64_t)packet->timebase_num : 1;
 	queued->source_luma_pitch = (uint32_t)row_bytes;
-	queued->seed = !enc->encode_started && enc->iterative_frames.num == 0 &&
-		       enc->iterative_frame_idx == 0;
+	queued->source_luma = bmalloc(row_bytes * (size_t)enc->cy);
+	if (!queued->source_luma) {
+		bfree(queued);
+		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative source-luma allocation failure");
+		return false;
+	}
 
-	if (!queued->seed) {
-		queued->source_luma = bmalloc(row_bytes * (size_t)enc->cy);
-		if (!queued->source_luma) {
-			bfree(queued);
-			nvenc_unmap_iterative_input(enc, surface, "NVENC iterative source-luma allocation failure");
-			return false;
-		}
-
-		for (uint32_t y = 0; y < enc->cy; y++) {
-			memcpy(queued->source_luma + (size_t)y * row_bytes,
-			       frame->data[0] + (size_t)y * frame->linesize[0], row_bytes);
-		}
+	for (uint32_t y = 0; y < enc->cy; y++) {
+		memcpy(queued->source_luma + (size_t)y * row_bytes,
+		       frame->data[0] + (size_t)y * frame->linesize[0], row_bytes);
 	}
 
 	da_push_back(enc->iterative_frames, &queued);
@@ -2833,10 +2825,8 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		NV_ENC_LOOKAHEAD_PIC_PARAMS lookahead = {NV_ENC_LOOKAHEAD_PIC_PARAMS_VER};
 		lookahead.inputBuffer = surface->mapped_res;
 		lookahead.bufferFmt = enc->surface_format;
-		lookahead.encodePicFlags = queued->seed
-						   ? 0
-						   : NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
-							     NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
+		lookahead.encodePicFlags = NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE |
+					   NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
 
 		NVENCSTATUS status = nv.nvEncLookaheadPicture(enc->session, &lookahead);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
@@ -2871,6 +2861,11 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet)
 {
+	if (enc->iterative_enabled) {
+		error("Internal error: iterative input reached the conventional single-pass encoder path.");
+		return false;
+	}
+
 	enc->packet_timebase_num = packet->timebase_num;
 
 	NV_ENC_PIC_PARAMS params = {0};
@@ -2878,14 +2873,11 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = pic;
 	params.inputTimeStamp = (uint64_t)pts;
-	params.inputDuration = enc->iterative_enabled
-				? (enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1)
-				: 0;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
 	params.outputBitstream = bs->ptr;
-	params.frameIdx = enc->iterative_enabled ? enc->iterative_frame_idx : (uint32_t)pts;
+	params.frameIdx = (uint32_t)pts;
 
 	if (enc->non_texture) {
 		params.bufferFmt = enc->surface_format;
@@ -2915,16 +2907,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		add_roi(enc, &params);
 
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
-	if (enc->iterative_enabled && err == NV_ENC_ERR_NEED_MORE_INPUT) {
-		/*
-		 * The first iterative input is the normal reference seed and must
-		 * advance encoder state. It is submitted only after external lookahead
-		 * reports readiness; a deferred seed would leave no selected state
-		 * from which the PTD iterative chain can continue.
-		 */
-		error("NVENC deferred the iterative reference seed after lookahead readiness.");
-		return false;
-	}
+
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		nv_failed(enc->encoder, err, __FUNCTION__, "nvEncEncodePicture");
 		return false;
@@ -2934,9 +2917,6 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	deque_push_back(&enc->dts_list, &pts, sizeof(pts));
 	enc->encode_started = true;
 	enc->buffers_queued++;
-	if (enc->iterative_enabled)
-		enc->iterative_frame_idx++;
-
 	if (++enc->next_bitstream == enc->buf_count) {
 		enc->next_bitstream = 0;
 	}
