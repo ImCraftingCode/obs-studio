@@ -307,6 +307,33 @@ bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surfa
 	return true;
 }
 
+bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
+			  size_t destination_pitch)
+{
+	if (!surface || !surface->ptr || !destination)
+		return false;
+
+	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2 : 1;
+	const size_t row_bytes = (size_t)enc->cx * bytes_per_sample;
+	CUDA_MEMCPY2D copy = {0};
+	copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+	copy.srcDevice = surface->ptr;
+	copy.srcPitch = surface->pitch;
+	copy.dstMemoryType = CU_MEMORYTYPE_HOST;
+	copy.dstHost = destination;
+	copy.dstPitch = destination_pitch;
+	copy.WidthInBytes = row_bytes;
+	copy.Height = enc->cy;
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return false;
+
+	bool success = cuda_error_check(enc, cu->cuMemcpy2D(&copy), __FUNCTION__, "cuMemcpy2D(recon)");
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
+	return success;
+}
+
 void cuda_free_recon_surfaces(struct nvenc_data *enc)
 {
 	if (!enc->cu_ctx || !enc->recon_surfaces.num)
@@ -467,6 +494,9 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 
 	/* ------------------------------------ */
 	/* do actual encode call                */
+
+	if (enc->iterative_enabled)
+		return nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
 
 	return nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, packet, received_packet);
 }

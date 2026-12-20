@@ -252,6 +252,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
+	if (enc->iterative_enabled && lossless) {
+		NV_FAIL(obs_module_text("IterativeLosslessConflict"));
+		return false;
+	}
+
 	NVENCSTATUS err;
 
 	video_t *video = obs_encoder_video(enc->encoder);
@@ -265,7 +270,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	GUID nv_preset = get_nv_preset(enc->props.preset);
 	NV_ENC_TUNING_INFO nv_tuning = get_nv_tuning(enc->props.tune);
-	NV_ENC_MULTI_PASS nv_multipass = get_nv_multipass(enc->props.multipass);
+	NV_ENC_MULTI_PASS nv_multipass = enc->iterative_enabled ? NV_ENC_MULTI_PASS_DISABLED :
+		get_nv_multipass(enc->props.multipass);
 
 	if (nv_tuning == NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY && enc->codec == CODEC_H264) {
 		warn("UHQ tuning is supported only for HEVC and AV1; using High Quality tuning for H.264.");
@@ -288,6 +294,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 #else
 	enc->uhq_tuning = false;
 #endif
+
+	if (enc->iterative_enabled && enc->uhq_tuning) {
+		NV_FAIL(obs_module_text("IterativeUHQConflict"));
+		return false;
+	}
 
 	/* -------------------------- */
 	/* get preset default config  */
@@ -333,6 +344,32 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		enc->props.bf = legacy_frame_interval_p > 1 ? legacy_frame_interval_p - 1 : 0;
 	} else {
 		config->frameIntervalP = gop_size == 1 ? 0 : (int32_t)enc->props.bf + 1;
+	}
+
+	if (enc->iterative_enabled) {
+		if (!nv_get_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE) ||
+		    !nv_get_cap(enc, NV_ENC_CAPS_OUTPUT_RECON_SURFACE)) {
+			NV_FAIL(obs_module_text("IterativeUnsupported"));
+			return false;
+		}
+		config->frameIntervalP = 1;
+		enc->props.bf = 0;
+		enc->props.bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
+		enc->props.lookahead = false;
+		enc->props.temporal_filter = false;
+		enc->props.aq_mode = enc->props.aq_mode == NVENC_AQ_TEMPORAL ? NVENC_AQ_DISABLED : enc->props.aq_mode;
+		config->rcParams.enableLookahead = 0;
+#ifdef NVENC_12_1_OR_LATER
+		config->rcParams.enableExtLookahead = 0;
+		enc->params.numStateBuffers = enc->iterative_max_iterations;
+		enc->params.enableReconFrameOutput = 1;
+#endif
+		config->rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+		config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
+#ifdef NVENC_12_1_OR_LATER
+		enc->params.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+#endif
+		enc->output_delay = 0;
 	}
 
 	/* Look-ahead */
@@ -1116,6 +1153,12 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->non_texture = !texture;
 
 	nvenc_properties_read(&enc->props, settings);
+	enc->iterative_enabled = enc->props.iterative_encoding;
+	enc->iterative_max_iterations = (uint32_t)enc->props.iterative_max_iterations;
+	if (enc->iterative_max_iterations < 1)
+		enc->iterative_max_iterations = 1;
+	if (enc->iterative_max_iterations > 16)
+		enc->iterative_max_iterations = 16;
 
 	NV_ENCODE_API_FUNCTION_LIST init = {NV_ENCODE_API_FUNCTION_LIST_VER};
 
@@ -1165,6 +1208,9 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	if (!cuda_init_surfaces(enc))
 		goto fail;
 #endif
+
+	if (enc->iterative_enabled && !cuda_init_recon_surfaces(enc))
+		goto fail;
 
 	enc->codec = codec;
 
@@ -1232,6 +1278,11 @@ static void *nvenc_create_base(enum codec_type codec, obs_data_t *settings, obs_
 				       " non-texture encoder");
 			goto reroute;
 		}
+	}
+
+	if (texture && obs_data_get_bool(settings, "iterative_encoding")) {
+		blog(LOG_INFO, "[obs-nvenc] iterative encoding requires retained CPU frames; routing through CUDA soft encoder");
+		goto reroute;
 	}
 
 	if (texture && !obs_encoder_video_tex_active(encoder, VIDEO_FORMAT_NV12) &&
@@ -1327,6 +1378,7 @@ static void nvenc_destroy(void *data)
 #else
 	cuda_opengl_free(enc);
 #endif
+	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
 
 	if (enc->session) {
@@ -1359,6 +1411,7 @@ static void nvenc_destroy(void *data)
 		bfree(enc->packets.array[i].data);
 	da_free(enc->packets);
 
+	da_free(enc->recon_surfaces);
 	da_free(enc->surfaces);
 	da_free(enc->input_textures);
 	da_free(enc->bitstreams);
