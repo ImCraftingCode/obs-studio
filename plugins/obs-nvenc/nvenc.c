@@ -1816,85 +1816,97 @@ struct roi_params {
 static void roi_cb(void *param, struct obs_encoder_roi *roi)
 {
 	const struct roi_params *rp = param;
+	if (!rp || !roi || !rp->map || !rp->mb_size || roi->right <= roi->left ||
+	    roi->bottom <= roi->top || !isfinite(roi->priority))
+		return;
 
-	int8_t qp_val;
-	/* AV1 has a larger QP range than HEVC/H.264 */
-	if (rp->av1) {
-		qp_val = (int8_t)(-128.0f * roi->priority);
-	} else {
-		qp_val = (int8_t)(-51.0f * roi->priority);
-	}
+	const int qp_limit = rp->av1 ? 128 : 51;
+	double delta = -(double)qp_limit * roi->priority;
+	if (delta < -qp_limit)
+		delta = -qp_limit;
+	else if (delta > qp_limit - 1)
+		delta = qp_limit - 1;
+	const int8_t qp_val = (int8_t)delta;
 
 	const uint32_t roi_left = roi->left / rp->mb_size;
 	const uint32_t roi_top = roi->top / rp->mb_size;
 	const uint32_t roi_right = (roi->right - 1) / rp->mb_size;
 	const uint32_t roi_bottom = (roi->bottom - 1) / rp->mb_size;
 
-	for (uint32_t mb_y = 0; mb_y < rp->mb_height; mb_y++) {
-		if (mb_y < roi_top || mb_y > roi_bottom)
-			continue;
+	if (roi_left >= rp->mb_width || roi_top >= rp->mb_height)
+		return;
 
-		for (uint32_t mb_x = 0; mb_x < rp->mb_width; mb_x++) {
-			if (mb_x < roi_left || mb_x > roi_right)
-				continue;
-
-			rp->map[mb_y * rp->mb_width + mb_x] = qp_val;
+	const uint32_t right = roi_right < rp->mb_width ? roi_right : rp->mb_width - 1;
+	const uint32_t bottom = roi_bottom < rp->mb_height ? roi_bottom : rp->mb_height - 1;
+	for (uint32_t mb_y = roi_top; mb_y <= bottom; mb_y++) {
+		for (uint32_t mb_x = roi_left; mb_x <= right; mb_x++) {
+			const size_t index = (size_t)mb_y * rp->mb_width + mb_x;
+			rp->map[index] = qp_val;
 		}
 	}
 }
 
-static void add_roi(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
+static bool add_roi(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 {
-	const uint32_t increment = obs_encoder_get_roi_increment(enc->encoder);
+	if (!enc || !params || !enc->cx || !enc->cy)
+		return false;
 
+	const uint32_t increment = obs_encoder_get_roi_increment(enc->encoder);
 	if (enc->roi_map && enc->roi_increment == increment) {
+		if (!enc->roi_map_size || enc->roi_map_size > UINT32_MAX)
+			return false;
 		params->qpDeltaMap = enc->roi_map;
 		params->qpDeltaMapSize = (uint32_t)enc->roi_map_size;
-		return;
+		return true;
 	}
 
 	uint32_t mb_size = 0;
 	switch (enc->codec) {
 	case CODEC_H264:
-		/* H.264 is always 16x16 */
 		mb_size = 16;
 		break;
 	case CODEC_HEVC:
-		/* HEVC can be 16x16, 32x32, or 64x64, but NVENC is always 32x32 */
 		mb_size = 32;
 		break;
 	case CODEC_AV1:
-		/* AV1 can be 64x64 or 128x128, but NVENC is always 64x64 */
 		mb_size = 64;
 		break;
+	default:
+		return false;
 	}
 
-	const uint32_t mb_width = (enc->cx + mb_size - 1) / mb_size;
-	const uint32_t mb_height = (enc->cy + mb_size - 1) / mb_size;
-	const size_t map_size = mb_width * mb_height * sizeof(int8_t);
+	const size_t mb_width = (size_t)(enc->cx / mb_size) + (enc->cx % mb_size != 0);
+	const size_t mb_height = (size_t)(enc->cy / mb_size) + (enc->cy % mb_size != 0);
+	if (!mb_width || !mb_height || mb_width > SIZE_MAX / mb_height)
+		return false;
 
-	if (map_size != enc->roi_map_size) {
-		enc->roi_map = brealloc(enc->roi_map, map_size);
+	const size_t map_size = mb_width * mb_height;
+	if (!map_size || map_size > UINT32_MAX)
+		return false;
+
+	if (!enc->roi_map || map_size != enc->roi_map_size) {
+		int8_t *new_map = brealloc(enc->roi_map, map_size);
+		if (!new_map)
+			return false;
+		enc->roi_map = new_map;
 		enc->roi_map_size = map_size;
 	}
 
-	memset(enc->roi_map, 0, enc->roi_map_size);
-
+	memset(enc->roi_map, 0, map_size);
 	struct roi_params par = {
-		.mb_width = mb_width,
-		.mb_height = mb_height,
+		.mb_width = (uint32_t)mb_width,
+		.mb_height = (uint32_t)mb_height,
 		.mb_size = mb_size,
 		.av1 = enc->codec == CODEC_AV1,
 		.map = enc->roi_map,
 	};
-
 	obs_encoder_enum_roi(enc->encoder, roi_cb, &par);
 
 	enc->roi_increment = increment;
 	params->qpDeltaMap = enc->roi_map;
 	params->qpDeltaMapSize = (uint32_t)map_size;
+	return true;
 }
-
 static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const uint8_t *reconstructed,
 				    size_t reconstructed_pitch, uint32_t width, uint32_t height, bool ten_bit)
 {
@@ -2275,12 +2287,11 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 #endif
 
-	add_roi(enc, &params);
-	if (!params.qpDeltaMap || !params.qpDeltaMapSize) {
+	if (!add_roi(enc, &params) || !params.qpDeltaMap || !params.qpDeltaMapSize) {
 		cuda_unmap_recon_surface(enc, recon);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
-		error("Iterative NVENC quality search received an empty QP delta map.");
+		error("Failed to allocate the iterative NVENC QP delta map.");
 		return false;
 	}
 
@@ -2934,9 +2945,11 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	}
 #endif
 
-	/* Add ROI map if enabled */
-	if (obs_encoder_has_roi(enc->encoder))
-		add_roi(enc, &params);
+	/* Add ROI map if enabled. */
+	if (obs_encoder_has_roi(enc->encoder) && !add_roi(enc, &params)) {
+		error("Failed to allocate the NVENC region-of-interest QP map.");
+		return false;
+	}
 
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
 
