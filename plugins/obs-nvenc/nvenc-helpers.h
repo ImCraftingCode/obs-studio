@@ -32,6 +32,13 @@ enum codec_type {
 	CODEC_AV1,
 };
 
+/* Iterative encoding is available only for HEVC and AV1. H.264 uses the
+ * normal path even if a saved profile still has iterative_encoding=true. */
+static inline bool nvenc_codec_supports_iterative(enum codec_type codec)
+{
+	return codec == CODEC_HEVC || codec == CODEC_AV1;
+}
+
 static const char *get_codec_name(enum codec_type type)
 {
 	switch (type) {

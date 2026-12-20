@@ -653,7 +653,12 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	 */
 	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
 	const int available_iterations = state_buffer_count - effective_bframes;
-	const bool iterative_available = !lossless && caps->iterative_encoding && caps->recon_output &&
+	/* Normalize a stale H.264 iterative setting before any callback uses it. */
+	if (!nvenc_codec_supports_iterative(codec) && obs_data_get_bool(settings, "iterative_encoding"))
+		obs_data_set_bool(settings, "iterative_encoding", false);
+
+	const bool iterative_available = nvenc_codec_supports_iterative(codec) && !lossless &&
+					 caps->iterative_encoding && caps->recon_output &&
 					 available_iterations >= 2;
 	set_property_enabled(props, "iterative_encoding", iterative_available);
 	if (iterative_available) {
@@ -818,7 +823,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	add_tune("ull");
 #undef add_tune
 
-	if (caps->iterative_encoding && caps->recon_output) {
+	if (nvenc_codec_supports_iterative(codec) && caps->iterative_encoding && caps->recon_output) {
 		p = obs_properties_add_bool(props, "iterative_encoding", obs_module_text("IterativeEncoding"));
 		obs_property_set_long_description(p, obs_module_text("IterativeEncoding.ToolTip"));
 		obs_property_set_modified_callback2(p, iterative_modified_device, (void *)&property_codec_contexts[codec]);

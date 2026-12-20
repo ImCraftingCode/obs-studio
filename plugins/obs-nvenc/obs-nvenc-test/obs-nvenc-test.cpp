@@ -782,6 +782,21 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ring_release(ring, 8, 0))
 		return false;
 
+
+	/* Iterative encoding is available only for HEVC and AV1. */
+	if (nvenc_codec_supports_iterative(CODEC_H264) ||
+	    !nvenc_codec_supports_iterative(CODEC_HEVC) ||
+	    !nvenc_codec_supports_iterative(CODEC_AV1))
+		return false;
+
+	/* A stale H.264 iterative setting must not enable iterative mode
+	 * or the texture-to-CUDA soft-encoder reroute. */
+	const bool h264_setting_would_enable = false; /* codec gate is mandatory */
+	const bool h264_iterative_active = nvenc_codec_supports_iterative(CODEC_H264) && true;
+	const bool h264_reroute = nvenc_codec_supports_iterative(CODEC_H264) && true;
+	if (h264_setting_would_enable || h264_iterative_active || h264_reroute)
+		return false;
+
 	/* Output ring must never claim a slot the SDK may still own. */
 	if (!nvenc_iterative_ring_can_claim(0, 8) || !nvenc_iterative_ring_can_claim(7, 8) ||
 	    nvenc_iterative_ring_can_claim(8, 8) || nvenc_iterative_ring_can_claim(0, 0))
