@@ -1452,8 +1452,27 @@ static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_s
 static void nvenc_destroy(void *data)
 {
 	struct nvenc_data *enc = data;
+	bool iterative_drain_succeeded = true;
 
-	if (enc->encode_started && !enc->eos_sent) {
+	/* The normal OBS stop path invokes flush before destroy. Also drain here
+	 * so initialization/runtime error paths cannot abandon frames retained
+	 * by the external-lookahead pipeline. */
+	if (enc->iterative_enabled && (enc->encode_started || enc->iterative_frames.num)) {
+		struct encoder_packet discarded_packet = {0};
+		discarded_packet.timebase_num = (int32_t)enc->packet_timebase_num;
+
+		bool received_packet = false;
+		do {
+			if (!nvenc_flush(enc, &discarded_packet, &received_packet)) {
+				iterative_drain_succeeded = false;
+				error("Failed to drain iterative NVENC output during encoder destruction.");
+				break;
+			}
+		} while (received_packet);
+	}
+
+	if (enc->encode_started && !enc->eos_sent &&
+	    (!enc->iterative_enabled || iterative_drain_succeeded)) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
