@@ -691,7 +691,19 @@ static bool validate_codec_options(struct nvenc_data *enc)
 			NV_FAIL(obs_module_text("TemporalFilterUnsupported"));
 			return false;
 		}
-		if (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay) {
+
+		bool iterative_external_lookahead = false;
+#ifdef NVENC_12_1_OR_LATER
+		iterative_external_lookahead = enc->iterative_enabled && enc->params.enablePTD &&
+					       enc->iterative_external_lookahead &&
+					       config->rcParams.enableExtLookahead &&
+					       !config->rcParams.enableLookahead;
+#endif
+		/* Conventional temporal filtering requires the legacy B-frame
+		 * structure. SDK 12.1+ explicitly supports it with iterative PTD
+		 * when external lookahead is enabled, including IP-only coding. */
+		if (!iterative_external_lookahead &&
+		    (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay)) {
 			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
 			return false;
 		}
@@ -703,8 +715,14 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		return false;
 	}
 
+	bool uhq_lookahead_enabled = config->rcParams.enableLookahead != 0;
+#ifdef NVENC_12_1_OR_LATER
+	if (enc->iterative_enabled && enc->iterative_external_lookahead)
+		uhq_lookahead_enabled = uhq_lookahead_enabled || config->rcParams.enableExtLookahead != 0;
+#endif
+
 	if (enc->uhq_tuning &&
-	    (!config->rcParams.enableLookahead || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
+	    (!uhq_lookahead_enabled || temporal_filter_level != NV_ENC_TEMPORAL_FILTER_LEVEL_4 ||
 	     !config->rcParams.disableIadapt || !config->rcParams.disableBadapt)) {
 		NV_FAIL(obs_module_text("UHQPresetInvalid"));
 		return false;
