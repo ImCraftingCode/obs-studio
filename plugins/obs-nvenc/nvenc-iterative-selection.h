@@ -71,11 +71,12 @@ static inline bool nvenc_iterative_is_av1_non_displayable(uint32_t frame_idx, ui
 }
 
 static inline bool nvenc_iterative_reconfigure_safe(const bool *state_slots, uint32_t state_slot_count,
-						     uint32_t buffers_queued, uint32_t ready_outputs,
-						     uint32_t deferred_frames, uint32_t pending_display_outputs)
+						     uint32_t pending_frames, uint32_t buffers_queued,
+						     uint32_t ready_outputs, uint32_t deferred_frames,
+						     uint32_t pending_display_outputs)
 {
 	if (!state_slots || state_slot_count == 0 || state_slot_count > NVENC_ITERATIVE_MAX_CANDIDATES ||
-	    buffers_queued || ready_outputs || deferred_frames || pending_display_outputs)
+	    pending_frames || buffers_queued || ready_outputs || deferred_frames || pending_display_outputs)
 		return false;
 
 	for (uint32_t i = 0; i < state_slot_count; i++) {

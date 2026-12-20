@@ -818,19 +818,20 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_ready_frames_after_lookahead_eos(4) != 4)
 		return false;
 
-	/* Dynamic reconfiguration ignores frames retained only by external lookahead,
-	 * but waits for active saved states and pending display outputs. */
+	/* Dynamic reconfiguration waits until lookahead-retained frames,
+	 * candidate states, output buffers and deferred display outputs are clear. */
 	bool safe_slots[3] = {false, false, false};
-	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0))
+	if (!nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 0))
 		return false;
-	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
+	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 1, 0, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 1))
 		return false;
 	safe_slots[1] = true;
-	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 1, 0, 0, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 1, 0, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1, 0) ||
-	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1))
+	if (nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 1, 0, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 1, 0, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 1, 0) ||
+	    nvenc_iterative_reconfigure_safe(safe_slots, 3, 0, 0, 0, 0, 1))
 		return false;
 
 	/* A frame occupies one PTS tick even when the OBS timebase numerator

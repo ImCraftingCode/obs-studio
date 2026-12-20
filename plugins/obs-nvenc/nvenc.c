@@ -2152,14 +2152,9 @@ static int nvenc_iterative_packet_priority(NV_ENC_PIC_TYPE picture_type)
 
 
 static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc,
-					      const struct nvenc_iterative_frame *current_frame)
+					      )
 {
 	if (!enc->iterative_reconfigure_pending)
-		return true;
-
-	/* A rate-control change cannot split the candidate set for one source
-	 * frame. Apply it only when that frame has not submitted any candidate. */
-	if (current_frame && current_frame->candidate_submitted)
 		return true;
 
 	uint32_t pending_display_outputs = 0;
@@ -2170,12 +2165,12 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc,
 	}
 
 	/*
-	 * Inputs retained by external lookahead have not been submitted to the
-	 * encoder and remain valid across a rate-control-only reconfiguration.
-	 * State slots, delayed output, deferred PTD frames and AV1 overlays must
-	 * be clear before resetting the encoder's rate-control state.
+	 * External-lookahead inputs, candidate states, delayed output, deferred
+	 * PTD frames and AV1 overlays must all be drained before resetting the
+	 * encoder's rate-control state.
 	 */
 	if (!nvenc_iterative_reconfigure_safe(enc->iterative_state_slots, enc->iterative_state_buffer_count,
+					      (uint32_t)enc->iterative_frames.num,
 					      (uint32_t)enc->buffers_queued, enc->iterative_ready_outputs,
 					      enc->iterative_deferred_count, pending_display_outputs))
 		return true;
@@ -2190,9 +2185,6 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 		return false;
 
 	if (!nvenc_get_sequence_header(enc))
-		return false;
-
-	if (!nvenc_iterative_apply_pending_reconfigure(enc, frame))
 		return false;
 
 	if (frame->candidate_submitted >= enc->iterative_max_iterations ||
@@ -2827,6 +2819,12 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	if (surface_offset < 0 || (size_t)surface_offset >= enc->surfaces.num) {
 		error("Iterative input surface is not owned by this encoder.");
 		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative foreign input surface");
+		return false;
+	}
+
+	/* Apply bitrate changes before this frame enters external lookahead. */
+	if (!nvenc_iterative_apply_pending_reconfigure(enc)) {
+		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative reconfigure failure");
 		return false;
 	}
 
