@@ -227,7 +227,9 @@ void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 }
 static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 {
-	struct encoder_caps *caps = get_encoder_caps(codec);
+	struct encoder_caps *caps = get_encoder_caps_for_device(codec, 0);
+	if (!caps)
+		caps = get_encoder_caps(codec);
 
 	obs_data_set_default_int(settings, "bitrate", 10000);
 	obs_data_set_default_int(settings, "max_bitrate", 10000);
@@ -462,6 +464,197 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	return true;
 }
 
+
+static void set_string_list_item_disabled(obs_properties_t *props, const char *property_name,
+					  const char *value, bool disabled)
+{
+	obs_property_t *property = obs_properties_get(props, property_name);
+	if (!property)
+		return;
+
+	for (size_t i = 0; i < obs_property_list_item_count(property); i++) {
+		const char *item = obs_property_list_item_string(property, i);
+		if (item && strcmp(item, value) == 0)
+			obs_property_list_item_disable(property, i, disabled);
+	}
+}
+
+static void set_int_list_item_disabled(obs_properties_t *props, const char *property_name,
+				       long long value, bool disabled)
+{
+	obs_property_t *property = obs_properties_get(props, property_name);
+	if (!property)
+		return;
+
+	for (size_t i = 0; i < obs_property_list_item_count(property); i++) {
+		if (obs_property_list_item_int(property, i) == value)
+			obs_property_list_item_disable(property, i, disabled);
+	}
+}
+
+static void set_property_enabled(obs_properties_t *props, const char *property_name, bool enabled)
+{
+	obs_property_t *property = obs_properties_get(props, property_name);
+	if (property)
+		obs_property_set_enabled(property, enabled);
+}
+
+static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t *settings, enum codec_type codec)
+{
+	if (!props || !settings)
+		return;
+
+	int device = (int)obs_data_get_int(settings, "device");
+	if (device < 0)
+		device = 0;
+
+	struct encoder_caps *caps = get_encoder_caps_for_device(codec, device);
+	if (!caps)
+		return;
+
+	static const char *const codec_properties[] = {
+		"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
+		"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
+		"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
+		"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
+		"iterative_max_iterations", "opts",
+	};
+	if (!caps->codec_supported) {
+		for (size_t i = 0; i < sizeof(codec_properties) / sizeof(codec_properties[0]); i++)
+			set_property_enabled(props, codec_properties[i], false);
+		return;
+	}
+
+	set_property_enabled(props, "rate_control", true);
+	set_string_list_item_disabled(props, "rate_control", "lossless", !caps->lossless);
+	set_property_enabled(props, "tune", true);
+	set_string_list_item_disabled(props, "tune", "uhq", !caps->uhq);
+	set_property_enabled(props, "profile", true);
+	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
+	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
+
+	set_property_enabled(props, "lookahead", caps->lookahead);
+	set_property_enabled(props, "lookahead_depth", caps->lookahead);
+	set_property_enabled(props, "lookahead_level", caps->lookahead);
+	if (caps->lookahead) {
+		obs_property_t *level = obs_properties_get(props, "lookahead_level");
+		if (level) {
+			for (size_t i = 0; i < obs_property_list_item_count(level); i++) {
+				const long long value = obs_property_list_item_int(level, i);
+				obs_property_list_item_disable(level, i, value > caps->lookahead_level);
+			}
+		}
+	}
+
+	set_property_enabled(props, "temporal_filter", caps->temporal_filter != 0);
+
+	obs_property_t *aq = obs_properties_get(props, "aq_mode");
+	if (aq) {
+		for (size_t i = 0; i < obs_property_list_item_count(aq); i++) {
+			if (obs_property_list_item_int(aq, i) == NVENC_AQ_TEMPORAL)
+				obs_property_list_item_disable(aq, i, !caps->temporal_aq);
+		}
+	}
+
+	obs_property_t *bframes = obs_properties_get(props, "bf");
+	if (bframes) {
+		obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
+		set_property_enabled(props, "bf", true);
+	}
+
+	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
+	if (bref) {
+		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
+					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
+		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
+					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE));
+		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_HIERARCHICAL,
+					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL));
+	}
+
+	set_property_enabled(props, "iterative_encoding", caps->iterative_encoding && caps->recon_output);
+	if (caps->iterative_encoding && caps->recon_output) {
+		const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
+		const int configured_bframes = (int)obs_data_get_int(settings, "bf");
+		const int available_iterations = state_buffer_count - max(0, configured_bframes);
+		obs_property_t *iterations = obs_properties_get(props, "iterative_max_iterations");
+		if (iterations && available_iterations >= 2)
+			obs_property_int_set_limits(iterations, 2, available_iterations, 1);
+		set_property_enabled(props, "iterative_target_psnr", available_iterations >= 2);
+		set_property_enabled(props, "iterative_max_iterations", available_iterations >= 2);
+	}
+
+	obs_property_t *split = obs_properties_get(props, "split_encode");
+	if (split) {
+		const int engines = caps->engines;
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, engines < 2);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, engines < 2);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, engines < 2);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE, engines < 3);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE, engines < 4);
+	}
+}
+
+/* Use modified_callback2 so every UI callback reapplies the selected GPU's
+ * constraints after its own visibility/enabled-state changes. */
+static const enum codec_type property_codec_contexts[] = {CODEC_H264, CODEC_HEVC, CODEC_AV1};
+
+typedef bool (*nvenc_property_modified_t)(obs_properties_t *, obs_property_t *, obs_data_t *);
+
+static bool nvenc_device_modified(void *priv, obs_properties_t *props, obs_property_t *property,
+				  obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	const enum codec_type codec = *(const enum codec_type *)priv;
+	apply_device_caps_to_properties(props, settings, codec);
+	return true;
+}
+
+static bool nvenc_modified_with_device_caps(void *priv, obs_properties_t *props, obs_property_t *property,
+					    obs_data_t *settings, nvenc_property_modified_t callback)
+{
+	const enum codec_type codec = *(const enum codec_type *)priv;
+	const bool refresh = callback(props, property, settings);
+	apply_device_caps_to_properties(props, settings, codec);
+	return refresh;
+}
+
+static bool rate_control_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+					 obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, rate_control_modified);
+}
+
+static bool tuning_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				   obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, tuning_modified);
+}
+
+static bool iterative_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				      obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, iterative_modified);
+}
+
+static bool lookahead_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				      obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, lookahead_modified);
+}
+
+static bool aq_mode_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				    obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, aq_mode_modified);
+}
+
+static bool bframes_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				    obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, bframes_modified);
+}
+
 obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 {
 	obs_properties_t *props = obs_properties_create();
@@ -479,7 +672,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 		obs_property_list_add_string(p, obs_module_text("Lossless"), "lossless");
 	}
 
-	obs_property_set_modified_callback(p, rate_control_modified);
+	obs_property_set_modified_callback2(p, rate_control_modified_device, (void *)&property_codec_contexts[codec]);
 
 	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, UINT32_MAX / 1000, 50);
 	obs_property_int_set_suffix(p, " Kbps");
@@ -513,7 +706,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 
 	p = obs_properties_add_list(props, "tune", obs_module_text("Tuning"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
-	obs_property_set_modified_callback(p, tuning_modified);
+	obs_property_set_modified_callback2(p, tuning_modified_device, (void *)&property_codec_contexts[codec]);
 
 #define add_tune(val) obs_property_list_add_string(p, obs_module_text("Tuning." val), val)
 	/* UHQ tuning is supported only for HEVC and AV1 on Turing or later. */
@@ -529,7 +722,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->iterative_encoding && caps->recon_output) {
 		p = obs_properties_add_bool(props, "iterative_encoding", obs_module_text("IterativeEncoding"));
 		obs_property_set_long_description(p, obs_module_text("IterativeEncoding.ToolTip"));
-		obs_property_set_modified_callback(p, iterative_modified);
+		obs_property_set_modified_callback2(p, iterative_modified_device, (void *)&property_codec_contexts[codec]);
 		p = obs_properties_add_float(props, "iterative_target_psnr", obs_module_text("IterativeTargetPSNR"),
 					     25.0, 55.0, 0.1);
 		obs_property_float_set_suffix(p, " dB");
@@ -573,7 +766,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->lookahead) {
 		p = obs_properties_add_bool(props, "lookahead", obs_module_text("LookAhead"));
 		obs_property_set_long_description(p, obs_module_text("LookAhead.ToolTip"));
-		obs_property_set_modified_callback(p, lookahead_modified);
+		obs_property_set_modified_callback2(p, lookahead_modified_device, (void *)&property_codec_contexts[codec]);
 
 		p = obs_properties_add_int(props, "lookahead_depth", obs_module_text("LookAheadDepth"), 1,
 					   31, 1);
@@ -601,7 +794,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (caps->temporal_aq)
 		obs_property_list_add_int(p, obs_module_text("AQMode.Temporal"), NVENC_AQ_TEMPORAL);
 	obs_property_set_long_description(p, obs_module_text("AQMode.ToolTip"));
-	obs_property_set_modified_callback(p, aq_mode_modified);
+	obs_property_set_modified_callback2(p, aq_mode_modified_device, (void *)&property_codec_contexts[codec]);
 
 	p = obs_properties_add_int(props, "aq_strength", obs_module_text("AQStrength"), 1, 15, 1);
 	obs_property_int_set_suffix(p, " / 15");
@@ -617,12 +810,13 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 	if (num_encoder_devices() > 1) {
 		p = obs_properties_add_int(props, "device", obs_module_text("GPU"), -1, num_encoder_devices() - 1, 1);
 		obs_property_set_long_description(p, obs_module_text("GPU.ToolTip"));
+		obs_property_set_modified_callback2(p, nvenc_device_modified, (void *)&property_codec_contexts[codec]);
 	}
 
 	if (caps->bframes > 0) {
 		p = obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
 		obs_property_set_long_description(p, obs_module_text("BFrames.ToolTip"));
-		obs_property_set_modified_callback(p, bframes_modified);
+		obs_property_set_modified_callback2(p, bframes_modified_device, (void *)&property_codec_contexts[codec]);
 	}
 
 	/* H.264 supports this, but seems to cause issues with some decoders,
