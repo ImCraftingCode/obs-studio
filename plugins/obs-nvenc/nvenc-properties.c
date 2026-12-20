@@ -534,7 +534,22 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	}
 
 	set_property_enabled(props, "rate_control", true);
-	set_string_list_item_disabled(props, "rate_control", "lossless", !caps->lossless);
+	set_string_list_item_disabled(props, "rate_control", "CBR",
+				       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
+								  NV_ENC_PARAMS_RC_CBR));
+	set_string_list_item_disabled(props, "rate_control", "CQP",
+				       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
+								  NV_ENC_PARAMS_RC_CONSTQP));
+	set_string_list_item_disabled(props, "rate_control", "VBR",
+				       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
+								  NV_ENC_PARAMS_RC_VBR));
+	set_string_list_item_disabled(props, "rate_control", "CQVBR",
+				       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
+								  NV_ENC_PARAMS_RC_VBR));
+	set_string_list_item_disabled(props, "rate_control", "lossless",
+				       !caps->lossless ||
+					       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
+								  NV_ENC_PARAMS_RC_CONSTQP));
 	set_property_enabled(props, "tune", true);
 	set_string_list_item_disabled(props, "tune", "uhq", !caps->uhq);
 	set_property_enabled(props, "profile", true);

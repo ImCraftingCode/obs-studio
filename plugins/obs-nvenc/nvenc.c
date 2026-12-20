@@ -1,4 +1,5 @@
 #include "nvenc-internal.h"
+#include "nvenc-capability-helpers.h"
 #include "nvenc-iterative-selection.h"
 
 #include <obs-nal.h>
@@ -612,6 +613,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.targetQuality = (uint8_t)enc->props.target_quality;
 		config->rcParams.averageBitRate = 0;
 		config->rcParams.vbvBufferSize = 0;
+	}
+
+	const int supported_rate_control_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES);
+	if (!nvenc_rate_control_mode_supported(supported_rate_control_modes,
+					       config->rcParams.rateControlMode)) {
+		NV_FAIL("The selected NVENC device does not support the configured rate-control mode.");
+		return false;
 	}
 
 	config->rcParams.multiPass = nv_multipass;

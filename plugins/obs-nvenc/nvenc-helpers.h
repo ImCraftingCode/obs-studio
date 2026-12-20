@@ -48,6 +48,7 @@ static const char *get_codec_name(enum codec_type type)
 
 struct encoder_caps {
 	bool codec_supported;
+	int rate_control_modes;
 	int bframes;
 	int bref_modes;
 	int engines;

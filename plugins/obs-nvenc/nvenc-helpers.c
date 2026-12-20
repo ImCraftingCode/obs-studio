@@ -300,6 +300,7 @@ static void read_codec_caps(config_t *config, const char *section, struct encode
 	if (!caps->codec_supported)
 		return;
 
+	caps->rate_control_modes = (int)config_get_int(config, section, "rate_control_modes");
 	caps->bframes = (int)config_get_int(config, section, "bframes");
 	caps->bref_modes = (int)config_get_int(config, section, "bref");
 	caps->engines = (int)config_get_int(config, section, "engines");

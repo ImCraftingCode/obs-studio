@@ -4,7 +4,8 @@ find_package(FFnvcodec 12 REQUIRED)
 
 add_executable(obs-nvenc-test)
 
-target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp ../nvenc-iterative-selection.h)
+target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp ../nvenc-iterative-selection.h
+  ../nvenc-capability-helpers.h)
 target_link_libraries(obs-nvenc-test FFnvcodec::FFnvcodec)
 
 # Run deterministic iterative-selection and state-machine checks without

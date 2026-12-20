@@ -5,6 +5,7 @@
 #include <future>
 #include <cstring>
 #include "../nvenc-iterative-selection.h"
+#include "../nvenc-capability-helpers.h"
 
 #include <ffnvcodec/nvEncodeAPI.h>
 #include <ffnvcodec/dynlink_loader.h>
@@ -76,6 +77,7 @@ const unordered_map<uint32_t, const string_view> arch_to_name = {
 /* List of capabilities to be queried per codec */
 static const vector<pair<NV_ENC_CAPS, string>> capabilities = {
 	{NV_ENC_CAPS_NUM_MAX_BFRAMES, "bframes"},
+	{NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES, "rate_control_modes"},
 	{NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE, "lossless"},
 	{NV_ENC_CAPS_SUPPORT_LOOKAHEAD, "lookahead"},
 	{NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ, "temporal_aq"},
@@ -410,8 +412,9 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			const int capability_value = v;
 
 			device_info.caps[codec_name][name] = capability_value;
-			if (cap == NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) {
-				/* This capability is a bitmask: preserve each supported mode across GPUs. */
+			if (cap == NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE ||
+			    cap == NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES) {
+				/* These capabilities are bitmasks: preserve supported modes across GPUs. */
 				caps[codec_name][name] |= capability_value;
 			} else {
 				caps[codec_name][name] = std::max(capability_value, caps[codec_name][name]);
@@ -675,6 +678,17 @@ int check_thread()
 
 static bool iterative_selection_logic_tests()
 {
+	const int all_rate_control_modes =
+		(1 << NV_ENC_PARAMS_RC_CONSTQP) | (1 << NV_ENC_PARAMS_RC_VBR) | (1 << NV_ENC_PARAMS_RC_CBR);
+	const int cbr_and_vbr_modes = (1 << NV_ENC_PARAMS_RC_VBR) | (1 << NV_ENC_PARAMS_RC_CBR);
+	if (!nvenc_rate_control_mode_supported(all_rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP) ||
+	    !nvenc_rate_control_mode_supported(all_rate_control_modes, NV_ENC_PARAMS_RC_VBR) ||
+	    !nvenc_rate_control_mode_supported(all_rate_control_modes, NV_ENC_PARAMS_RC_CBR) ||
+	    nvenc_rate_control_mode_supported(cbr_and_vbr_modes, NV_ENC_PARAMS_RC_CONSTQP) ||
+	    nvenc_rate_control_mode_supported(0, NV_ENC_PARAMS_RC_CBR) ||
+	    nvenc_rate_control_mode_supported(-1, NV_ENC_PARAMS_RC_CBR))
+		return false;
+
 	const double target = 40.0;
 	struct nvenc_iterative_measurement candidates[] = {
 		{38.0, 190, 0, 0, true, true},
