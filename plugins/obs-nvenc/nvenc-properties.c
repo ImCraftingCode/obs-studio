@@ -516,6 +516,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (device < 0)
 		device = 0;
 
+	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	const bool iterative = obs_data_get_bool(settings, "iterative_encoding");
+
 	struct encoder_caps *caps = get_encoder_caps_for_device(codec, device);
 	if (!caps)
 		return;
@@ -537,10 +541,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
 	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
 
-	set_property_enabled(props, "lookahead", caps->lookahead);
-	set_property_enabled(props, "lookahead_depth", caps->lookahead);
-	set_property_enabled(props, "lookahead_level", caps->lookahead);
-	if (caps->lookahead) {
+	set_property_enabled(props, "lookahead", caps->lookahead && !uhq && !lossless);
+	set_property_enabled(props, "lookahead_depth", caps->lookahead && !uhq && !lossless);
+	set_property_enabled(props, "lookahead_level", caps->lookahead && !uhq && !lossless);
+	if (caps->lookahead && !uhq && !lossless) {
 		obs_property_t *level = obs_properties_get(props, "lookahead_level");
 		if (level) {
 			for (size_t i = 0; i < obs_property_list_item_count(level); i++) {
@@ -550,7 +554,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		}
 	}
 
-	set_property_enabled(props, "temporal_filter", caps->temporal_filter != 0);
+	set_property_enabled(props, "temporal_filter", caps->temporal_filter != 0 && !uhq && !lossless);
 
 	obs_property_t *aq = obs_properties_get(props, "aq_mode");
 	if (aq) {
@@ -563,11 +567,12 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	obs_property_t *bframes = obs_properties_get(props, "bf");
 	if (bframes) {
 		obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
-		set_property_enabled(props, "bf", true);
+		set_property_enabled(props, "bf", !uhq && !lossless);
 	}
 
 	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
 	if (bref) {
+		set_property_enabled(props, "bframe_ref_mode", !uhq && !lossless);
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
@@ -581,7 +586,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
 	const int configured_bframes = (int)obs_data_get_int(settings, "bf");
 	const int available_iterations = state_buffer_count - max(0, configured_bframes);
-	const bool iterative_available = caps->iterative_encoding && caps->recon_output &&
+	const bool iterative_available = !lossless && caps->iterative_encoding && caps->recon_output &&
 					 available_iterations >= 2;
 	set_property_enabled(props, "iterative_encoding", iterative_available);
 	if (iterative_available) {
@@ -589,8 +594,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		if (iterations)
 			obs_property_int_set_limits(iterations, 2, available_iterations, 1);
 	}
-	set_property_enabled(props, "iterative_target_psnr", iterative_available);
-	set_property_enabled(props, "iterative_max_iterations", iterative_available);
+	set_property_enabled(props, "iterative_target_psnr", iterative_available && iterative);
+	set_property_enabled(props, "iterative_max_iterations", iterative_available && iterative);
 
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
