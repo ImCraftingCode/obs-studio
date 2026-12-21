@@ -333,6 +333,8 @@ static bool nvenc_check(void)
 	config_t *config = NULL;
 	bool success = false;
 
+	blog(LOG_INFO, "[obs-nvenc] Launching capability test: %s", test_exe);
+
 	args = os_process_args_create(test_exe);
 
 	os_process_pipe_t *pp = os_process_pipe_create2(args, "r");
@@ -351,11 +353,17 @@ static bool nvenc_check(void)
 		dstr_ncat(&caps_str, data, len);
 	}
 
-	os_process_pipe_destroy(pp);
+	int test_exit_code = os_process_pipe_destroy(pp);
+	pp = NULL;
+
+	blog(LOG_INFO,
+	     "[obs-nvenc] Capability test exited with code %d (0x%08X), stdout: %zu bytes.",
+	     test_exit_code, (unsigned int)test_exit_code, caps_str.len);
 
 	if (dstr_is_empty(&caps_str)) {
-		blog(LOG_WARNING, "[NVENC] Seems the NVENC test subprocess crashed. "
-				  "Better there than here I guess. ");
+		blog(LOG_WARNING,
+		     "[NVENC] Capability test returned no stdout (exit code %d / 0x%08X).",
+		     test_exit_code, (unsigned int)test_exit_code);
 		goto fail;
 	}
 
