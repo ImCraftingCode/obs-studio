@@ -4,7 +4,7 @@
 #include <chrono>
 #include <future>
 #include <cstring>
-#include "../nvenc-helpers.h"
+#include "../nvenc-codec-helpers.h"
 #include "../nvenc-iterative-selection.h"
 #include "../nvenc-capability-helpers.h"
 

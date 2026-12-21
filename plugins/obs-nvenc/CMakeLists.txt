@@ -38,6 +38,7 @@ target_sources(
     cuda-helpers.c
     cuda-helpers.h
     nvenc-compat.c
+    nvenc-codec-helpers.h
     nvenc-cuda.c
     nvenc-helpers.c
     nvenc-helpers.h
