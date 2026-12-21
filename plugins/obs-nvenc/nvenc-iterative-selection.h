@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <math.h>
+#include <media-io/video-io.h>
 
 #ifndef NVENC_ITERATIVE_MAX_CANDIDATES
 #define NVENC_ITERATIVE_MAX_CANDIDATES 32

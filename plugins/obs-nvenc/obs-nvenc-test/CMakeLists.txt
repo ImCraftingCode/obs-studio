@@ -8,6 +8,8 @@ target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp ../nvenc-codec-helpers.
   ../nvenc-capability-helpers.h)
 target_link_libraries(obs-nvenc-test FFnvcodec::FFnvcodec)
 
+target_include_directories(obs-nvenc-test PRIVATE "${CMAKE_SOURCE_DIR}/libobs")
+
 # Run deterministic iterative-selection and state-machine checks without
 # loading NVENC, CUDA, NVML or requiring a supported GPU.
 if(NOT CMAKE_CROSSCOMPILING)
