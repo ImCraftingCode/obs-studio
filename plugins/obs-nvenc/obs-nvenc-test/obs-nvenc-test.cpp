@@ -910,7 +910,13 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_resolve_deferred_submission(&deferred, &deferred_count) ||
 	    deferred || deferred_count != 0)
 		return false;
-	if (nvenc_iterative_resolve_deferred_submission(&deferred, &deferred_count))
+	/* Resolving an already non-deferred frame is an idempotent no-op. */
+	if (!nvenc_iterative_resolve_deferred_submission(&deferred, &deferred_count))
+		return false;
+	/* A frame marked deferred without a matching count is an accounting error. */
+	bool invalid_deferred = true;
+	uint32_t invalid_deferred_count = 0;
+	if (nvenc_iterative_resolve_deferred_submission(&invalid_deferred, &invalid_deferred_count))
 		return false;
 
 	/* Overlay ready-output accounting after restore. */
@@ -978,7 +984,7 @@ static bool iterative_selection_logic_tests()
 	    candidate_deferred || candidate_deferred_count != 0 ||
 	    !nvenc_iterative_mark_deferred_submission(true, &candidate_deferred, &candidate_deferred_count) ||
 	    !nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &candidate_deferred_count) ||
-	    nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &candidate_deferred_count))
+	    !nvenc_iterative_resolve_deferred_submission(&candidate_deferred, &candidate_deferred_count))
 		return false;
 	if (!nvenc_iterative_mark_deferred_submission(false, &candidate_deferred, &candidate_deferred_count) ||
 	    candidate_deferred || candidate_deferred_count != 0)
