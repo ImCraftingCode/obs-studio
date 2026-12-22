@@ -128,6 +128,10 @@ struct mp4_output {
 	/* File splitting state is owned by the recording worker. */
 	bool split_file_enabled;
 	bool split_file_ready;
+	bool split_video_required[MAX_OUTPUT_VIDEO_ENCODERS];
+	bool split_video_seen[MAX_OUTPUT_VIDEO_ENCODERS];
+	size_t split_video_required_count;
+	size_t split_video_seen_count;
 	bool split_audio_required[MAX_OUTPUT_AUDIO_ENCODERS];
 	bool split_audio_seen[MAX_OUTPUT_AUDIO_ENCODERS];
 	size_t split_audio_required_count;
@@ -676,10 +680,20 @@ static bool mp4_output_start(void *data)
 	out->start_cts_ns = 0;
 	out->start_cts_valid = false;
 	out->split_file_ready = false;
+	memset(out->split_video_required, 0, sizeof(out->split_video_required));
+	memset(out->split_video_seen, 0, sizeof(out->split_video_seen));
+	out->split_video_required_count = 0;
+	out->split_video_seen_count = 0;
 	memset(out->split_audio_required, 0, sizeof(out->split_audio_required));
 	memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
 	out->split_audio_required_count = 0;
 	out->split_audio_seen_count = 0;
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+		if (obs_output_get_video_encoder2(out->output, i)) {
+			out->split_video_required[i] = true;
+			out->split_video_required_count++;
+		}
+	}
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		if (obs_output_get_audio_encoder(out->output, i)) {
 			out->split_audio_required[i] = true;
@@ -977,6 +991,31 @@ static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *
 	return true;
 }
 
+static bool mp4_record_split_mark_track_seen(struct mp4_output *out, const struct encoder_packet *packet)
+{
+	if (packet->type == OBS_ENCODER_VIDEO && packet->track_idx < MAX_OUTPUT_VIDEO_ENCODERS &&
+	    out->split_video_required[packet->track_idx] && !out->split_video_seen[packet->track_idx]) {
+		out->split_video_seen[packet->track_idx] = true;
+		out->split_video_seen_count++;
+		return true;
+	}
+
+	if (packet->type == OBS_ENCODER_AUDIO && packet->track_idx < MAX_OUTPUT_AUDIO_ENCODERS &&
+	    out->split_audio_required[packet->track_idx] && !out->split_audio_seen[packet->track_idx]) {
+		out->split_audio_seen[packet->track_idx] = true;
+		out->split_audio_seen_count++;
+		return true;
+	}
+
+	return false;
+}
+
+static bool mp4_record_split_boundary_ready(const struct mp4_output *out)
+{
+	return out->split_video_seen_count == out->split_video_required_count &&
+	       out->split_audio_seen_count == out->split_audio_required_count;
+}
+
 static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
 	struct encoder_packet *packet = &item->packet;
@@ -1001,36 +1040,24 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 			int64_t first_pts_usec = packet_pts_usec(&first_item->packet);
 
 			if (pts_usec >= first_pts_usec) {
-				if (out->split_audio_required_count) {
-					if (packet->type != OBS_ENCODER_AUDIO ||
-					    packet->track_idx >= MAX_OUTPUT_AUDIO_ENCODERS ||
-					    !out->split_audio_required[packet->track_idx]) {
-						push_back_packet(out, item);
-						return true;
-					}
-
-					/* Keep earlier audio packets while waiting for every configured track. */
-					if (out->split_audio_seen[packet->track_idx]) {
-						push_back_packet(out, item);
-						return true;
-					}
-
-					out->split_audio_seen[packet->track_idx] = true;
-					out->split_audio_seen_count++;
-					if (out->split_audio_seen_count < out->split_audio_required_count) {
-						push_back_packet(out, item);
-						return true;
-					}
-
-					/*
-					 * This is the final track's first packet across the
-					 * boundary. Keep it in the current worker item so it is
-					 * submitted exactly once after the new muxer is opened.
-					 */
-				} else if (packet->type == OBS_ENCODER_VIDEO && packet->track_idx != 0) {
+				/*
+				 * Mark the first packet from each configured track that
+				 * reaches the primary-video split PTS. Earlier packets and
+				 * repeated packets from already-seen tracks stay buffered.
+				 */
+				const bool newly_seen = mp4_record_split_mark_track_seen(out, packet);
+				if (!mp4_record_split_boundary_ready(out)) {
 					push_back_packet(out, item);
 					return true;
 				}
+
+				/*
+				 * The last track's boundary packet remains in the current
+				 * worker item, so it is submitted once after the new muxer
+				 * opens. If all tracks were already seen, this packet is the
+				 * first packet wholly after the boundary.
+				 */
+				UNUSED_PARAMETER(newly_seen);
 
 				/* Resolve chapter requests through the split boundary in the old segment. */
 				mp4_record_process_chapter_tick(out, first_item, false);
@@ -1039,6 +1066,9 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 				out->split_file_ready = true;
 			}
 		} else if (should_split(out, packet)) {
+			/* The split keyframe itself satisfies the primary video track. */
+			if (!mp4_record_split_mark_track_seen(out, packet))
+				return false;
 			push_back_packet(out, item);
 			return true;
 		}
@@ -1056,6 +1086,8 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 
 		da_free(out->split_buffer);
 		out->split_file_ready = false;
+		memset(out->split_video_seen, 0, sizeof(out->split_video_seen));
+		out->split_video_seen_count = 0;
 		memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
 		out->split_audio_seen_count = 0;
 		os_atomic_set_bool(&out->manual_split, false);
@@ -1096,6 +1128,8 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		mp4_record_item_release(out, &out->split_buffer.array[i]);
 	da_free(out->split_buffer);
 	out->split_file_ready = false;
+	memset(out->split_video_seen, 0, sizeof(out->split_video_seen));
+	out->split_video_seen_count = 0;
 	memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
 	out->split_audio_seen_count = 0;
 
