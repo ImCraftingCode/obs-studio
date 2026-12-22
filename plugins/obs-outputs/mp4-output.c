@@ -403,14 +403,6 @@ static void mp4_prune_chapters_before(struct mp4_output *out, uint64_t split_cts
 	pthread_mutex_unlock(&out->mutex);
 }
 
-static int64_t packet_pts_usec(const struct encoder_packet *packet)
-{
-	/* OBS packet PTS is already expressed in ticks of the denominator timebase. */
-	if (packet->timebase_den <= 0)
-		return 0;
-	return packet->pts * 1000000LL / packet->timebase_den;
-}
-
 static void *mp4_record_worker_thread(void *data);
 static const char *mp4_output_name(void *unused)
 {
