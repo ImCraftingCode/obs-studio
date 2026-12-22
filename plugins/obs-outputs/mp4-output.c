@@ -1057,49 +1057,71 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 	if (out->split_file_enabled) {
 		if (out->split_buffer.num) {
 			/*
-			 * The worker receives encoded packets in decode order. Split
-			 * using DTS, not PTS: B-frames may have an earlier presentation
-			 * timestamp while depending on the keyframe already queued for
-			 * the new segment.
+			 * The output's interleaver calls this worker queue in decode-time
+			 * order. Once the primary video keyframe establishes the boundary,
+			 * keep each secondary video track in the old segment until its
+			 * first keyframe at/after that boundary. Moving its preceding
+			 * non-keyframes would carry references across the segment boundary.
 			 */
 			const int64_t boundary_dts_usec = out->split_buffer.array[0].packet.dts_usec;
-
 			if (packet->dts_usec >= boundary_dts_usec) {
-				/*
-				 * Mark the first keyframe from each configured video track,
-				 * and the first audio packet, at or beyond the primary-video
-				 * split DTS. Earlier packets remain in the old segment.
-				 */
-				const bool newly_seen = mp4_record_split_mark_track_seen(out, packet);
-				if (!mp4_record_split_boundary_ready(out)) {
-					push_back_packet(out, item);
-					return true;
+				switch (packet->type) {
+				case OBS_ENCODER_VIDEO:
+					if (packet->track_idx >= MAX_OUTPUT_VIDEO_ENCODERS ||
+					    !out->split_video_required[packet->track_idx])
+						return false;
+
+					if (!out->split_video_seen[packet->track_idx]) {
+						if (!packet->keyframe) {
+							/* Complete this track's old GOP in the previous file. */
+							mp4_record_process_chapter_tick(out, item, true);
+							if (!submit_packet(out, packet))
+								return false;
+							return serializer_get_pos(&out->serializer) != -1;
+						}
+
+						if (!mp4_record_split_mark_track_seen(out, packet))
+							return false;
+					}
+					break;
+
+				case OBS_ENCODER_AUDIO:
+					if (packet->track_idx >= MAX_OUTPUT_AUDIO_ENCODERS ||
+					    !out->split_audio_required[packet->track_idx])
+						return false;
+
+					if (!out->split_audio_seen[packet->track_idx] &&
+					    !mp4_record_split_mark_track_seen(out, packet))
+						return false;
+					break;
+
+				default:
+					return false;
 				}
 
 				/*
-				 * The final track's boundary packet remains in the current
-				 * worker item, so it is submitted once after the new muxer
-				 * opens. All video tracks therefore begin the new segment
-				 * with a keyframe; earlier decode dependencies stay in the
-				 * previous segment.
+				 * The triggering packet belongs to the new segment. Retain
+				 * it with the queue's existing byte/count accounting until
+				 * every configured track has reached a valid boundary.
 				 */
-				UNUSED_PARAMETER(newly_seen);
+				push_back_packet(out, item);
+				if (!mp4_record_split_boundary_ready(out))
+					return true;
 
-				/* Resolve chapter requests through the split boundary in the old segment. */
+				struct mp4_record_item *first_item = &out->split_buffer.array[0];
 				mp4_record_process_chapter_tick(out, first_item, false);
 				if (!change_file(out, first_item))
 					return false;
 				out->split_file_ready = true;
 			}
 		} else if (should_split(out, packet)) {
-			/* The split keyframe itself satisfies the primary video track. */
+			/* The primary video keyframe begins the new segment boundary. */
 			if (!mp4_record_split_mark_track_seen(out, packet))
 				return false;
 			push_back_packet(out, item);
 			return true;
 		}
 	}
-
 	if (out->split_file_ready) {
 		bool success = true;
 		for (size_t i = 0; i < out->split_buffer.num; i++) {
