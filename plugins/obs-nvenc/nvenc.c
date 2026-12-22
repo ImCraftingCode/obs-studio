@@ -1181,6 +1181,7 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 	if (!validate_codec_options(enc))
 		return false;
 
+	nvenc_log_session_configuration(enc, "initialize", &enc->params);
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
 	}
@@ -1288,6 +1289,7 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 	if (!validate_codec_options(enc))
 		return false;
 
+	nvenc_log_session_configuration(enc, "initialize", &enc->params);
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
 	}
