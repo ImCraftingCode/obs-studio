@@ -2403,6 +2403,32 @@
              </widget>
             </item>
             <item>
+              <widget class="QFrame" name="outputGuidancePanel">
+               <property name="frameShape"><enum>QFrame::Shape::NoFrame</enum></property>
+               <layout class="QVBoxLayout" name="outputGuidanceLayout">
+                <property name="leftMargin"><number>9</number></property>
+                <property name="topMargin"><number>4</number></property>
+                <property name="rightMargin"><number>9</number></property>
+                <property name="bottomMargin"><number>4</number></property>
+                <property name="spacing"><number>4</number></property>
+                <item>
+                 <widget class="QLabel" name="outputModeGuidance">
+                  <property name="wordWrap"><bool>true</bool></property>
+                  <property name="text"><string>Basic.Settings.Output.Mode.Simple.Description</string></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QLabel" name="outputActivityNotice">
+                  <property name="visible"><bool>false</bool></property>
+                  <property name="wordWrap"><bool>true</bool></property>
+                  <property name="text"><string>Basic.Settings.Output.ActiveNotice</string></property>
+                  <property name="class" stdset="0"><string notr="true">text-warning</string></property>
+                 </widget>
+                </item>
+               </layout>
+              </widget>
+             </item>
+<item>
              <widget class="QStackedWidget" name="outputModePages">
               <property name="currentIndex">
                <number>0</number>
@@ -2463,7 +2489,53 @@
                     <property name="bottomMargin">
                      <number>0</number>
                     </property>
-                    <item>
+                    
+                       <item row="0" column="1">
+                        <widget class="OBS::SpinBox" name="simpleOutputVBitrate">
+                         <property name="minimum">
+                          <number>200</number>
+                         </property>
+                         <property name="maximum">
+                          <number>1000000</number>
+                         </property>
+                         <property name="value">
+                          <number>2000</number>
+                         </property>
+                        </widget>
+                       </item>
+                       <item row="1" column="0">
+                        <widget class="QLabel" name="simpleOutputABitrateLabel">
+                         <property name="text">
+                          <string>Basic.Settings.Output.AudioBitrate</string>
+                         </property>
+                         <property name="buddy">
+                          <cstring>simpleOutputABitrate</cstring>
+                         </property>
+                        </widget>
+                       </item>
+                       <item row="1" column="1">
+                        <widget class="QComboBox" name="simpleOutputABitrate">
+                         <property name="currentIndex">
+                          <number>8</number>
+                         </property>
+                         <item>
+                     <widget class="QTabWidget" name="simpleOutputTabs">
+                      <property name="documentMode"><bool>true</bool></property>
+                      <property name="tabPosition"><enum>QTabWidget::TabPosition::North</enum></property>
+                      <widget class="QWidget" name="simpleOutputStreamingTab">
+                       <attribute name="title"><string>Basic.Settings.Output.Adv.Streaming</string></attribute>
+                       <layout class="QVBoxLayout" name="simpleOutputStreamingLayout">
+                        <property name="leftMargin"><number>0</number></property>
+                        <property name="topMargin"><number>9</number></property>
+                        <property name="rightMargin"><number>0</number></property>
+                        <property name="bottomMargin"><number>0</number></property>
+                        <item>
+                         <widget class="QLabel" name="simpleStreamingIntro">
+                          <property name="wordWrap"><bool>true</bool></property>
+                          <property name="text"><string>Basic.Settings.Output.Simple.StreamingDescription</string></property>
+                         </widget>
+                        </item>
+                        <item>
                      <widget class="QGroupBox" name="simpleStreamingGroupBox">
                       <property name="title">
                        <string>Basic.Settings.Output.Adv.Streaming</string>
@@ -2506,35 +2578,123 @@
                          </property>
                         </widget>
                        </item>
-                       <item row="0" column="1">
-                        <widget class="OBS::SpinBox" name="simpleOutputVBitrate">
-                         <property name="minimum">
-                          <number>200</number>
+                        <item>
+                         <spacer name="simpleStreamingVerticalSpacer">
+                          <property name="orientation"><enum>Qt::Orientation::Vertical</enum></property>
+                          <property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property>
+                         </spacer>
+                        </item>
+                       </layout>
+                      </widget>
+                      <widget class="QWidget" name="simpleOutputRecordingTab">
+                       <attribute name="title"><string>Basic.Settings.Output.Adv.Recording</string></attribute>
+                       <layout class="QVBoxLayout" name="simpleOutputRecordingLayout">
+                        <property name="leftMargin"><number>0</number></property>
+                        <property name="topMargin"><number>9</number></property>
+                        <property name="rightMargin"><number>0</number></property>
+                        <property name="bottomMargin"><number>0</number></property>
+                        <item>
+                         <widget class="QLabel" name="simpleRecordingIntro">
+                          <property name="wordWrap"><bool>true</bool></property>
+                          <property name="text"><string>Basic.Settings.Output.Simple.RecordingDescription</string></property>
+                         </widget>
+                        </item>
+                        <item>
+                         <widget class="QLabel" name="simpleRecordingGuidance">
+                          <property name="wordWrap"><bool>true</bool></property>
+                          <property name="text"><string>Basic.Settings.Output.Simple.RecordingGuidance.HQ</string></property>
+                         </widget>
+                        </item>
+                        <item>
+                     <widget class="QGroupBox" name="simpleRecordingGroupBox">
+                      <property name="title">
+                       <string>Basic.Settings.Output.Adv.Recording</string>
+                      </property>
+                      <layout class="QFormLayout" name="formLayout_6">
+                       <property name="fieldGrowthPolicy">
+                        <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
+                       </property>
+                       <property name="labelAlignment">
+                        <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                       </property>
+                       <property name="leftMargin">
+                        <number>9</number>
+                       </property>
+                       <property name="topMargin">
+                        <number>2</number>
+                       </property>
+                       <property name="rightMargin">
+                        <number>9</number>
+                       </property>
+                       <property name="bottomMargin">
+                        <number>9</number>
+                       </property>
+                       <item row="0" column="0">
+                        <widget class="QLabel" name="label_18">
+                         <property name="minimumSize">
+                          <size>
+                           <width>170</width>
+                           <height>0</height>
+                          </size>
                          </property>
-                         <property name="maximum">
-                          <number>1000000</number>
-                         </property>
-                         <property name="value">
-                          <number>2000</number>
-                         </property>
-                        </widget>
-                       </item>
-                       <item row="1" column="0">
-                        <widget class="QLabel" name="simpleOutputABitrateLabel">
                          <property name="text">
-                          <string>Basic.Settings.Output.AudioBitrate</string>
+                          <string>Basic.Settings.Output.Simple.SavePath</string>
+                         </property>
+                         <property name="alignment">
+                          <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
                          </property>
                          <property name="buddy">
-                          <cstring>simpleOutputABitrate</cstring>
+                          <cstring>simpleOutputPath</cstring>
                          </property>
                         </widget>
                        </item>
-                       <item row="1" column="1">
-                        <widget class="QComboBox" name="simpleOutputABitrate">
-                         <property name="currentIndex">
-                          <number>8</number>
+                        <item>
+                     <widget class="QGroupBox" name="simpleReplayBuf">
+                      <property name="title">
+                       <string>ReplayBuffer</string>
+                      </property>
+                      <property name="checkable">
+                       <bool>true</bool>
+                      </property>
+                      <property name="checked">
+                       <bool>true</bool>
+                      </property>
+                      <layout class="QFormLayout" name="formLayout_24">
+                       <property name="fieldGrowthPolicy">
+                        <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
+                       </property>
+                       <property name="labelAlignment">
+                        <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                       </property>
+                       <property name="leftMargin">
+                        <number>9</number>
+                       </property>
+                       <property name="topMargin">
+                        <number>2</number>
+                       </property>
+                       <property name="rightMargin">
+                        <number>9</number>
+                       </property>
+                       <property name="bottomMargin">
+                        <number>9</number>
+                       </property>
+                       <item row="0" column="0">
+                        <widget class="QLabel" name="label_35">
+                         <property name="text">
+                          <string>Basic.Settings.Output.ReplayBuffer.SecondsMax</string>
                          </property>
-                         <item>
+                        </widget>
+                       </item>
+                        <item>
+                         <spacer name="simpleRecordingVerticalSpacer">
+                          <property name="orientation"><enum>Qt::Orientation::Vertical</enum></property>
+                          <property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property>
+                         </spacer>
+                        </item>
+                       </layout>
+                      </widget>
+                     </widget>
+                    </item><item>
                           <property name="text">
                            <string>32</string>
                           </property>
@@ -2659,49 +2819,7 @@
                       </layout>
                      </widget>
                     </item>
-                    <item>
-                     <widget class="QGroupBox" name="simpleRecordingGroupBox">
-                      <property name="title">
-                       <string>Basic.Settings.Output.Adv.Recording</string>
-                      </property>
-                      <layout class="QFormLayout" name="formLayout_6">
-                       <property name="fieldGrowthPolicy">
-                        <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
-                       </property>
-                       <property name="labelAlignment">
-                        <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
-                       </property>
-                       <property name="leftMargin">
-                        <number>9</number>
-                       </property>
-                       <property name="topMargin">
-                        <number>2</number>
-                       </property>
-                       <property name="rightMargin">
-                        <number>9</number>
-                       </property>
-                       <property name="bottomMargin">
-                        <number>9</number>
-                       </property>
-                       <item row="0" column="0">
-                        <widget class="QLabel" name="label_18">
-                         <property name="minimumSize">
-                          <size>
-                           <width>170</width>
-                           <height>0</height>
-                          </size>
-                         </property>
-                         <property name="text">
-                          <string>Basic.Settings.Output.Simple.SavePath</string>
-                         </property>
-                         <property name="alignment">
-                          <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
-                         </property>
-                         <property name="buddy">
-                          <cstring>simpleOutputPath</cstring>
-                         </property>
-                        </widget>
-                       </item>
+                    
                        <item row="0" column="1">
                         <layout class="QHBoxLayout" name="horizontalLayout_5">
                          <item>
@@ -3022,43 +3140,7 @@
                       </layout>
                      </widget>
                     </item>
-                    <item>
-                     <widget class="QGroupBox" name="simpleReplayBuf">
-                      <property name="title">
-                       <string>ReplayBuffer</string>
-                      </property>
-                      <property name="checkable">
-                       <bool>true</bool>
-                      </property>
-                      <property name="checked">
-                       <bool>true</bool>
-                      </property>
-                      <layout class="QFormLayout" name="formLayout_24">
-                       <property name="fieldGrowthPolicy">
-                        <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
-                       </property>
-                       <property name="labelAlignment">
-                        <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
-                       </property>
-                       <property name="leftMargin">
-                        <number>9</number>
-                       </property>
-                       <property name="topMargin">
-                        <number>2</number>
-                       </property>
-                       <property name="rightMargin">
-                        <number>9</number>
-                       </property>
-                       <property name="bottomMargin">
-                        <number>9</number>
-                       </property>
-                       <item row="0" column="0">
-                        <widget class="QLabel" name="label_35">
-                         <property name="text">
-                          <string>Basic.Settings.Output.ReplayBuffer.SecondsMax</string>
-                         </property>
-                        </widget>
-                       </item>
+                    
                        <item row="0" column="1">
                         <widget class="OBS::SpinBox" name="simpleRBSecMax">
                          <property name="suffix">
@@ -3522,6 +3604,18 @@
                      <number>0</number>
                     </property>
                     <item>
+                      <widget class="QLabel" name="advancedRecordingIntro">
+                       <property name="wordWrap"><bool>true</bool></property>
+                       <property name="text"><string>Basic.Settings.Output.Adv.RecordingDescription</string></property>
+                      </widget>
+                     </item>
+                     <item>
+                      <widget class="QLabel" name="advancedRecordingGuidance">
+                       <property name="wordWrap"><bool>true</bool></property>
+                       <property name="text"><string>Basic.Settings.Output.Adv.RecordingGuidance.SelectEncoder</string></property>
+                      </widget>
+                     </item>
+<item>
                      <widget class="QFrame" name="advOutRecTypeContainer">
                       <layout class="QFormLayout" name="formLayout_9">
                        <property name="fieldGrowthPolicy">
@@ -4199,6 +4293,13 @@
                                <string>Basic.Settings.Output.Adv.Encoder</string>
                               </property>
                               <layout class="QVBoxLayout" name="verticalLayout_15">
+<item>
+                                 <widget class="QLabel" name="advOutRecEncoderHelp">
+                                  <property name="wordWrap"><bool>true</bool></property>
+                                  <property name="text"><string>Basic.Settings.Output.Adv.EncoderDescription</string></property>
+                                 </widget>
+                                </item>
+
                                <property name="leftMargin">
                                 <number>9</number>
                                </property>
