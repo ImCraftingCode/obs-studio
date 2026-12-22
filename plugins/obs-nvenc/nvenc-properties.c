@@ -474,6 +474,7 @@ static struct encoder_caps nvenc_property_union_caps(enum codec_type codec)
 
 		combined.codec_supported = true;
 		combined.rate_control_modes |= caps->rate_control_modes;
+		combined.profile_mask |= caps->profile_mask;
 		combined.bframes = max(combined.bframes, caps->bframes);
 		combined.bref_modes |= caps->bref_modes;
 		combined.engines = max(combined.engines, caps->engines);
