@@ -2626,6 +2626,13 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 				updateFocusedControl(guardedSpin.data());
 			});
 	}
+	for (auto *spin : ui->settingsPages->findChildren<QDoubleSpinBox *>()) {
+		const QPointer<QWidget> guardedSpin = spin;
+		connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+			[this, updateFocusedControl, guardedSpin](double) {
+				updateFocusedControl(guardedSpin.data());
+			});
+		}
 	for (auto *slider : ui->settingsPages->findChildren<QAbstractSlider *>()) {
 		const QPointer<QWidget> guardedSlider = slider;
 		connect(slider, &QAbstractSlider::valueChanged, this,

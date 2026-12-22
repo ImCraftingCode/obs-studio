@@ -327,9 +327,9 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 	if (limit_bitrate && can_limit_bitrate) {
 		double cpb_size = max_bitrate * 125 * max_bitrate_window;
 
-		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &cpb_size);
+		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &cpb_size);
 		CFNumberRef cf_cpb_window_size =
-			CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &max_bitrate_window);
+			CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_bitrate_window);
 
 		CFTypeRef values[2] = {cf_cpb_size, cf_cpb_window_size};
 
@@ -774,7 +774,8 @@ static bool vt_update(void *data, obs_data_t *settings)
 	bool old_abr = strcmp(enc->rate_control, "ABR") == 0;
 	bool old_crf = strcmp(enc->rate_control, "CRF") == 0;
 
-	update_params(enc, settings);
+	if (!update_params(enc, settings))
+		return false;
 
 	bool rate_control_changed = old_cbr != (strcmp(enc->rate_control, "CBR") == 0) ||
 				    old_abr != (strcmp(enc->rate_control, "ABR") == 0) ||
@@ -1277,14 +1278,14 @@ static obs_properties_t *vt_properties_h26x(void *data __unused, void *type_data
 
 	obs_property_set_modified_callback(p, rate_control_limit_bitrate_modified);
 
-	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(p, " MiB/s");
 	obs_properties_add_int_slider(props, "quality", obs_module_text("Quality"), 0, 100, 1);
 
 	p = obs_properties_add_bool(props, "limit_bitrate", obs_module_text("UseMaxBitrate"));
 	obs_property_set_modified_callback(p, rate_control_limit_bitrate_modified);
 
-	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_float(props, "max_bitrate_window", obs_module_text("MaxBitrateWindow"), 0.10f, 10.0f,

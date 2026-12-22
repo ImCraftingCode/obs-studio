@@ -167,6 +167,19 @@ static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, co
 	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
 }
 
+static mfxU16 qsv_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	int64_t bitrate = legacy_bitrate_kbps(settings, new_key, legacy_key);
+	if (bitrate > 65535) {
+		warn("Requested bitrate of %lld Kbps exceeds the QSV 16-bit limit; clamping to 65535 Kbps",
+		     (long long)bitrate);
+		bitrate = 65535;
+	}
+	if (bitrate < 0)
+		bitrate = 0;
+	return (mfxU16)bitrate;
+}
+
 static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec)
 {
 	obs_data_set_default_string(settings, "target_usage", "TU4");
@@ -378,10 +391,10 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 
 	obs_property_set_modified_callback(prop, rate_control_modified);
 
-	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(prop, " MiB/s");
 
-	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(prop, " MiB/s");
 
 	if (ver >= 2) {
@@ -453,8 +466,6 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 	const char *profile = obs_data_get_string(settings, "profile");
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 	const char *latency = obs_data_get_string(settings, "latency");
-	int target_bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
-	int max_bitrate = (int)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 	int qpi = (int)obs_data_get_int(settings, "qpi");
 	int qpp = (int)obs_data_get_int(settings, "qpp");
 	int qpb = (int)obs_data_get_int(settings, "qpb");
@@ -633,8 +644,10 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 		obsqsv->params.nQPP = actual_cqp;
 		obsqsv->params.nQPB = actual_cqp;
 	}
-	obsqsv->params.nTargetBitRate = (mfxU16)target_bitrate;
-	obsqsv->params.nMaxBitRate = (mfxU16)max_bitrate;
+	obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
+		obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
 	obsqsv->params.nWidth = (mfxU16)width;
 	obsqsv->params.nHeight = (mfxU16)height;
 	obsqsv->params.nFpsNum = (mfxU16)voi->fps_num;
@@ -742,8 +755,10 @@ static void load_headers(struct obs_qsv *obsqsv)
 static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
-	obsqsv->params.nTargetBitRate = (mfxU16)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
-	obsqsv->params.nMaxBitRate = (mfxU16)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
+		obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
 
 	if (!qsv_encoder_reconfig(obsqsv->context, &obsqsv->params)) {
 		warn("Failed to reconfigure");

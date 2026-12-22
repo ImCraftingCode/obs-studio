@@ -467,9 +467,38 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 
 bool QSV_Encoder_Internal::UpdateParams(qsv_param_t *pParams)
 {
-	switch (pParams->nRateControl) {
+	mfxPlatform platform{};
+	MFXVideoCORE_QueryPlatform(m_session, &platform);
+
+	const mfxU16 rate_control = m_mfxEncParams.mfx.RateControlMethod;
+	const mfxU16 target_bitrate = pParams->nTargetBitRate;
+
+	switch (rate_control) {
 	case MFX_RATECONTROL_CBR:
-		m_mfxEncParams.mfx.TargetKbps = pParams->nTargetBitRate;
+	case MFX_RATECONTROL_LA_HRD:
+		m_mfxEncParams.mfx.TargetKbps = target_bitrate;
+		if (HasOptimizedBRCSupport(platform, m_ver, MFX_RATECONTROL_CBR))
+			m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 1;
+		else
+			m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 2;
+		m_mfxEncParams.mfx.InitialDelayInKB = m_mfxEncParams.mfx.BufferSizeInKB / 2;
+
+		if (HasOptimizedBRCSupport(platform, m_ver, MFX_RATECONTROL_CBR)) {
+			mfxU32 max_avg_kbps;
+			if (m_mfxEncParams.mfx.CodecId == MFX_CODEC_AV1)
+				max_avg_kbps = static_cast<mfxU32>(1.2 * target_bitrate);
+			else
+				max_avg_kbps = static_cast<mfxU32>(1.3 * target_bitrate);
+			m_co3.WinBRCMaxAvgKbps = static_cast<mfxU16>(max_avg_kbps > 65535 ? 65535 : max_avg_kbps);
+		}
+		break;
+	case MFX_RATECONTROL_VBR:
+	case MFX_RATECONTROL_LA:
+		m_mfxEncParams.mfx.TargetKbps = target_bitrate;
+		m_mfxEncParams.mfx.MaxKbps = pParams->nMaxBitRate < target_bitrate ? target_bitrate : pParams->nMaxBitRate;
+		m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 2;
+		m_mfxEncParams.mfx.InitialDelayInKB = target_bitrate / 8;
+		break;
 	default:
 		break;
 	}
