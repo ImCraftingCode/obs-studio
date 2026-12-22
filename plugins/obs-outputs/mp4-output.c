@@ -275,10 +275,14 @@ static void mp4_record_begin_shutdown(struct mp4_output *out, int code, bool dis
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (code) {
-		/* Preserve an encoder failure if it arrives after a generic I/O error. */
-		if (!out->record_stop_code || code == OBS_OUTPUT_ENCODE_ERROR)
+		/* Preserve and report an encoder failure even if another error started the drain. */
+		const int previous_stop_code = out->record_stop_code;
+		if (!previous_stop_code || code == OBS_OUTPUT_ENCODE_ERROR)
 			out->record_stop_code = code;
-		if (!out->stop_signal_sent) {
+
+		const bool upgraded_to_encode_error =
+			code == OBS_OUTPUT_ENCODE_ERROR && previous_stop_code != OBS_OUTPUT_ENCODE_ERROR;
+		if (!out->stop_signal_sent || upgraded_to_encode_error) {
 			out->stop_signal_sent = true;
 			signal_error = true;
 		}
