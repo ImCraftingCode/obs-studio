@@ -264,6 +264,12 @@ static inline bool nvenc_iterative_recon_index(bool av1, const size_t *candidate
 	return true;
 }
 
+/* Any enabled B-frame reference mode can make at least some B pictures references. */
+static inline bool nvenc_iterative_bframe_mode_may_reference(uint32_t mode)
+{
+	return mode != 0;
+}
+
 static inline bool nvenc_iterative_settings_valid(int64_t iterations, int64_t maximum_iterations,
 						    double target_psnr)
 {
