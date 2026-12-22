@@ -244,6 +244,7 @@ static bool is_obs_managed_option(const char *name)
 		"enableExtLookahead",
 		"lookaheadDepth",
 		"lookaheadLevel",
+		"zeroReorderDelay",
 		"useBFramesAsRef",
 		"tfLevel",
 		"idrPeriod",
