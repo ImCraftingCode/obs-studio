@@ -4842,6 +4842,7 @@ void OBSBasicSettings::showEvent(QShowEvent *event)
 	UpdateSettingsWorkspacePage();
 	UpdateSettingsWorkspaceLayout();
 	UpdateOutputRecordingWorkspaceLayout();
+	QTimer::singleShot(0, this, &OBSBasicSettings::UpdateSettingsWorkspacePage);
 }
 
 void OBSBasicSettings::reject()
