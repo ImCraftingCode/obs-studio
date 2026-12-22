@@ -275,8 +275,12 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	const uint64_t current_pos = io->next_pos;
 	uint64_t next_pos = current_pos;
 
-	if (current_pos > INT64_MAX)
-		invalid_position = true;
+	if (current_pos > INT64_MAX) {
+		pthread_mutex_unlock(&io->data_mutex);
+		blog(LOG_ERROR, "Rejected invalid current position in '%s'", out->filename.array);
+		io_set_error(io);
+		return -1;
+	}
 
 	switch (seek_type) {
 	case SERIALIZE_SEEK_START:
@@ -333,7 +337,7 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	 */
 	if (io->write_tail) {
 		struct io_block *block = io->write_tail;
-		if (block->data_length > io->block_size ||
+		if (block->data_length > io->block_size || block->seek_offset > INT64_MAX ||
 		    (uint64_t)block->data_length > (uint64_t)INT64_MAX - block->seek_offset) {
 			pthread_mutex_unlock(&io->data_mutex);
 			blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
@@ -380,7 +384,7 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 
 		/* Protect ordering and arithmetic if a caller changed the virtual position. */
 		if (block) {
-			if (block->data_length > io->block_size ||
+			if (block->data_length > io->block_size || block->seek_offset > INT64_MAX ||
 			    (uint64_t)block->data_length > (uint64_t)INT64_MAX - block->seek_offset) {
 				pthread_mutex_unlock(&io->data_mutex);
 				blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
