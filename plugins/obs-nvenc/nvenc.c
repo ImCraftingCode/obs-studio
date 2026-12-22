@@ -788,6 +788,14 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.constQP.qpIntra = cqp_val;
 		enc->can_change_bitrate = false;
 
+		/* CQP/lossless do not use bitrate-based rate control fields. */
+		config->rcParams.averageBitRate = 0;
+		config->rcParams.maxBitRate = 0;
+		config->rcParams.vbvBufferSize = 0;
+		config->rcParams.vbvInitialDelay = 0;
+		config->rcParams.targetQuality = 0;
+		config->rcParams.targetQualityLSB = 0;
+
 		bitrate = 0;
 		max_bitrate = 0;
 
