@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <stdint.h>
+
 #include "serializer.h"
 
 #ifdef __cplusplus

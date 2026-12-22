@@ -546,8 +546,8 @@ bool buffered_file_serializer_get_stats(const struct serializer *s,
 	if (!s || !s->data || !stats)
 		return false;
 
-	const struct file_output_data *out = s->data;
-	struct io_buffer *io = (struct io_buffer *)&out->io;
+	struct file_output_data *out = s->data;
+	struct io_buffer *io = &out->io;
 	const uint64_t now_ns = os_gettime_ns();
 
 	pthread_mutex_lock(&io->data_mutex);

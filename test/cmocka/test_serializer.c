@@ -5,6 +5,11 @@
 #include <cmocka.h>
 
 #include <util/array-serializer.h>
+#include <util/buffered-file-serializer.h>
+#include <util/platform.h>
+
+#include <stdlib.h>
+#include <string.h>
 
 static void serialize_test(void **state)
 {
@@ -52,11 +57,59 @@ static void serializer_seek_test(void **state)
 	array_output_serializer_free(&output);
 }
 
+
+static void buffered_file_serializer_stats_test(void **state)
+{
+	UNUSED_PARAMETER(state);
+
+	const char *path = "test_buffered_file_serializer_stats.tmp";
+	const size_t buffer_size = 4 * 1024 * 1024;
+	const size_t data_size = 3 * 1024 * 1024;
+	uint8_t *data = malloc(data_size);
+	struct serializer s = {0};
+	struct buffered_file_serializer_stats stats = {0};
+
+	assert_non_null(data);
+	memset(data, 0x5a, data_size);
+	os_unlink(path);
+
+	assert_true(buffered_file_serializer_init_profile(&s, path, buffer_size, 1024 * 1024,
+						  BUFFERED_FILE_STORAGE_BALANCED));
+	assert_true(buffered_file_serializer_get_stats(&s, &stats));
+	assert_int_equal(stats.buffer_capacity_bytes, buffer_size);
+	assert_int_equal(stats.allocated_bytes, 0);
+	assert_int_equal(stats.bytes_written, 0);
+	assert_false(stats.output_error);
+
+	assert_int_equal(s_write(&s, data, data_size), data_size);
+
+	/* The writer is asynchronous; wait for all three full blocks to complete. */
+	for (size_t i = 0; i < 5000; i++) {
+		assert_true(buffered_file_serializer_get_stats(&s, &stats));
+		if (stats.bytes_written == data_size)
+			break;
+		os_sleep_ms(1);
+	}
+
+	assert_int_equal(stats.bytes_written, data_size);
+	assert_int_equal(stats.queued_bytes, 0);
+	assert_int_equal(stats.in_flight_bytes, 0);
+	assert_int_equal(stats.write_count, 3);
+	assert_true(stats.peak_pending_bytes > 0);
+	assert_false(stats.output_error);
+	assert_true(buffered_file_serializer_finish(&s));
+	assert_null(s.data);
+
+	free(data);
+	os_unlink(path);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(serialize_test),
 		cmocka_unit_test(serializer_seek_test),
+		cmocka_unit_test(buffered_file_serializer_stats_test),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
