@@ -510,11 +510,27 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
-	tf.released = true;
 #ifdef _WIN32
+	/* Publish the texture only after the keyed-mutex hand-off succeeds.
+	 * On failure, keep ownership on the graphics device and recycle the
+	 * texture without queueing work for the encoder thread. */
+	const uint64_t next_lock_key = tf.lock_key + 1;
+	const int sync_result = gs_texture_release_sync(tf.tex, next_lock_key);
+	if (sync_result != 0) {
+		if (!tf.sync_error_logged) {
+			blog(LOG_WARNING,
+			     "Failed to release shared encoder texture (error %d); skipping this frame and retrying later.",
+			     sync_result);
+			tf.sync_error_logged = true;
+		}
+		tf.released = false;
+		deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+		return false;
+	}
+	tf.lock_key = next_lock_key;
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
-	gs_texture_release_sync(tf.tex, ++tf.lock_key);
 #endif
+	tf.released = true;
 	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
 	os_sem_post(video->gpu_encode_semaphore);
