@@ -1679,6 +1679,26 @@ static bool add_caption(struct obs_output *output, struct encoder_packet *out)
 	return avc || hevc || av1;
 }
 
+static inline void send_packet_callbacks(struct obs_output *output, struct encoder_packet *packet,
+						struct encoder_packet_time *packet_time)
+{
+	pthread_mutex_lock(&output->pkt_callbacks_mutex);
+	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
+		struct packet_callback *const callback = &output->pkt_callbacks.array[i];
+		struct encoder_packet_time ept_local;
+		struct encoder_packet_time *ept = NULL;
+
+		if (packet_time) {
+			ept_local = *packet_time;
+			ept_local.pir = os_gettime_ns();
+			ept = &ept_local;
+		}
+
+		callback->packet_cb(output, packet, ept, callback->param);
+	}
+	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+}
+
 static inline void send_interleaved(struct obs_output *output)
 {
 	struct encoder_packet out = output->interleaved_packets.array[0];
@@ -1741,18 +1761,8 @@ static inline void send_interleaved(struct obs_output *output)
 		}
 	}
 
-	/* Iterate the registered packet callback(s) and invoke
-	 * each one. The caption track logic further above should
-	 * eventually migrate to the packet callback mechanism.
-	 */
-	pthread_mutex_lock(&output->pkt_callbacks_mutex);
-	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
-		struct packet_callback *const callback = &output->pkt_callbacks.array[i];
-		// Packet interleave request timestamp
-		ept_local.pir = os_gettime_ns();
-		callback->packet_cb(output, &out, found_ept ? &ept_local : NULL, callback->param);
-	}
-	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+	/* Packet callbacks run before forwarding on both interleaved and direct paths. */
+	send_packet_callbacks(output, &out, found_ept ? &ept_local : NULL);
 
 	output->info.encoded_packet(output->context.data, &out);
 	obs_encoder_packet_release(&out);
@@ -2310,11 +2320,11 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
 				     struct encoder_packet_time *packet_time)
 {
-	UNUSED_PARAMETER(packet_time);
 	struct obs_output *output = param;
 
 	if (data_active(output)) {
 		packet->track_idx = get_encoder_index(output, packet);
+		send_packet_callbacks(output, packet, packet_time);
 
 		output->info.encoded_packet(output->context.data, packet);
 
