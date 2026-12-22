@@ -138,6 +138,8 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 		nvenc_device_index = 0;
 	const int cuda_device_index = encoder_cuda_device_index(nvenc_device_index);
 	const NV_ENC_CONFIG *config = params->encodeConfig;
+	const int state_advance_cap = nv_get_cap(enc, NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE);
+	const int recon_surface_cap = nv_get_cap(enc, NV_ENC_CAPS_OUTPUT_RECON_SURFACE);
 	const int frame_interval_p = config ? config->frameIntervalP : -1;
 	const int rate_control_mode = config ? (int)config->rcParams.rateControlMode : -1;
 	const int multipass_mode = config ? (int)config->rcParams.multiPass : -1;
@@ -156,13 +158,18 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 #endif
 
 	info("session %s configuration: session=%p codec=%s requested_nvenc_device=%d "
-	     "selected_nvenc_device=%d cuda_device=%d iterative_enabled=%s splitEncodeMode=%d (%s) "
+	     "selected_nvenc_device=%d cuda_device=%d initializeParamsVersion=0x%08X "
+	     "preset=%s requestedTune=%s iterative_enabled=%s splitEncodeMode=%d (%s) "
+	     "stateAdvanceCap=%d reconSurfaceCap=%d stateBufferCount=%u maxIterations=%u bframes=%d "
 	     "frameIntervalP=%d enablePTD=%u enableOutputInVidmem=%u enableReconFrameOutput=%u "
 	     "numStateBuffers=%u enableEncodeAsync=%u enableSubFrameWrite=%u enableWeightedPrediction=%u "
 	     "rateControlMode=%d multipass=%d internalLookahead=%u externalLookahead=%u "
 	     "lookaheadDepth=%u lookaheadLevel=%d tuningInfo=%d size=%ux%u",
 	     operation, enc->session, get_codec_name(enc->codec), requested_device, nvenc_device_index,
-	     cuda_device_index, enc->iterative_enabled ? "true" : "false", split_mode, split_mode_name,
+	     cuda_device_index, params->version, enc->props.preset ? enc->props.preset : "(null)",
+	     enc->props.tune ? enc->props.tune : "(null)", enc->iterative_enabled ? "true" : "false",
+	     split_mode, split_mode_name, state_advance_cap, recon_surface_cap,
+	     enc->iterative_state_buffer_count, enc->iterative_max_iterations, enc->props.bf,
 	     frame_interval_p, params->enablePTD, params->enableOutputInVidmem, params->enableReconFrameOutput,
 	     params->numStateBuffers, params->enableEncodeAsync, params->enableSubFrameWrite,
 	     params->enableWeightedPrediction, rate_control_mode, multipass_mode, internal_lookahead,
