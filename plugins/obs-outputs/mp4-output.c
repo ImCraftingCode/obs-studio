@@ -107,6 +107,7 @@ struct mp4_output {
 	size_t record_mux_pending_count;
 	size_t record_mux_pending_bytes;
 	bool record_queue_accepting;
+	bool record_shutdown_pending;
 	bool record_stop_requested;
 	bool record_discard_pending;
 	bool record_capture_drained;
@@ -181,6 +182,7 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 		    outstanding_bytes > MP4_RECORD_QUEUE_MAX_BYTES ||
 		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - outstanding_bytes) {
 			out->record_queue_accepting = false;
+			out->record_shutdown_pending = true;
 			out->record_discard_pending = false;
 			if (!out->record_stop_code)
 				out->record_stop_code = OBS_OUTPUT_ERROR;
@@ -253,6 +255,18 @@ static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_it
 
 	obs_encoder_packet_release(&item->packet);
 	mp4_record_queue_complete(out, item);
+}
+
+static void mp4_record_schedule_shutdown(struct mp4_output *out, int code)
+{
+	pthread_mutex_lock(&out->record_queue_mutex);
+	if (!out->record_worker_done && !out->destroying) {
+		if (code && (!out->record_stop_code || code == OBS_OUTPUT_ENCODE_ERROR))
+			out->record_stop_code = code;
+		out->record_shutdown_pending = true;
+		os_event_signal(out->record_queue_event);
+	}
+	pthread_mutex_unlock(&out->record_queue_mutex);
 }
 
 static void mp4_record_on_deactivate(void *data, calldata_t *cd)
@@ -334,10 +348,7 @@ static void mp4_pkt_callback(obs_output_t *output, struct encoder_packet *packet
 	const bool has_chapter_tick = packet->type == OBS_ENCODER_VIDEO && packet->track_idx == 0 &&
 				      packet_time != NULL;
 	const uint64_t chapter_cts = has_chapter_tick ? packet_time->cts : 0;
-	enum mp4_record_queue_result result =
-		mp4_record_queue_packet(out, packet, has_chapter_tick, chapter_cts);
-	if (result == MP4_RECORD_QUEUE_OVERFLOW)
-		mp4_record_begin_shutdown(out, OBS_OUTPUT_ERROR, false);
+	(void)mp4_record_queue_packet(out, packet, has_chapter_tick, chapter_cts);
 }
 
 static void mp4_record_process_chapter_tick(struct mp4_output *out,
@@ -439,6 +450,7 @@ static void mp4_output_destroy(void *data)
 		if (!worker_done) {
 			/* obs_output_destroy has already completed its own output drain. */
 			out->record_queue_accepting = false;
+			out->record_shutdown_pending = false;
 			out->record_capture_drained = true;
 			out->record_stop_requested = true;
 			os_event_signal(out->record_queue_event);
@@ -777,6 +789,7 @@ static bool mp4_output_start(void *data)
 	out->record_mux_pending_count = 0;
 	out->record_mux_pending_bytes = 0;
 	out->record_queue_accepting = true;
+	out->record_shutdown_pending = false;
 	out->record_stop_requested = false;
 	out->record_discard_pending = false;
 	out->record_capture_drained = false;
@@ -810,6 +823,7 @@ static bool mp4_output_start(void *data)
 		pthread_mutex_lock(&out->record_queue_mutex);
 		out->start_failed = true;
 		out->record_queue_accepting = false;
+		out->record_shutdown_pending = false;
 		out->record_capture_drained = true;
 		out->record_stop_requested = true;
 		os_event_signal(out->record_queue_event);
@@ -1207,9 +1221,16 @@ static void *mp4_record_worker_thread(void *data)
 		bool have_item = false;
 		bool discard_item = false;
 		bool finish = false;
+		bool request_shutdown = false;
 		int stop_code = 0;
 
 		pthread_mutex_lock(&out->record_queue_mutex);
+		if (out->record_shutdown_pending) {
+			out->record_shutdown_pending = false;
+			request_shutdown = !out->capture_shutdown_started && !out->record_capture_drained &&
+					   !out->destroying && !out->start_failed;
+			stop_code = out->record_stop_code;
+		}
 		if (out->record_queue_count) {
 			item = out->record_queue[out->record_queue_head];
 			memset(&out->record_queue[out->record_queue_head], 0,
@@ -1228,6 +1249,14 @@ static void *mp4_record_worker_thread(void *data)
 			os_event_reset(out->record_queue_event);
 		}
 		pthread_mutex_unlock(&out->record_queue_mutex);
+
+		/*
+		 * Overflow and encoder NULL sentinels arrive inside libobs callback
+		 * dispatch. Start capture shutdown here, outside pkt_callbacks_mutex,
+		 * so a synchronous drain fallback cannot deadlock that dispatcher.
+		 */
+		if (request_shutdown)
+			mp4_record_begin_shutdown(out, stop_code, false);
 
 		if (have_item) {
 			if (!discard_item && !mp4_record_process_packet(out, &item)) {
@@ -1267,7 +1296,7 @@ static void mp4_output_packet(void *data, struct encoder_packet *packet)
 	 * directly for the NULL error sentinel from full_stop().
 	 */
 	if (!packet)
-		mp4_record_begin_shutdown(out, OBS_OUTPUT_ENCODE_ERROR, false);
+		mp4_record_schedule_shutdown(out, OBS_OUTPUT_ENCODE_ERROR);
 }
 
 
