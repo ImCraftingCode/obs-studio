@@ -318,27 +318,21 @@ static uint32_t nvenc_input_pitch(const struct nvenc_data *enc)
 }
 
 
-/* Explicit iterative compatibility matrix. Incompatible persisted or runtime
- * settings are rejected rather than silently overwritten so the UI and the
- * active session cannot disagree.
- */
-static bool nvenc_iterative_settings_compatible(const struct nvenc_data *enc)
+/* Return the specific reason an iterative configuration is invalid. */
+static const char *nvenc_iterative_settings_error(const struct nvenc_data *enc)
 {
 	if (!enc || !enc->iterative_enabled)
-		return true;
+		return NULL;
 
-	/* Explicitly rejected. */
-	if (strcmp(enc->props.rate_control, "lossless") == 0)
-		return false;
+	if (astrcmpi(enc->props.rate_control, "lossless") == 0)
+		return "IterativeLosslessConflict";
 	if (enc->config.rcParams.enableLookahead)
-		return false;
+		return "IterativeInternalLookaheadConflict";
 
-	/* Explicitly permitted (subject to normal capability checks elsewhere):
-	 * CBR, VBR, CQP, CQVBR; ROI and AQ via the QP-delta map; multipass;
-	 * split encode; keyint; HDR metadata; SEI. Dynamic bitrate is applied
-	 * only at a state boundary. Temporal filtering and lookahead level
-	 * require external lookahead, which is configured above. */
-	return true;
+	/* Split encode is not categorically incompatible with iterative encoding.
+	 * It remains subject to normal codec/GPU restrictions and the separate
+	 * AV1 hierarchical B-frame requirements. */
+	return NULL;
 }
 
 static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
@@ -550,8 +544,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		enc->iterative_external_lookahead = false;
 	}
 
-	if (enc->iterative_enabled && !nvenc_iterative_settings_compatible(enc)) {
-		NV_FAIL(obs_module_text("IterativeSettingsIncompatible"));
+	const char *iterative_settings_error = nvenc_iterative_settings_error(enc);
+	if (iterative_settings_error) {
+		NV_FAIL(obs_module_text(iterative_settings_error));
 		return false;
 	}
 
@@ -671,7 +666,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	const int supported_rate_control_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES);
 	if (!nvenc_rate_control_mode_supported(supported_rate_control_modes,
 					       config->rcParams.rateControlMode)) {
-		NV_FAIL("The selected NVENC device does not support the configured rate-control mode.");
+		NV_FAIL(obs_module_text("RateControlModeUnsupported"));
 		return false;
 	}
 
