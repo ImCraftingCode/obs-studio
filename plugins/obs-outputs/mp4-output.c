@@ -939,12 +939,13 @@ static void mp4_output_packet(void *data, struct encoder_packet *packet)
 {
 	struct mp4_output *out = data;
 
-	if (!active(out))
-		return;
+	/* A forced stop can be followed by the encoder's NULL error sentinel. */
 	if (!packet) {
 		mp4_record_request_stop(out, OBS_OUTPUT_ENCODE_ERROR);
 		return;
 	}
+	if (!active(out))
+		return;
 	if (stopping(out) && packet->sys_dts_usec >= (int64_t)out->stop_ts) {
 		mp4_record_request_stop(out, 0);
 		return;
