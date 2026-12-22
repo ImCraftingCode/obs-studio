@@ -848,18 +848,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 				     is_codec_supported_for_device(CODEC_AV1, device);
 #ifdef NVENC_12_1_OR_LATER
 	int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
-	bool selected_split_mode_valid = selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE;
-	if (selected_split_mode == NV_ENC_SPLIT_AUTO_MODE)
-		selected_split_mode_valid = split_supported;
-	else if (selected_split_mode == NV_ENC_SPLIT_AUTO_FORCED_MODE ||
-		 selected_split_mode == NV_ENC_SPLIT_TWO_FORCED_MODE)
-		selected_split_mode_valid = split_supported;
-	else if (selected_split_mode == NV_ENC_SPLIT_THREE_FORCED_MODE)
-		selected_split_mode_valid = split_supported;
-#ifdef NVENC_13_0_OR_LATER
-	else if (selected_split_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE)
-		selected_split_mode_valid = split_supported;
-#endif
+	const bool selected_split_mode_valid =
+		selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE ||
+		(split_supported &&
+		 nvenc_split_mode_engine_count_valid(selected_split_mode, caps->engines));
 	if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
 		selected_split_mode_valid = false;
 	if (!selected_split_mode_valid)
