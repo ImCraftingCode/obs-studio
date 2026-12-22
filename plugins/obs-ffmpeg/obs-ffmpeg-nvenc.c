@@ -180,7 +180,7 @@ static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool p
 	ffmpeg_video_encoder_update(&enc->ffve, bitrate, keyint_sec, voi, &info, ffmpeg_opts);
 	if (astrcmpi(rc, "vbr") == 0) {
 		enc->ffve.context->rc_min_rate = 0;
-		enc->ffve.context->rc_max_rate = max_bitrate > bitrate ? (int64_t)max_bitrate * 1000 : 0;
+		enc->ffve.context->rc_max_rate = max_bitrate > 0 && max_bitrate >= bitrate ? (int64_t)max_bitrate * 1000 : 0;
 	}
 
 	info("settings:\n"
@@ -217,7 +217,7 @@ static bool nvenc_reconfigure(void *data, obs_data_t *settings)
 		const int64_t rate = bitrate * 1000;
 		enc->ffve.context->bit_rate = rate;
 		enc->ffve.context->rc_min_rate = cbr ? rate : 0;
-		enc->ffve.context->rc_max_rate = cbr ? rate : (max_bitrate > bitrate ? max_bitrate * 1000 : 0);
+		enc->ffve.context->rc_max_rate = cbr ? rate : (max_bitrate > 0 && max_bitrate >= bitrate ? max_bitrate * 1000 : 0);
 	}
 	return true;
 }

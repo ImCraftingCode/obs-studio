@@ -141,7 +141,7 @@ static bool av1_update(struct av1_encoder *enc, obs_data_t *settings)
 	ffmpeg_video_encoder_update(&enc->ffve, bitrate, keyint_sec, voi, &info, ffmpeg_opts);
 	if (astrcmpi(rc, "vbr") == 0) {
 		enc->ffve.context->rc_min_rate = 0;
-		enc->ffve.context->rc_max_rate = max_bitrate > bitrate ? (int64_t)max_bitrate * 1000 : 0;
+		enc->ffve.context->rc_max_rate = max_bitrate > 0 && max_bitrate >= bitrate ? (int64_t)max_bitrate * 1000 : 0;
 	}
 	av_dict_free(&svtav1_opts);
 
