@@ -553,6 +553,65 @@ static unsigned int nvenc_preset_index(const char *preset)
 	return 4;
 }
 
+static const char *nvenc_preset_name(unsigned int preset_index)
+{
+	static const char *const names[] = {"p1", "p2", "p3", "p4", "p5", "p6", "p7"};
+	return preset_index < sizeof(names) / sizeof(names[0]) ? names[preset_index] : "p5";
+}
+
+static unsigned int nvenc_tuning_index(const char *tuning)
+{
+	if (astrcmpi(tuning, "ll") == 0)
+		return 1;
+	if (astrcmpi(tuning, "ull") == 0)
+		return 2;
+	return 0;
+}
+
+static const char *nvenc_tuning_name(unsigned int tuning_index)
+{
+	static const char *const names[] = {"hq", "ll", "ull"};
+	return tuning_index < sizeof(names) / sizeof(names[0]) ? names[tuning_index] : "hq";
+}
+
+static bool nvenc_find_tuning_for_preset(const struct encoder_caps *caps, unsigned int preset_index,
+					 unsigned int preferred_tuning, unsigned int *selected_tuning)
+{
+	if (!caps || !selected_tuning || preset_index >= 7)
+		return false;
+
+	const uint32_t preset_bit = UINT32_C(1) << preset_index;
+	for (unsigned int offset = 0; offset < 3; offset++) {
+		const unsigned int candidate = (preferred_tuning + offset) % 3;
+		if (caps->tune_preset_mask[candidate] & preset_bit) {
+			*selected_tuning = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool nvenc_find_supported_tuning_preset(const struct encoder_caps *caps,
+					       unsigned int preferred_tuning,
+					       unsigned int *selected_tuning,
+					       unsigned int *selected_preset)
+{
+	if (!caps || !selected_tuning || !selected_preset)
+		return false;
+
+	for (unsigned int offset = 0; offset < 3; offset++) {
+		const unsigned int candidate_tuning = (preferred_tuning + offset) % 3;
+		for (unsigned int preset = 0; preset < 7; preset++) {
+			if (caps->tune_preset_mask[candidate_tuning] & (UINT32_C(1) << preset)) {
+				*selected_tuning = candidate_tuning;
+				*selected_preset = preset;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static bool nvenc_rate_control_supported_for_caps(const struct encoder_caps *caps, const char *rate_control)
 {
 	if (astrcmpi(rate_control, "CBR") == 0)
