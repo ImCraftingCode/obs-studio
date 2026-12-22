@@ -963,6 +963,20 @@ static bool tuning_modified_device(void *priv, obs_properties_t *props, obs_prop
 	return nvenc_modified_with_device_caps(priv, props, property, settings, tuning_modified);
 }
 
+static bool preset_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	UNUSED_PARAMETER(settings);
+	return true;
+}
+
+static bool preset_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+				   obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, preset_modified);
+}
+
 static bool iterative_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
 				      obs_data_t *settings)
 {
@@ -1066,6 +1080,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 
 	p = obs_properties_add_list(props, "preset", obs_module_text("Preset"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
+	obs_property_set_modified_callback2(p, preset_modified_device, (void *)&property_codec_contexts[codec]);
 
 #define add_preset(val) obs_property_list_add_string(p, obs_module_text("Preset." val), val)
 
