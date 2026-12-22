@@ -67,8 +67,10 @@ struct io_buffer {
 	 * currently being written. Recycled blocks remain allocated for reuse. */
 	size_t buffer_size;
 	size_t block_size;
+	size_t min_write_size;
 	size_t block_allocation_size;
 	size_t allocated_size;
+	size_t in_flight_blocks;
 };
 
 struct file_output_data {
@@ -94,15 +96,18 @@ static void io_set_error(struct io_buffer *io)
 }
 
 /* Must be called with data_mutex held. */
-static struct io_block *io_acquire_block(struct io_buffer *io)
+static struct io_block *io_acquire_block(struct io_buffer *io, bool *budget_exhausted)
 {
 	struct io_block *block = io->free_blocks;
+	*budget_exhausted = false;
 
 	if (block) {
 		io->free_blocks = block->next;
 	} else {
-		if (io->allocated_size > io->buffer_size - io->block_allocation_size)
+		if (io->allocated_size > io->buffer_size - io->block_allocation_size) {
+			*budget_exhausted = true;
 			return NULL;
+		}
 
 		block = bmalloc(io->block_allocation_size);
 		if (!block)
@@ -134,6 +139,8 @@ static void io_recycle_block(struct io_buffer *io, struct io_block *block)
 	block->ready = false;
 	block->next = io->free_blocks;
 	io->free_blocks = block;
+	if (io->in_flight_blocks)
+		io->in_flight_blocks--;
 
 	os_event_signal(io->buffer_space_available_event);
 	pthread_mutex_unlock(&io->data_mutex);
@@ -163,7 +170,7 @@ static void *io_thread(void *opaque)
 			 * threshold, or immediately during a seek or shutdown.
 			 */
 			if (block && !block->ready &&
-			    (block->data_length >= MIN_WRITE_SIZE || shutting_down)) {
+			    (block->data_length >= io->min_write_size || shutting_down)) {
 				block->ready = true;
 				if (io->write_tail == block)
 					io->write_tail = NULL;
@@ -187,6 +194,7 @@ static void *io_thread(void *opaque)
 			if (io->write_tail == block)
 				io->write_tail = NULL;
 			block->next = NULL;
+			io->in_flight_blocks++;
 
 			pthread_mutex_unlock(&io->data_mutex);
 
@@ -329,13 +337,22 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 		}
 
 		if (!block) {
-			block = io_acquire_block(io);
+			bool budget_exhausted = false;
+			block = io_acquire_block(io, &budget_exhausted);
 			if (!block) {
 				/*
-				 * Either the memory budget is in use or an allocation failed.
-				 * In both cases, wait for a block already owned by the writer
-				 * to be recycled instead of growing memory or failing recording.
+				 * Queue pressure is recoverable while another block is queued
+				 * or in flight. A real allocation failure with no outstanding
+				 * block cannot recover by waiting, so report it instead.
 				 */
+				if (!budget_exhausted && !io->queue_head && !io->in_flight_blocks) {
+					blog(LOG_ERROR, "Unable to allocate a %zu-byte output block for '%s'",
+					     io->block_allocation_size, out->filename.array);
+					pthread_mutex_unlock(&io->data_mutex);
+					io_set_error(io);
+					break;
+				}
+
 				os_event_reset(io->buffer_space_available_event);
 				pthread_mutex_unlock(&io->data_mutex);
 				os_event_wait(io->buffer_space_available_event);
@@ -390,6 +407,13 @@ bool buffered_file_serializer_init_defaults(struct serializer *s, const char *pa
 
 bool buffered_file_serializer_init(struct serializer *s, const char *path, size_t max_bufsize, size_t chunk_size)
 {
+	return buffered_file_serializer_init_profile(s, path, max_bufsize, chunk_size,
+						     BUFFERED_FILE_STORAGE_BALANCED);
+}
+
+bool buffered_file_serializer_init_profile(struct serializer *s, const char *path, size_t max_bufsize,
+					   size_t chunk_size, enum buffered_file_storage_profile profile)
+{
 	if (!s || !path || !*path)
 		return false;
 
@@ -400,7 +424,32 @@ bool buffered_file_serializer_init(struct serializer *s, const char *path, size_
 	dstr_init_copy(&out->filename, path);
 
 	out->io.buffer_size = max_bufsize ? max_bufsize : DEFAULT_BUF_SIZE;
-	out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
+
+	/*
+	 * HDD: retain large sequential batches.
+	 * SATA SSD: release smaller batches sooner to reduce queueing latency.
+	 * NVMe: allow larger batches, reducing the number of file-write calls
+	 * while keeping the same bounded memory budget and single ordered writer.
+	 */
+	switch (profile) {
+	case BUFFERED_FILE_STORAGE_HDD:
+		out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
+		out->io.min_write_size = 65536;
+		break;
+	case BUFFERED_FILE_STORAGE_SATA_SSD:
+		out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
+		out->io.min_write_size = 16384;
+		break;
+	case BUFFERED_FILE_STORAGE_NVME:
+		out->io.block_size = chunk_size ? chunk_size : 2 * DEFAULT_CHUNK_SIZE;
+		out->io.min_write_size = 131072;
+		break;
+	case BUFFERED_FILE_STORAGE_BALANCED:
+	default:
+		out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
+		out->io.min_write_size = MIN_WRITE_SIZE;
+		break;
+	}
 
 	if (out->io.buffer_size <= sizeof(struct io_block)) {
 		blog(LOG_ERROR, "Output buffer limit is too small for '%s'", path);
@@ -412,6 +461,8 @@ bool buffered_file_serializer_init(struct serializer *s, const char *path, size_
 	/* Count block metadata as part of the hard memory limit. */
 	if (out->io.block_size > out->io.buffer_size - sizeof(struct io_block))
 		out->io.block_size = out->io.buffer_size - sizeof(struct io_block);
+	if (out->io.min_write_size > out->io.block_size)
+		out->io.min_write_size = out->io.block_size;
 	out->io.block_allocation_size = sizeof(struct io_block) + out->io.block_size;
 
 	out->io.output_file = os_fopen(path, "wb");

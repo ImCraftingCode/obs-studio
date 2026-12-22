@@ -45,9 +45,10 @@ struct mp4_output {
 	obs_output_t *output;
 	struct dstr path;
 
-	/* File serializer buffer configuration */
+	/* File serializer configuration */
 	size_t buffer_size;
 	size_t chunk_size;
+	enum buffered_file_storage_profile storage_profile;
 	struct serializer serializer;
 
 	bool enable_bpm;
@@ -307,6 +308,11 @@ static bool mp4_output_start(void *data)
 	const char *muxer_settings = obs_data_get_string(settings, "muxer_settings");
 	parse_custom_options(out, muxer_settings);
 
+	int storage_profile = (int)obs_data_get_int(settings, "storage_profile");
+	if (storage_profile < BUFFERED_FILE_STORAGE_BALANCED || storage_profile > BUFFERED_FILE_STORAGE_NVME)
+		storage_profile = BUFFERED_FILE_STORAGE_BALANCED;
+	out->storage_profile = (enum buffered_file_storage_profile)storage_profile;
+
 	obs_data_release(settings);
 
 	if (out->enable_bpm) {
@@ -314,7 +320,8 @@ static bool mp4_output_start(void *data)
 		obs_output_add_packet_callback(out->output, bpm_inject, NULL);
 	}
 
-	if (!buffered_file_serializer_init(&out->serializer, out->path.array, out->buffer_size, out->chunk_size)) {
+	if (!buffered_file_serializer_init_profile(&out->serializer, out->path.array, out->buffer_size,
+							 out->chunk_size, out->storage_profile)) {
 		warn("Unable to open file '%s'", out->path.array);
 		return false;
 	}
@@ -442,7 +449,8 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 	generate_filename(out, &out->path, out->allow_overwrite);
 	info("Changing output file to '%s'", out->path.array);
 
-	if (!buffered_file_serializer_init(&out->serializer, out->path.array, out->buffer_size, out->chunk_size)) {
+	if (!buffered_file_serializer_init_profile(&out->serializer, out->path.array, out->buffer_size,
+							 out->chunk_size, out->storage_profile)) {
 		warn("Unable to open file '%s'", out->path.array);
 		return false;
 	}
@@ -621,6 +629,19 @@ static obs_properties_t *mp4_output_properties(void *unused)
 	obs_properties_t *props = obs_properties_create();
 
 	obs_properties_add_text(props, "path", obs_module_text("MP4Output.FilePath"), OBS_TEXT_DEFAULT);
+
+	obs_property_t *storage_profile =
+		obs_properties_add_list(props, "storage_profile", obs_module_text("MP4Output.StorageProfile"),
+					OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(storage_profile, obs_module_text("MP4Output.StorageProfile.Balanced"),
+				  BUFFERED_FILE_STORAGE_BALANCED);
+	obs_property_list_add_int(storage_profile, obs_module_text("MP4Output.StorageProfile.HDD"),
+				  BUFFERED_FILE_STORAGE_HDD);
+	obs_property_list_add_int(storage_profile, obs_module_text("MP4Output.StorageProfile.SATA"),
+				  BUFFERED_FILE_STORAGE_SATA_SSD);
+	obs_property_list_add_int(storage_profile, obs_module_text("MP4Output.StorageProfile.NVMe"),
+				  BUFFERED_FILE_STORAGE_NVME);
+
 	obs_properties_add_text(props, "muxer_settings", "muxer_settings", OBS_TEXT_DEFAULT);
 	return props;
 }
