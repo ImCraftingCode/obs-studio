@@ -1221,10 +1221,17 @@ static void check_texture_encode_capability(obs_encoder_t *encoder, amf_codec_ty
 
 /* These are initial recommended settings that may be lowered later once we know more info such as the resolution and
  * frame rate. */
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void amf_avc_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "rate_control", "CBR");
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "preset", "quality");
 	obs_data_set_default_string(settings, "profile", "high");
@@ -1237,7 +1244,7 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	bool cqp = astrcmpi(rc, "CQP") == 0;
 	bool qvbr = astrcmpi(rc, "QVBR") == 0;
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !cqp && !qvbr);
 	p = obs_properties_get(ppts, "cqp");
 	obs_property_set_visible(p, cqp || qvbr);
@@ -1261,8 +1268,8 @@ static obs_properties_t *amf_properties_internal(amf_codec_type codec)
 
 	obs_property_set_modified_callback(p, rate_control_modified);
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, 100000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 100000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	obs_properties_add_int(props, "cqp", obs_module_text("NVENC.CQLevel"), 0,
 			       codec == amf_codec_type::AV1 ? 63 : 51, 1);
@@ -1428,7 +1435,7 @@ try {
 		return true;
 	}
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_avc_rate_control(rc_str);
@@ -1463,7 +1470,7 @@ static inline void adjust_recommended_avc_defaults(amf_base *enc, obs_data_t *se
 	int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "rate_control", "CBR");
 		obs_data_set_default_string(settings, "preset", "quality");
@@ -1563,7 +1570,7 @@ static bool amf_avc_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_avc_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -1910,7 +1917,7 @@ try {
 		return true;
 	}
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_hevc_rate_control(rc_str);
@@ -1946,7 +1953,7 @@ static inline void adjust_recommended_hevc_defaults(amf_base *enc, obs_data_t *s
 	const int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || is10bit || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "preset", "quality");
 		info("Original base default settings were used according to resolution and framerate.");
@@ -1961,7 +1968,7 @@ static bool amf_hevc_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_hevc_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -2202,7 +2209,7 @@ try {
 static void amf_hevc_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "rate_control", "CBR");
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "preset", "quality");
 }
@@ -2338,7 +2345,7 @@ try {
 		return true;
 	}
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t cq_level = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_av1_rate_control(rc_str);
@@ -2374,7 +2381,7 @@ static inline void adjust_recommended_av1_defaults(amf_base *enc, obs_data_t *se
 	const int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || is10bit || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "preset", "balanced");
 		obs_data_set_default_string(settings, "profile", "main");
@@ -2391,7 +2398,7 @@ static bool amf_av1_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_av1_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -2615,7 +2622,7 @@ try {
  * frame rate. */
 static void amf_av1_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 	obs_data_set_default_string(settings, "preset", "highQuality");

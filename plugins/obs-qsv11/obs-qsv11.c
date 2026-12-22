@@ -160,11 +160,18 @@ static void obs_qsv_destroy(void *data)
 	}
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec)
 {
 	obs_data_set_default_string(settings, "target_usage", "TU4");
-	obs_data_set_default_int(settings, "bitrate", 5000);
-	obs_data_set_default_int(settings, "max_bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 5000.0 / 8388.608);
+	obs_data_set_default_double(settings, "max_bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_string(settings, "profile", codec == QSV_CODEC_AVC ? "high" : "main");
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 
@@ -315,11 +322,11 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 
 	bool bVisible = astrcmpi(rate_control, "VBR") == 0;
-	p = obs_properties_get(ppts, "max_bitrate");
+	p = obs_properties_get(ppts, "max_bitrate_mibs");
 	obs_property_set_visible(p, bVisible);
 
 	bVisible = astrcmpi(rate_control, "CQP") == 0 || astrcmpi(rate_control, "ICQ") == 0;
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !bVisible);
 
 	bVisible = astrcmpi(rate_control, "CQP") == 0;
@@ -371,10 +378,10 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 
 	obs_property_set_modified_callback(prop, rate_control_modified);
 
-	prop = obs_properties_add_int(props, "bitrate", TEXT_TARGET_BITRATE, 50, 10000000, 50);
-	obs_property_int_set_suffix(prop, " Kbps");
+	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(prop, " MiB/s");
 
-	prop = obs_properties_add_int(props, "max_bitrate", TEXT_MAX_BITRATE, 50, 10000000, 50);
+	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
 	obs_property_int_set_suffix(prop, " Kbps");
 
 	if (ver >= 2) {
@@ -446,8 +453,8 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 	const char *profile = obs_data_get_string(settings, "profile");
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 	const char *latency = obs_data_get_string(settings, "latency");
-	int target_bitrate = (int)obs_data_get_int(settings, "bitrate");
-	int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
+	int target_bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	int max_bitrate = (int)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 	int qpi = (int)obs_data_get_int(settings, "qpi");
 	int qpp = (int)obs_data_get_int(settings, "qpp");
 	int qpb = (int)obs_data_get_int(settings, "qpb");
@@ -735,7 +742,7 @@ static void load_headers(struct obs_qsv *obsqsv)
 static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
-	obsqsv->params.nTargetBitRate = (mfxU16)obs_data_get_int(settings, "bitrate");
+	obsqsv->params.nTargetBitRate = (mfxU16)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 
 	if (!qsv_encoder_reconfig(obsqsv->context, &obsqsv->params)) {
 		warn("Failed to reconfigure");

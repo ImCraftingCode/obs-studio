@@ -93,7 +93,7 @@ static void set_psycho_aq(struct nvenc_encoder *enc, bool psycho_aq)
 static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool psycho_aq)
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
-	int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int cqp = (int)obs_data_get_int(settings, "cqp");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	const char *preset = obs_data_get_string(settings, "preset");
@@ -407,10 +407,17 @@ enum codec_type {
 	CODEC_AV1,
 };
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 5000);
-	obs_data_set_default_int(settings, "max_bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 5000.0 / 8388.608);
+	obs_data_set_default_double(settings, "max_bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "keyint_sec", 0);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "rate_control", "CBR");
@@ -446,9 +453,9 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	bool vbr = astrcmpi(rc, "VBR") == 0;
 	bool lossless = astrcmpi(rc, "lossless") == 0;
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !cqp && !lossless);
-	p = obs_properties_get(ppts, "max_bitrate");
+	p = obs_properties_get(ppts, "max_bitrate_mibs");
 	obs_property_set_visible(p, vbr);
 	p = obs_properties_get(ppts, "cqp");
 	obs_property_set_visible(p, cqp);
@@ -474,9 +481,9 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec)
 
 	obs_property_set_modified_callback(p, rate_control_modified);
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, 300000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
-	p = obs_properties_add_int(props, "max_bitrate", obs_module_text("MaxBitrate"), 50, 300000, 50);
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
+	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
 	obs_property_int_set_suffix(p, " Kbps");
 
 	obs_properties_add_int(props, "cqp", obs_module_text("NVENC.CQLevel"), 1, codec == CODEC_AV1 ? 63 : 51, 1);

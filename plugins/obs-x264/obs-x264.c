@@ -97,9 +97,16 @@ static void obs_x264_destroy(void *data)
 	}
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void obs_x264_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_bool(settings, "use_bufsize", false);
 	obs_data_set_default_int(settings, "buffer_size", 6000);
 	obs_data_set_default_int(settings, "keyint_sec", 0);
@@ -158,7 +165,7 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	p = obs_properties_get(ppts, "crf");
 	obs_property_set_visible(p, !abr);
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !rc_crf);
 	p = obs_properties_get(ppts, "use_bufsize");
 	obs_property_set_visible(p, !rc_crf);
@@ -185,8 +192,8 @@ static obs_properties_t *obs_x264_props(void *unused)
 
 	obs_property_set_modified_callback(list, rate_control_modified);
 
-	p = obs_properties_add_int(props, "bitrate", TEXT_BITRATE, 50, 10000000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", TEXT_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_bool(props, "use_bufsize", TEXT_CUSTOM_BUF);
 	obs_property_set_modified_callback(p, use_bufsize_modified);
@@ -360,7 +367,7 @@ static void update_params(struct obs_x264 *obsx264, obs_data_t *settings, const 
 
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 
-	int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int buffer_size = (int)obs_data_get_int(settings, "buffer_size");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	int crf = (int)obs_data_get_int(settings, "crf");
