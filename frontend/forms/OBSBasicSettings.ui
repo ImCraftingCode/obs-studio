@@ -2783,7 +2783,7 @@
                        <item row="4" column="1">
                         <widget class="QCheckBox" name="simpleOutAdvanced">
                          <property name="text">
-                          <string>Basic.Settings.Output.Advanced</string>
+                          <string>Basic.Settings.Output.Simple.AdvancedEncoderSettings</string>
                          </property>
                          <property name="checked">
                           <bool>true</bool>
