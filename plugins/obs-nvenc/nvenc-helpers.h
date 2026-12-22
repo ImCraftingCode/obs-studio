@@ -47,6 +47,8 @@ struct encoder_caps {
 	bool iterative_encoding;
 	bool recon_output;
 	bool uhq;
+	uint32_t uhq_preset_mask;
+	uint32_t uhq_hierarchical_preset_mask;
 
 	/* Yeah... */
 	bool ten_bit;
