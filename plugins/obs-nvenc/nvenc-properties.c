@@ -1258,7 +1258,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	obs_property_set_long_description(p, obs_module_text("TargetQuality.ToolTip"));
 
 	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 0.0,
-				     (double)UINT32_MAX / 1000000.0, 0.001);
+				     (double)UINT32_MAX / 8388608.0, 0.001);
 	obs_property_float_set_suffix(p, " MiB/s");
 	obs_property_set_long_description(p, obs_module_text("MaxBitrate.ToolTip"));
 
