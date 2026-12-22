@@ -869,7 +869,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		dstr_catf(&log, "\tbitrate:      %.3f MiB/s\n", enc->props.bitrate_mbs);
 	if (vbr) {
 		if (max_bitrate_bps)
-			dstr_catf(&log, "\tmax_bitrate:  %.3f MB/s\n", enc->props.max_bitrate_mbs);
+			dstr_catf(&log, "\tmax_bitrate:  %.3f MiB/s\n", enc->props.max_bitrate_mbs);
 		else
 			dstr_cat(&log, "\tmax_bitrate:  automatic (NVENC default)\n");
 	}

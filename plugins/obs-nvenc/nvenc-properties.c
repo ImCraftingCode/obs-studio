@@ -1259,7 +1259,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 
 	p = obs_properties_add_float(props, "max_bitrate_mbs", obs_module_text("MaxBitrate"), 0.0,
 				     (double)UINT32_MAX / 1000000.0, 0.001);
-	obs_property_float_set_suffix(p, " MB/s");
+	obs_property_float_set_suffix(p, " MiB/s");
 	obs_property_set_long_description(p, obs_module_text("MaxBitrate.ToolTip"));
 
 	/* AV1 uses 0-255 instead of 0-51 for QP, and most implementations just
