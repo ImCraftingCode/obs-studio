@@ -735,7 +735,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 				      !nvenc_preset_mask_supports(caps->uhq_preset_mask, preset_index));
 	for (unsigned int candidate_preset = 0; candidate_preset < 7; candidate_preset++)
 		set_string_list_item_disabled(props, "preset", nvenc_preset_name(candidate_preset),
-					      !(valid_preset_mask & (UINT32_C(1) << candidate_preset)));
+					      !nvenc_preset_mask_supports(valid_preset_mask, candidate_preset));
 	set_property_enabled(props, "preset", valid_preset_mask != 0);
 	set_property_enabled(props, "tune", valid_preset_mask != 0);
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
@@ -805,7 +805,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 #ifdef NVENC_13_1_OR_LATER
 	const bool hierarchical = codec == CODEC_AV1 &&
-		(uhq ? (caps->uhq_hierarchical_preset_mask & preset_bit) != 0
+		(uhq ? nvenc_preset_mask_supports(caps->uhq_hierarchical_preset_mask, preset_index)
 		     : bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
 #else
 	const bool hierarchical = false;
@@ -829,7 +829,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 					       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
 								  NV_ENC_PARAMS_RC_CONSTQP));
 	set_property_enabled(props, "tune", true);
-	set_string_list_item_disabled(props, "tune", "uhq", !(caps->uhq_preset_mask & preset_bit));
+	set_string_list_item_disabled(props, "tune", "uhq", !nvenc_preset_mask_supports(caps->uhq_preset_mask, preset_index));
 	set_property_enabled(props, "profile", true);
 	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
 	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
@@ -883,7 +883,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	 * admitted only when their probe confirms that zero reorder is disabled.
 	 * Iterative temporal filtering uses the SDK external-lookahead path. */
 	const bool zero_reorder_delay = !iterative && !uhq &&
-		(caps->zero_reorder_delay_preset_mask[tuning_index] & preset_bit) != 0;
+		nvenc_preset_mask_supports(caps->zero_reorder_delay_preset_mask[tuning_index], preset_index);
 	const bool temporal_filter_bframes_valid =
 		nvenc_temporal_filter_bframes_valid(iterative, effective_bframes, zero_reorder_delay);
 	const bool temporal_filter_supported = caps->temporal_filter != 0 &&
