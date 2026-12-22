@@ -264,7 +264,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	hr = km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	/* The producer releases this key before queueing the frame. A missing key
+	 * must not leave the GPU encoder thread blocked indefinitely. */
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
 	if (hr != S_OK) {
 		if (hr == WAIT_ABANDONED) {
 			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
@@ -287,6 +289,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
 		      (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+		/* The key did not advance because ownership was not handed back. */
+		*next_key = lock_key;
 		return false;
 	}
 
