@@ -94,6 +94,7 @@ static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool p
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
 	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	UNUSED_PARAMETER(legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate"));
 	int cqp = (int)obs_data_get_int(settings, "cqp");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	const char *preset = obs_data_get_string(settings, "preset");

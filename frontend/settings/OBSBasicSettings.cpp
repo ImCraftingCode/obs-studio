@@ -6376,7 +6376,7 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 		int newABitrate = obs_data_get_int(audioSettings, "bitrate");
 
 		if (newVBitrate < oldVBitrate) {
-			warning = SIMPLE_OUTPUT_WARNING("VideoBitrate").arg(newVBitrate);
+			warning = SIMPLE_OUTPUT_WARNING("VideoBitrate").arg(QString::number((double)newVBitrate / 8388.608, 'f', 3) + " MiB/s");
 		}
 		if (newABitrate < oldABitrate) {
 			if (!warning.isEmpty()) {
