@@ -856,7 +856,7 @@ static bool validate_codec_options(struct nvenc_data *enc)
 			NV_FAIL(obs_module_text("BFrameRefUnsupported"));
 			return false;
 		}
-		if (config->frameIntervalP <= 1) {
+		if (!nvenc_bframe_reference_mode_valid(config->frameIntervalP - 1, (int)bframe_ref_mode)) {
 			NV_FAIL(obs_module_text("BFrameRefRequiresBFrames"));
 			return false;
 		}
@@ -879,8 +879,9 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		/* Conventional temporal filtering requires the legacy B-frame
 		 * structure. SDK 12.1+ explicitly supports it with iterative PTD
 		 * when external lookahead is enabled, including IP-only coding. */
-		if (!iterative_external_lookahead &&
-		    (config->frameIntervalP < 5 || config->rcParams.zeroReorderDelay)) {
+		if (!nvenc_temporal_filter_bframes_valid(iterative_external_lookahead,
+							 config->frameIntervalP - 1) ||
+		    (!iterative_external_lookahead && config->rcParams.zeroReorderDelay)) {
 			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
 			return false;
 		}
@@ -926,12 +927,13 @@ static bool validate_codec_options(struct nvenc_data *enc)
 #ifdef NVENC_12_1_OR_LATER
 		lookahead_enabled = lookahead_enabled || config->rcParams.enableExtLookahead != 0;
 #endif
-		if (lookahead_enabled && config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) {
+		if (!nvenc_av1_hierarchical_lookahead_valid(lookahead_enabled,
+								  (int)config->rcParams.lookaheadLevel)) {
 			NV_FAIL(obs_module_text("HierarchicalBFrameLookaheadLevelInvalid"));
 			return false;
 		}
 
-		if (config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) {
+		if (!nvenc_av1_hierarchical_multipass_valid((int)config->rcParams.multiPass)) {
 			NV_FAIL(obs_module_text("HierarchicalBFrameMultipassInvalid"));
 			return false;
 		}
