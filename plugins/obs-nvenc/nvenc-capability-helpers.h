@@ -4,6 +4,12 @@
 #include <stdint.h>
 #include <ffnvcodec/nvEncodeAPI.h>
 
+/* Preset masks use one bit per P1-P7 entry. */
+static inline bool nvenc_preset_mask_supports(uint32_t preset_mask, uint32_t preset_index)
+{
+	return preset_index < 7 && (preset_mask & (UINT32_C(1) << preset_index)) != 0;
+}
+
 /* NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES returns one bit per RC enum value. */
 static inline bool nvenc_rate_control_mode_supported(int supported_modes, NV_ENC_PARAMS_RC_MODE mode)
 {
