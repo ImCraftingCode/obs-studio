@@ -839,7 +839,6 @@ void OBSBasicStats::Reset()
 	outputLabels[0].Reset(strOutput);
 	outputLabels[1].Reset(recOutput);
 	storageSampleValid = false;
-	storageObservedPeakQueueBytes = 0;
 	storageObservedPeakWriterBytes = 0;
 	Update();
 }
