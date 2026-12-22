@@ -1360,6 +1360,15 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_roi_qp_delta(true, NAN) != 0)
 		return false;
 
+	/* Measurement and search inputs reject NaN/Inf and unsafe integer ranges. */
+	struct nvenc_iterative_measurement non_finite = {NAN, 128, 0, 0, true, true};
+	if (nvenc_iterative_candidate_better(&non_finite, &below[2], target) ||
+	    nvenc_iterative_candidate_better(&below[2], &non_finite, target) ||
+	    nvenc_iterative_next_qp_delta(NULL, 1, target, -51, 51, &next_delta) ||
+	    nvenc_iterative_next_qp_delta(&below[0], 1, NAN, -51, 51, &next_delta) ||
+	    nvenc_iterative_next_qp_delta(&below[0], 1, target, INT32_MIN, INT32_MAX, &next_delta))
+		return false;
+
 	/* A bracket proposal must be legal and must not repeat an evaluated delta. */
 	struct nvenc_iterative_measurement bracket[] = {
 		{38.0, 180, -4, 0, true, true},
