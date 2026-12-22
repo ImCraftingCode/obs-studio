@@ -142,12 +142,6 @@ struct encoder_packet {
 	/** Encoder from which the track originated from */
 	obs_encoder_t *encoder;
 
-	/*
-	 * Original video composition timestamp from the video clock, in
-	 * nanoseconds. Appended to preserve offsets of existing packet members.
-	 */
-	uint64_t frame_cts_ns;
-	bool frame_cts_valid;
 };
 
 /** Encoder input frame */
