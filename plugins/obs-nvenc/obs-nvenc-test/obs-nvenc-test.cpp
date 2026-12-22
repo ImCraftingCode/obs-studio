@@ -432,6 +432,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 		};
 		uint32_t uhq_preset_mask = 0;
 		uint32_t uhq_hierarchical_preset_mask = 0;
+		int uhq_preset_bframes[7] = {};
 
 		if (codec_name != "h264") {
 			for (size_t preset_index = 0;
@@ -511,6 +512,7 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 					continue;
 
 				uhq_preset_mask |= UINT32_C(1) << preset_index;
+				uhq_preset_bframes[preset_index] = preset_bframes;
 				if (hierarchical_reference)
 					uhq_hierarchical_preset_mask |= UINT32_C(1) << preset_index;
 			}
@@ -522,6 +524,15 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 		caps[codec_name]["uhq"] = std::max(device_info.caps[codec_name]["uhq"], caps[codec_name]["uhq"]);
 		caps[codec_name]["uhq_preset_mask"] |= (int)uhq_preset_mask;
 		caps[codec_name]["uhq_hierarchical_preset_mask"] |= (int)uhq_hierarchical_preset_mask;
+		static const char *const uhq_bframe_keys[] = {
+			"uhq_p1_bframes", "uhq_p2_bframes", "uhq_p3_bframes", "uhq_p4_bframes",
+			"uhq_p5_bframes", "uhq_p6_bframes", "uhq_p7_bframes",
+		};
+		for (size_t preset_index = 0; preset_index < sizeof(uhq_bframe_keys) / sizeof(uhq_bframe_keys[0]); preset_index++) {
+			const char *key = uhq_bframe_keys[preset_index];
+			device_info.caps[codec_name][key] = uhq_preset_bframes[preset_index];
+			caps[codec_name][key] = std::max(caps[codec_name][key], uhq_preset_bframes[preset_index]);
+		}
 #endif
 	}
 
