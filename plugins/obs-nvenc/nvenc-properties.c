@@ -585,16 +585,86 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (device < 0)
 		device = 0;
 
-	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
-	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
-	const bool iterative = obs_data_get_bool(settings, "iterative_encoding");
-
 	struct encoder_caps *caps = get_encoder_caps_for_device(codec, device);
 	if (!caps || !caps->codec_supported) {
 		for (size_t i = 0; i < sizeof(nvenc_codec_properties) / sizeof(nvenc_codec_properties[0]); i++)
 			set_property_enabled(props, nvenc_codec_properties[i], false);
 		return;
 	}
+
+	bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+
+	/* A saved profile may contain options unsupported by the newly selected
+	 * GPU. Replace those stale selections with safe values before exposing the
+	 * properties, rather than leaving an unusable selection in the UI. */
+	if (uhq && !caps->uhq) {
+		obs_data_set_string(settings, "tune", "hq");
+		uhq = false;
+	}
+	if (lossless &&
+	    (!caps->lossless ||
+	     !nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP))) {
+		obs_data_set_string(settings, "rate_control", "CBR");
+		lossless = false;
+	}
+
+	int configured_bframes = (int)obs_data_get_int(settings, "bf");
+	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
+	int effective_configured_bframes =
+		legacy_frame_interval >= 0 ? max(0, legacy_frame_interval - 1) : max(0, configured_bframes);
+	if (!uhq && effective_configured_bframes > caps->bframes) {
+		obs_data_set_int(settings, "bf", max(0, caps->bframes));
+		obs_data_set_int(settings, "frame_interval_p_override", -1);
+		configured_bframes = max(0, caps->bframes);
+		effective_configured_bframes = configured_bframes;
+	}
+
+	/*
+	 * UHQ owns the B-frame pattern through its selected preset. The exact
+	 * frameIntervalP is resolved when the encoder session is initialized, so
+	 * use the device maximum rather than exposing an invalid preset-derived
+	 * combination before session creation.
+	 */
+	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
+	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
+	const int available_iterations = state_buffer_count - effective_bframes;
+	const bool iterative_available = nvenc_codec_supports_iterative(codec) && !lossless &&
+					 caps->iterative_encoding && caps->recon_output &&
+					 available_iterations >= 2;
+	bool iterative = obs_data_get_bool(settings, "iterative_encoding");
+	if (iterative && !iterative_available) {
+		obs_data_set_bool(settings, "iterative_encoding", false);
+		iterative = false;
+	}
+
+	int bframe_ref_mode = (int)obs_data_get_int(settings, "bframe_ref_mode");
+	bool bframe_ref_supported = bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_DISABLED;
+	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_EACH)
+		bframe_ref_supported = (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH) != 0;
+	else if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_MIDDLE)
+		bframe_ref_supported = (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE) != 0;
+#ifdef NVENC_13_1_OR_LATER
+	else if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL)
+		bframe_ref_supported = codec == CODEC_AV1 &&
+				       (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) != 0 &&
+				       nvenc_av1_hierarchical_bframes_valid(effective_bframes, caps->bframes);
+#endif
+	else if (bframe_ref_mode != NV_ENC_BFRAME_REF_MODE_DISABLED)
+		bframe_ref_supported = false;
+
+	if (!bframe_ref_supported ||
+	    !nvenc_bframe_reference_mode_valid(effective_bframes, bframe_ref_mode)) {
+		obs_data_set_int(settings, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_DISABLED);
+		bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
+	}
+
+#ifdef NVENC_13_1_OR_LATER
+	bool hierarchical = codec == CODEC_AV1 &&
+			    bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL;
+#else
+	const bool hierarchical = false;
+#endif
 
 	set_property_enabled(props, "rate_control", true);
 	set_string_list_item_disabled(props, "rate_control", "CBR",
@@ -627,12 +697,21 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		if (level) {
 			for (size_t i = 0; i < obs_property_list_item_count(level); i++) {
 				const long long value = obs_property_list_item_int(level, i);
-				obs_property_list_item_disable(level, i, value > caps->lookahead_level);
+				const bool above_device_cap = value > caps->lookahead_level;
+				const bool invalid_for_hierarchical = hierarchical && value != NV_ENC_LOOKAHEAD_LEVEL_0;
+				obs_property_list_item_disable(level, i, above_device_cap || invalid_for_hierarchical);
 			}
 		}
 	}
 
-	set_property_enabled(props, "temporal_filter", caps->temporal_filter != 0 && !uhq && !lossless);
+	bool temporal_filter = obs_data_get_bool(settings, "temporal_filter");
+	const bool temporal_filter_bframes_valid = nvenc_temporal_filter_bframes_valid(iterative, effective_bframes);
+	if (temporal_filter && !uhq && !lossless && !temporal_filter_bframes_valid) {
+		obs_data_set_bool(settings, "temporal_filter", false);
+		temporal_filter = false;
+	}
+	set_property_enabled(props, "temporal_filter",
+			     caps->temporal_filter != 0 && !uhq && !lossless && temporal_filter_bframes_valid);
 
 	obs_property_t *aq = obs_properties_get(props, "aq_mode");
 	if (aq) {
@@ -640,13 +719,13 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 			if (obs_property_list_item_int(aq, i) == NVENC_AQ_TEMPORAL)
 				obs_property_list_item_disable(aq, i, !caps->temporal_aq);
 		}
+		if (!caps->temporal_aq && obs_data_get_int(settings, "aq_mode") == NVENC_AQ_TEMPORAL)
+			obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 	}
 
 	obs_property_t *bframes = obs_properties_get(props, "bf");
 	if (bframes) {
 		if (codec == CODEC_AV1) {
-			const bool hierarchical =
-				obs_data_get_int(settings, "bframe_ref_mode") == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL;
 			for (size_t i = 0; i < obs_property_list_item_count(bframes); i++) {
 				const int value = (int)obs_property_list_item_int(bframes, i);
 				const bool device_supported = value <= caps->bframes;
@@ -663,67 +742,74 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
 	if (bref) {
-		set_property_enabled(props, "bframe_ref_mode", !uhq && !lossless && !iterative);
+		set_property_enabled(props, "bframe_ref_mode",
+				     !uhq && !lossless && !iterative && effective_bframes > 0);
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE));
 #ifdef NVENC_13_1_OR_LATER
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_HIERARCHICAL,
+					   codec != CODEC_AV1 ||
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL));
 #endif
 	}
 
-	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
-	const int configured_bframes = (int)obs_data_get_int(settings, "bf");
-	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
-	const int effective_configured_bframes =
-		legacy_frame_interval >= 0 ? max(0, legacy_frame_interval - 1) : max(0, configured_bframes);
-	/*
-	 * UHQ owns the B-frame pattern through its selected preset. The exact
-	 * frameIntervalP is resolved when the encoder session is initialized, so
-	 * use the device maximum here rather than exposing a candidate count that
-	 * could exceed the state-buffer budget for the preset-selected GOP.
-	 */
-	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
-	const int available_iterations = state_buffer_count - effective_bframes;
-	const bool iterative_available = nvenc_codec_supports_iterative(codec) && !lossless &&
-					 caps->iterative_encoding && caps->recon_output &&
-					 available_iterations >= 2;
-	set_property_enabled(props, "iterative_encoding", iterative_available);
-	if (iterative_available) {
-		obs_property_t *iterations = obs_properties_get(props, "iterative_max_iterations");
-		if (iterations)
-			obs_property_int_set_limits(iterations, 2, available_iterations, 1);
-	}
-	set_property_enabled(props, "iterative_target_psnr", iterative_available && iterative);
-	set_property_enabled(props, "iterative_max_iterations", iterative_available && iterative);
+	/* AV1 hierarchical references require single-pass and, when lookahead is
+	 * enabled, level 0. Correct stale profile values and disable the choices
+	 * that would otherwise fail encoder initialisation. */
+	if (hierarchical) {
+		if (strcmp(obs_data_get_string(settings, "multipass"), "disabled") != 0)
+			obs_data_set_string(settings, "multipass", "disabled");
+		set_property_enabled(props, "multipass", false);
+		set_string_list_item_disabled(props, "multipass", "qres", true);
+		set_string_list_item_disabled(props, "multipass", "fullres", true);
 
+		if (obs_data_get_bool(settings, "lookahead") &&
+		    obs_data_get_int(settings, "lookahead_level") != NV_ENC_LOOKAHEAD_LEVEL_0)
+			obs_data_set_int(settings, "lookahead_level", NV_ENC_LOOKAHEAD_LEVEL_0);
+	}
+
+	obs_property_t *multipass = obs_properties_get(props, "multipass");
+	if (multipass && !hierarchical)
+		set_property_enabled(props, "multipass", !uhq && !lossless);
+
+	const bool split_supported = caps->engines > 1 && !has_broken_split_encoding() &&
+				     is_codec_supported_for_device(CODEC_AV1, device);
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
 #ifdef NVENC_12_1_OR_LATER
 		if (iterative) {
 			obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
 			set_property_enabled(props, "split_encode", false);
-		}
+		} else {
+			set_property_enabled(props, "split_encode", !lossless && !uhq && split_supported);
+			if (hierarchical) {
+				const int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
+				if (!nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
+					obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
+				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, true);
+				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, true);
+				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE, true);
+#ifdef NVENC_13_0_OR_LATER
+				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE, true);
 #endif
-		const int engines = caps->engines;
-		const bool split_supported = engines > 1 && !has_broken_split_encoding() &&
-					     is_codec_supported_for_device(CODEC_AV1, device);
-#ifdef NVENC_12_1_OR_LATER
+			}
+		}
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, !split_supported);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, !split_supported);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE,
+				   !split_supported || hierarchical);
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE,
+				   !split_supported || hierarchical);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE,
-					   !split_supported || engines < 3);
+				   !split_supported || hierarchical || caps->engines < 3);
 #ifdef NVENC_13_0_OR_LATER
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE,
-					   !split_supported || engines < 4);
+				   !split_supported || hierarchical || caps->engines < 4);
 #endif
 #endif
 	}
 }
-
 /* Use modified_callback2 so every UI callback reapplies the selected GPU's
  * constraints after its own visibility/enabled-state changes. */
 static const enum codec_type property_codec_contexts[] = {CODEC_H264, CODEC_HEVC, CODEC_AV1};
