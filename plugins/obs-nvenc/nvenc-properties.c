@@ -858,7 +858,9 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		if (iterative)
 			selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
 		obs_data_set_int(settings, "split_encode", selected_split_mode);
-		set_property_enabled(props, "split_encode", split_supported && !iterative && !hierarchical);
+		/* Hierarchical AV1 permits Auto or Disabled split mode; only forced
+		 * split modes are unavailable. Iterative encoding locks the control. */
+		set_property_enabled(props, "split_encode", split_supported && !iterative);
 
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE,
