@@ -493,15 +493,27 @@ static void mp4_output_actual_stop(struct mp4_output *out, int code)
 		bpm_destroy(out->output);
 	}
 
-	info("Waiting for file writer to finish...");
-
-	/* Report success only after the background writer has drained and closed the file. */
-	bool writer_success = buffered_file_serializer_finish(&out->serializer);
-	if (!mux_success || !writer_success) {
-		warn("Recording file finalisation or disk writing failed.");
+	if (!mux_success) {
+		warn("Recording muxer finalisation failed.");
 		if (!code)
 			code = OBS_OUTPUT_ERROR;
 	}
+
+	/*
+	 * Preserve OBS's normal stop ordering: stop/drain encoder capture before
+	 * waiting for the storage thread, so a slow destination does not keep the
+	 * recording capture active while its final queued writes are being drained.
+	 */
+	if (code)
+		obs_output_signal_stop(out->output, code);
+	else
+		obs_output_end_data_capture(out->output);
+
+	info("Waiting for file writer to finish...");
+
+	bool writer_success = buffered_file_serializer_finish(&out->serializer);
+	if (!writer_success)
+		warn("The recording file writer reported an I/O or close failure.");
 
 	if (out->muxer) {
 		obs_queue_task(OBS_TASK_DESTROY, mp4_mux_destroy_task, out->muxer, false);
@@ -510,11 +522,6 @@ static void mp4_output_actual_stop(struct mp4_output *out, int code)
 
 	/* Clear chapter data */
 	mp4_clear_chapters(out);
-
-	if (code)
-		obs_output_signal_stop(out->output, code);
-	else
-		obs_output_end_data_capture(out->output);
 
 	info("File output complete. Finalization took %" PRIu64 " ms.", (os_gettime_ns() - start_time) / 1000000);
 }
