@@ -125,6 +125,10 @@ static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
 	       iterative_encoding_supported != 0;
 }
 
+#ifdef NVENC_12_1_OR_LATER
+static const char *nvenc_split_encode_mode_name(int64_t mode);
+#endif
+
 static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *operation,
 					    const NV_ENC_INITIALIZE_PARAMS *params)
 {
