@@ -3753,29 +3753,23 @@
                               <property name="title">
                                <string>Basic.Settings.Output.Adv.Recording.Settings</string>
                               </property>
-                              <layout class="QFormLayout" name="formLayout_16">
-                               <property name="fieldGrowthPolicy">
-                                <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
-                               </property>
-                               <property name="labelAlignment">
-                                <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
-                               </property>
-                               <property name="formAlignment">
-                                <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignTop</set>
-                               </property>
-                               <property name="leftMargin">
-                                <number>9</number>
-                               </property>
-                               <property name="topMargin">
-                                <number>2</number>
-                               </property>
-                               <property name="rightMargin">
-                                <number>9</number>
-                               </property>
-                               <property name="bottomMargin">
-                                <number>9</number>
-                               </property>
-                               <item row="0" column="0">
+                              <layout class="QVBoxLayout" name="advOutRecSettingsSections">
+                                 <property name="leftMargin"><number>0</number></property>
+                                 <property name="topMargin"><number>0</number></property>
+                                 <property name="rightMargin"><number>0</number></property>
+                                 <property name="bottomMargin"><number>0</number></property>
+                                 <property name="spacing"><number>9</number></property>
+                                 <item>
+                                  <widget class="QGroupBox" name="advOutRecFileGroup">
+                                   <property name="title"><string>Basic.Settings.Output.Adv.Recording.FileAndContainer</string></property>
+                                   <layout class="QFormLayout" name="advOutRecFileLayout">
+                                    <property name="fieldGrowthPolicy"><enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum></property>
+                                    <property name="labelAlignment"><set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set></property>
+                                    <property name="leftMargin"><number>9</number></property>
+                                    <property name="topMargin"><number>6</number></property>
+                                    <property name="rightMargin"><number>9</number></property>
+                                    <property name="bottomMargin"><number>9</number></property>
+<item row="0" column="0">
                                 <widget class="QLabel" name="label_32">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
@@ -3797,7 +3791,7 @@
                                  </property>
                                 </widget>
                                </item>
-                               <item row="0" column="1">
+<item row="0" column="1">
                                 <layout class="QHBoxLayout" name="horizontalLayout_6">
                                  <item>
                                   <widget class="QLineEdit" name="advOutRecPath">
@@ -3830,7 +3824,7 @@
                                  </item>
                                 </layout>
                                </item>
-                               <item row="1" column="0">
+<item row="1" column="0">
                                 <spacer name="horizontalSpacer_27">
                                  <property name="orientation">
                                   <enum>Qt::Orientation::Horizontal</enum>
@@ -3843,7 +3837,7 @@
                                  </property>
                                 </spacer>
                                </item>
-                               <item row="1" column="1">
+<item row="1" column="1">
                                 <widget class="QCheckBox" name="advOutNoSpace">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Minimum" vsizetype="Preferred">
@@ -3859,14 +3853,14 @@
                                  </property>
                                 </widget>
                                </item>
-                               <item row="2" column="0">
+<item row="2" column="0">
                                 <widget class="QLabel" name="label_43">
                                  <property name="text">
                                   <string>Basic.Settings.Output.Format</string>
                                  </property>
                                 </widget>
                                </item>
-                               <item row="2" column="1">
+<item row="2" column="1">
                                 <widget class="QComboBox" name="advOutRecFormat">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
@@ -3882,14 +3876,128 @@
                                  </property>
                                 </widget>
                                </item>
-                               <item row="5" column="0">
+<item row="3" column="0">
+                                <widget class="QLabel" name="label_9001">
+                                 <property name="text">
+                                  <string>Basic.Settings.Output.CustomMuxerSettings</string>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="3" column="1">
+                                <widget class="QLineEdit" name="advOutMuxCustom">
+                                 <property name="sizePolicy">
+                                  <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+                                   <horstretch>0</horstretch>
+                                   <verstretch>0</verstretch>
+                                  </sizepolicy>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="4" column="0">
+                                <widget class="QCheckBox" name="advOutSplitFile">
+                                 <property name="sizePolicy">
+                                  <sizepolicy hsizetype="Minimum" vsizetype="Expanding">
+                                   <horstretch>0</horstretch>
+                                   <verstretch>0</verstretch>
+                                  </sizepolicy>
+                                 </property>
+                                 <property name="layoutDirection">
+                                  <enum>Qt::LayoutDirection::RightToLeft</enum>
+                                 </property>
+                                 <property name="text">
+                                  <string>Basic.Settings.Output.EnableSplitFile</string>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="4" column="1">
+                                <widget class="QComboBox" name="advOutSplitFileType">
+                                 <property name="enabled">
+                                  <bool>false</bool>
+                                 </property>
+                                 <item>
+                                  <property name="text">
+                                   <string>Basic.Settings.Output.SplitFile.TypeTime</string>
+                                  </property>
+                                 </item>
+                                 <item>
+                                  <property name="text">
+                                   <string>Basic.Settings.Output.SplitFile.TypeSize</string>
+                                  </property>
+                                 </item>
+                                 <item>
+                                  <property name="text">
+                                   <string>Basic.Settings.Output.SplitFile.TypeManual</string>
+                                  </property>
+                                 </item>
+                                </widget>
+                               </item>
+<item row="5" column="0">
+                                <widget class="QLabel" name="advOutSplitFileTimeLabel">
+                                 <property name="text">
+                                  <string>Basic.Settings.Output.SplitFile.Time</string>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="5" column="1">
+                                <widget class="OBS::SpinBox" name="advOutSplitFileTime">
+                                 <property name="suffix">
+                                  <string> min</string>
+                                 </property>
+                                 <property name="minimum">
+                                  <number>1</number>
+                                 </property>
+                                 <property name="maximum">
+                                  <number>525600</number>
+                                 </property>
+                                 <property name="value">
+                                  <number>15</number>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="6" column="0">
+                                <widget class="QLabel" name="advOutSplitFileSizeLabel">
+                                 <property name="text">
+                                  <string>Basic.Settings.Output.SplitFile.Size</string>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="6" column="1">
+                                <widget class="OBS::SpinBox" name="advOutSplitFileSize">
+                                 <property name="suffix">
+                                  <string> MB</string>
+                                 </property>
+                                 <property name="minimum">
+                                  <number>20</number>
+                                 </property>
+                                 <property name="maximum">
+                                  <number>1073741824</number>
+                                 </property>
+                                 <property name="value">
+                                  <number>2048</number>
+                                 </property>
+                                </widget>
+                               </item>
+                                   </layout>
+                                  </widget>
+                                 </item>
+                                 <item>
+                                  <widget class="QGroupBox" name="advOutRecEncodingGroup">
+                                   <property name="title"><string>Basic.Settings.Output.Adv.Recording.TracksAndEncoders</string></property>
+                                   <layout class="QFormLayout" name="advOutRecEncodingLayout">
+                                    <property name="fieldGrowthPolicy"><enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum></property>
+                                    <property name="labelAlignment"><set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set></property>
+                                    <property name="leftMargin"><number>9</number></property>
+                                    <property name="topMargin"><number>6</number></property>
+                                    <property name="rightMargin"><number>9</number></property>
+                                    <property name="bottomMargin"><number>9</number></property>
+<item row="0" column="0">
                                 <widget class="QLabel" name="label_29">
                                  <property name="text">
                                   <string>Basic.Settings.Output.Adv.AudioTrack</string>
                                  </property>
                                 </widget>
                                </item>
-                               <item row="5" column="1">
+<item row="0" column="1">
                                 <widget class="QStackedWidget" name="advRecTrackWidget">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Maximum" vsizetype="Preferred">
@@ -4090,31 +4198,14 @@
                                  </widget>
                                 </widget>
                                </item>
-                               <item row="4" column="0">
-                                <widget class="QLabel" name="advOutRecAEncLabel">
-                                 <property name="text">
-                                  <string>Basic.Settings.Output.Encoder.Audio</string>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="4" column="1">
-                                <widget class="QComboBox" name="advOutRecAEncoder">
-                                 <property name="sizePolicy">
-                                  <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
-                                   <horstretch>0</horstretch>
-                                   <verstretch>0</verstretch>
-                                  </sizepolicy>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="3" column="0">
+<item row="1" column="0">
                                 <widget class="QLabel" name="advOutRecEncLabel">
                                  <property name="text">
                                   <string>Basic.Settings.Output.Encoder.Video</string>
                                  </property>
                                 </widget>
                                </item>
-                               <item row="3" column="1">
+<item row="1" column="1">
                                 <widget class="QComboBox" name="advOutRecEncoder">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
@@ -4124,7 +4215,24 @@
                                  </property>
                                 </widget>
                                </item>
-                               <item row="6" column="0">
+<item row="2" column="0">
+                                <widget class="QLabel" name="advOutRecAEncLabel">
+                                 <property name="text">
+                                  <string>Basic.Settings.Output.Encoder.Audio</string>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="2" column="1">
+                                <widget class="QComboBox" name="advOutRecAEncoder">
+                                 <property name="sizePolicy">
+                                  <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+                                   <horstretch>0</horstretch>
+                                   <verstretch>0</verstretch>
+                                  </sizepolicy>
+                                 </property>
+                                </widget>
+                               </item>
+<item row="3" column="0">
                                 <widget class="QLabel" name="advOutRecUseRescale">
                                  <property name="sizePolicy">
                                   <sizepolicy hsizetype="Minimum" vsizetype="Preferred">
@@ -4140,7 +4248,7 @@
                                  </property>
                                 </widget>
                                </item>
-                               <item row="6" column="1">
+<item row="3" column="1">
                                 <widget class="QFrame" name="advOutRecRescaleContainer">
                                  <layout class="QHBoxLayout" name="horizontalLayout_4">
                                   <property name="leftMargin">
@@ -4177,108 +4285,10 @@
                                  </layout>
                                 </widget>
                                </item>
-                               <item row="7" column="0">
-                                <widget class="QLabel" name="label_9001">
-                                 <property name="text">
-                                  <string>Basic.Settings.Output.CustomMuxerSettings</string>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="7" column="1">
-                                <widget class="QLineEdit" name="advOutMuxCustom">
-                                 <property name="sizePolicy">
-                                  <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
-                                   <horstretch>0</horstretch>
-                                   <verstretch>0</verstretch>
-                                  </sizepolicy>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="8" column="0">
-                                <widget class="QCheckBox" name="advOutSplitFile">
-                                 <property name="sizePolicy">
-                                  <sizepolicy hsizetype="Minimum" vsizetype="Expanding">
-                                   <horstretch>0</horstretch>
-                                   <verstretch>0</verstretch>
-                                  </sizepolicy>
-                                 </property>
-                                 <property name="layoutDirection">
-                                  <enum>Qt::LayoutDirection::RightToLeft</enum>
-                                 </property>
-                                 <property name="text">
-                                  <string>Basic.Settings.Output.EnableSplitFile</string>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="8" column="1">
-                                <widget class="QComboBox" name="advOutSplitFileType">
-                                 <property name="enabled">
-                                  <bool>false</bool>
-                                 </property>
-                                 <item>
-                                  <property name="text">
-                                   <string>Basic.Settings.Output.SplitFile.TypeTime</string>
-                                  </property>
+                                   </layout>
+                                  </widget>
                                  </item>
-                                 <item>
-                                  <property name="text">
-                                   <string>Basic.Settings.Output.SplitFile.TypeSize</string>
-                                  </property>
-                                 </item>
-                                 <item>
-                                  <property name="text">
-                                   <string>Basic.Settings.Output.SplitFile.TypeManual</string>
-                                  </property>
-                                 </item>
-                                </widget>
-                               </item>
-                               <item row="9" column="0">
-                                <widget class="QLabel" name="advOutSplitFileTimeLabel">
-                                 <property name="text">
-                                  <string>Basic.Settings.Output.SplitFile.Time</string>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="9" column="1">
-                                <widget class="OBS::SpinBox" name="advOutSplitFileTime">
-                                 <property name="suffix">
-                                  <string> min</string>
-                                 </property>
-                                 <property name="minimum">
-                                  <number>1</number>
-                                 </property>
-                                 <property name="maximum">
-                                  <number>525600</number>
-                                 </property>
-                                 <property name="value">
-                                  <number>15</number>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="10" column="0">
-                                <widget class="QLabel" name="advOutSplitFileSizeLabel">
-                                 <property name="text">
-                                  <string>Basic.Settings.Output.SplitFile.Size</string>
-                                 </property>
-                                </widget>
-                               </item>
-                               <item row="10" column="1">
-                                <widget class="OBS::SpinBox" name="advOutSplitFileSize">
-                                 <property name="suffix">
-                                  <string> MB</string>
-                                 </property>
-                                 <property name="minimum">
-                                  <number>20</number>
-                                 </property>
-                                 <property name="maximum">
-                                  <number>1073741824</number>
-                                 </property>
-                                 <property name="value">
-                                  <number>2048</number>
-                                 </property>
-                                </widget>
-                               </item>
-                              </layout>
+                                </layout>
                              </widget>
                             </item>
                             <item>
