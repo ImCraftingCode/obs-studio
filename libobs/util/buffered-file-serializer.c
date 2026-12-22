@@ -263,6 +263,7 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	struct file_output_data *out = opaque;
 	struct io_buffer *io = &out->io;
 	bool notify_writer = false;
+	bool invalid_position = false;
 
 	pthread_mutex_lock(&io->data_mutex);
 
@@ -271,18 +272,55 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 		return -1;
 	}
 
-	uint64_t next_pos = io->next_pos;
+	const uint64_t current_pos = io->next_pos;
+	uint64_t next_pos = current_pos;
 
 	switch (seek_type) {
 	case SERIALIZE_SEEK_START:
+		if (offset < 0) {
+			invalid_position = true;
+			break;
+		}
 		next_pos = (uint64_t)offset;
 		break;
+
 	case SERIALIZE_SEEK_CURRENT:
-		next_pos += offset;
+	case SERIALIZE_SEEK_END: {
+		/*
+		 * Preserve the serializer's existing SEEK_END convention (current
+		 * logical position minus offset), but calculate signed offsets
+		 * without unsigned wraparound or negating INT64_MIN.
+		 */
+		const bool subtract = (seek_type == SERIALIZE_SEEK_END) == (offset >= 0);
+		const uint64_t magnitude = offset >= 0 ? (uint64_t)offset : (uint64_t)(-(offset + 1)) + 1;
+
+		if (subtract) {
+			if (magnitude > current_pos) {
+				invalid_position = true;
+				break;
+			}
+			next_pos = current_pos - magnitude;
+		} else {
+			if (magnitude > (uint64_t)INT64_MAX - current_pos) {
+				invalid_position = true;
+				break;
+			}
+			next_pos = current_pos + magnitude;
+		}
 		break;
-	case SERIALIZE_SEEK_END:
-		next_pos -= offset;
+	}
+
+	default:
+		invalid_position = true;
 		break;
+	}
+
+	if (invalid_position || next_pos > INT64_MAX) {
+		pthread_mutex_unlock(&io->data_mutex);
+		blog(LOG_ERROR, "Rejected invalid seek offset %" PRId64 " in '%s'", offset,
+		     out->filename.array);
+		io_set_error(io);
+		return -1;
 	}
 
 	/*
@@ -291,9 +329,17 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	 * before applying the next block's file offset.
 	 */
 	if (io->write_tail) {
-		uint64_t block_end = io->write_tail->seek_offset + io->write_tail->data_length;
+		struct io_block *block = io->write_tail;
+		if (block->seek_offset > (uint64_t)INT64_MAX - block->data_length) {
+			pthread_mutex_unlock(&io->data_mutex);
+			blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
+			io_set_error(io);
+			return -1;
+		}
+
+		uint64_t block_end = block->seek_offset + block->data_length;
 		if (block_end != next_pos) {
-			io->write_tail->ready = true;
+			block->ready = true;
 			io->write_tail = NULL;
 			notify_writer = true;
 		}
@@ -305,7 +351,7 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	if (notify_writer)
 		os_event_signal(io->new_data_available_event);
 
-	return next_pos <= INT64_MAX ? (int64_t)next_pos : -1;
+	return (int64_t)next_pos;
 }
 
 static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
@@ -328,8 +374,15 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 
 		struct io_block *block = io->write_tail;
 
-		/* Protect ordering if a caller changed the virtual position. */
-		if (block && block->seek_offset + block->data_length != io->next_pos) {
+		/* Protect ordering and arithmetic if a caller changed the virtual position. */
+		if (block && (block->seek_offset > (uint64_t)INT64_MAX - block->data_length ||
+			      block->seek_offset + block->data_length != io->next_pos)) {
+			if (block->seek_offset > (uint64_t)INT64_MAX - block->data_length) {
+				pthread_mutex_unlock(&io->data_mutex);
+				blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
+				io_set_error(io);
+				break;
+			}
 			block->ready = true;
 			io->write_tail = NULL;
 			os_event_signal(io->new_data_available_event);
@@ -362,6 +415,14 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 
 		size_t available = io->block_size - block->data_length;
 		size_t copy_size = remaining < available ? remaining : available;
+
+		if ((uint64_t)copy_size > (uint64_t)INT64_MAX - io->next_pos ||
+		    block->data_length > io->block_size || copy_size > io->block_size - block->data_length) {
+			pthread_mutex_unlock(&io->data_mutex);
+			blog(LOG_ERROR, "Output position overflow while writing '%s'", out->filename.array);
+			io_set_error(io);
+			break;
+		}
 
 		memcpy(block->data + block->data_length, src, copy_size);
 		block->data_length += copy_size;
