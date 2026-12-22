@@ -327,6 +327,7 @@ struct obs_tex_frame {
 	uint64_t lock_key;
 	int count;
 	bool released;
+	bool sync_error_logged;
 };
 
 struct obs_task_info {

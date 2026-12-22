@@ -466,7 +466,20 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 
 	if (tf.released) {
 #ifdef _WIN32
-		gs_texture_acquire_sync(tf.tex, tf.lock_key, GS_WAIT_INFINITE);
+		/* Never block the graphics thread waiting for an encoder texture.
+		 * If the encoder has not released it yet, return it to the pool and
+		 * retry on a later video frame. */
+		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
+		if (sync_result != 0) {
+			if (!tf.sync_error_logged) {
+				blog(LOG_WARNING,
+				    "Failed to acquire shared encoder texture (error %d); skipping this frame and retrying later.",
+				    sync_result);
+				tf.sync_error_logged = true;
+			}
+			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			return false;
+		}
 #endif
 		tf.released = false;
 	}
