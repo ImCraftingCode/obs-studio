@@ -95,6 +95,7 @@ struct mp4_output {
 	 */
 	/* Encoder callbacks only enqueue packet references; the worker owns the muxer. */
 	pthread_mutex_t record_queue_mutex;
+	pthread_mutex_t serializer_stats_mutex;
 	os_event_t *record_queue_event;
 	pthread_t record_worker_thread;
 	struct mp4_record_item *record_queue;
@@ -162,6 +163,36 @@ static inline bool active(struct mp4_output *out)
 static inline size_t size_add_saturating(size_t left, size_t right)
 {
 	return right > SIZE_MAX - left ? SIZE_MAX : left + right;
+}
+
+static void mp4_get_storage_stats(void *data, calldata_t *cd);
+
+static bool mp4_serializer_init(struct mp4_output *out)
+{
+	pthread_mutex_lock(&out->serializer_stats_mutex);
+	bool success = buffered_file_serializer_init_profile(
+		&out->serializer, out->path.array, out->buffer_size, out->chunk_size, out->storage_profile);
+	pthread_mutex_unlock(&out->serializer_stats_mutex);
+	return success;
+}
+
+static bool mp4_serializer_finish(struct mp4_output *out)
+{
+	pthread_mutex_lock(&out->serializer_stats_mutex);
+	bool success = buffered_file_serializer_finish(&out->serializer);
+	pthread_mutex_unlock(&out->serializer_stats_mutex);
+	return success;
+}
+
+static bool mp4_serializer_get_stats(struct mp4_output *out,
+				     struct buffered_file_serializer_stats *stats)
+{
+	if (pthread_mutex_trylock(&out->serializer_stats_mutex) != 0)
+		return false;
+
+	bool available = active(out) && buffered_file_serializer_get_stats(&out->serializer, stats);
+	pthread_mutex_unlock(&out->serializer_stats_mutex);
+	return available;
 }
 
 static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out,
@@ -459,7 +490,7 @@ static void mp4_output_destroy(void *data)
 	if (out->muxer)
 		mp4_mux_destroy(out->muxer);
 	if (out->serializer.data)
-		(void)buffered_file_serializer_finish(&out->serializer);
+		(void)mp4_serializer_finish(out);
 
 	for (size_t i = 0; i < out->split_buffer.num; i++)
 		mp4_record_item_release(out, &out->split_buffer.array[i]);
@@ -470,6 +501,7 @@ static void mp4_output_destroy(void *data)
 	dstr_free(&out->path);
 	bfree(out->record_queue);
 	os_event_destroy(out->record_queue_event);
+	pthread_mutex_destroy(&out->serializer_stats_mutex);
 	pthread_mutex_destroy(&out->record_queue_mutex);
 	pthread_mutex_destroy(&out->mutex);
 	bfree(out);
@@ -539,6 +571,51 @@ static void split_file_proc(void *data, calldata_t *cd)
 	os_atomic_set_bool(&out->manual_split, true);
 }
 
+static void mp4_get_storage_stats(void *data, calldata_t *cd)
+{
+	struct mp4_output *out = data;
+	size_t queue_bytes;
+	size_t queue_packets;
+	bool queue_accepting;
+
+	pthread_mutex_lock(&out->record_queue_mutex);
+	queue_bytes = size_add_saturating(
+		size_add_saturating(out->record_queue_bytes, out->record_queue_in_flight_bytes),
+		out->record_mux_pending_bytes);
+	queue_packets = size_add_saturating(
+		size_add_saturating(out->record_queue_count, out->record_queue_in_flight_count),
+		out->record_mux_pending_count);
+	queue_accepting = out->record_queue_accepting;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+
+	struct buffered_file_serializer_stats writer = {0};
+	const bool writer_available = mp4_serializer_get_stats(out, &writer);
+
+	calldata_set_bool(cd, "active", active(out));
+	calldata_set_int(cd, "profile", out->storage_profile);
+	calldata_set_int(cd, "packet_queue_bytes", (long long)queue_bytes);
+	calldata_set_int(cd, "packet_queue_limit_bytes", (long long)MP4_RECORD_QUEUE_MAX_BYTES);
+	calldata_set_int(cd, "packet_queue_packets", (long long)queue_packets);
+	calldata_set_int(cd, "packet_queue_limit_packets", (long long)MP4_RECORD_QUEUE_CAPACITY);
+	calldata_set_bool(cd, "packet_queue_accepting", queue_accepting);
+	calldata_set_bool(cd, "writer_available", writer_available);
+	calldata_set_int(cd, "writer_buffer_capacity_bytes", (long long)writer.buffer_capacity_bytes);
+	calldata_set_int(cd, "writer_allocated_bytes", (long long)writer.allocated_bytes);
+	calldata_set_int(cd, "writer_queued_bytes", (long long)writer.queued_bytes);
+	calldata_set_int(cd, "writer_in_flight_bytes", (long long)writer.in_flight_bytes);
+	calldata_set_int(cd, "writer_peak_pending_bytes", (long long)writer.peak_pending_bytes);
+	calldata_set_int(cd, "writer_bytes_written", (long long)writer.bytes_written);
+	calldata_set_int(cd, "writer_time_ns", (long long)writer.write_time_ns);
+	calldata_set_int(cd, "writer_count", (long long)writer.write_count);
+	calldata_set_int(cd, "writer_max_time_ns", (long long)writer.max_write_time_ns);
+	calldata_set_int(cd, "writer_producer_wait_ns", (long long)writer.producer_wait_time_ns);
+	calldata_set_int(cd, "writer_producer_wait_count", (long long)writer.producer_wait_count);
+	calldata_set_int(cd, "writer_max_producer_wait_ns", (long long)writer.max_producer_wait_ns);
+	calldata_set_int(cd, "writer_current_producer_wait_ns", (long long)writer.current_producer_wait_ns);
+	calldata_set_bool(cd, "writer_producer_waiting", writer.producer_waiting);
+	calldata_set_bool(cd, "writer_error", writer.output_error);
+}
+
 static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *output, enum mp4_flavor flavor)
 {
 	struct mp4_output *out = bzalloc(sizeof(struct mp4_output));
@@ -557,7 +634,14 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 		bfree(out);
 		return NULL;
 	}
+	if (pthread_mutex_init(&out->serializer_stats_mutex, NULL) != 0) {
+		pthread_mutex_destroy(&out->record_queue_mutex);
+		pthread_mutex_destroy(&out->mutex);
+		bfree(out);
+		return NULL;
+	}
 	if (os_event_init(&out->record_queue_event, OS_EVENT_TYPE_AUTO) != 0) {
+		pthread_mutex_destroy(&out->serializer_stats_mutex);
 		pthread_mutex_destroy(&out->record_queue_mutex);
 		pthread_mutex_destroy(&out->mutex);
 		bfree(out);
@@ -567,6 +651,7 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 	out->record_queue = bzalloc(sizeof(*out->record_queue) * MP4_RECORD_QUEUE_CAPACITY);
 	if (!out->record_queue) {
 		os_event_destroy(out->record_queue_event);
+		pthread_mutex_destroy(&out->serializer_stats_mutex);
 		pthread_mutex_destroy(&out->record_queue_mutex);
 		pthread_mutex_destroy(&out->mutex);
 		bfree(out);
@@ -580,6 +665,19 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, out);
 	proc_handler_add(ph, "void add_chapter(string chapter_name)", mp4_add_chapter_proc, out);
+	proc_handler_add(ph,
+			 "void get_storage_stats(out bool active, out int profile, "
+			 "out int packet_queue_bytes, out int packet_queue_limit_bytes, "
+			 "out int packet_queue_packets, out int packet_queue_limit_packets, "
+			 "out bool packet_queue_accepting, out bool writer_available, "
+			 "out int writer_buffer_capacity_bytes, out int writer_allocated_bytes, "
+			 "out int writer_queued_bytes, out int writer_in_flight_bytes, "
+			 "out int writer_peak_pending_bytes, out int writer_bytes_written, "
+			 "out int writer_time_ns, out int writer_count, out int writer_max_time_ns, "
+			 "out int writer_producer_wait_ns, out int writer_producer_wait_count, "
+			 "out int writer_max_producer_wait_ns, out int writer_current_producer_wait_ns, "
+			 "out bool writer_producer_waiting, out bool writer_error)",
+			 mp4_get_storage_stats, out);
 
 	UNUSED_PARAMETER(settings);
 	return out;
@@ -758,15 +856,14 @@ static bool mp4_output_start(void *data)
 
 	obs_data_release(settings);
 
-	if (!buffered_file_serializer_init_profile(&out->serializer, out->path.array, out->buffer_size,
-						   out->chunk_size, out->storage_profile)) {
+	if (!mp4_serializer_init(out)) {
 		warn("Unable to open file '%s'", out->path.array);
 		return false;
 	}
 
 	out->muxer = mp4_mux_create(out->output, &out->serializer, out->flags, out->muxer_flavor);
 	if (!out->muxer) {
-		(void)buffered_file_serializer_finish(&out->serializer);
+		(void)mp4_serializer_finish(out);
 		warn("Unable to initialise the MP4/MOV muxer.");
 		return false;
 	}
@@ -798,7 +895,7 @@ static bool mp4_output_start(void *data)
 		os_atomic_set_bool(&out->active, false);
 		mp4_mux_destroy(out->muxer);
 		out->muxer = NULL;
-		(void)buffered_file_serializer_finish(&out->serializer);
+		(void)mp4_serializer_finish(out);
 		warn("Unable to start the recording worker: %d", thread_ret);
 		return false;
 	}
@@ -931,7 +1028,7 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 		mux_success = false;
 
 	info("Waiting for file writer to finish...");
-	bool writer_success = buffered_file_serializer_finish(&out->serializer);
+	bool writer_success = mp4_serializer_finish(out);
 	mp4_mux_destroy(out->muxer);
 	out->muxer = NULL;
 
@@ -953,15 +1050,14 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 	generate_filename(out, &out->path, out->allow_overwrite);
 	info("Changing output file to '%s'", out->path.array);
 
-	if (!buffered_file_serializer_init_profile(&out->serializer, out->path.array, out->buffer_size,
-						   out->chunk_size, out->storage_profile)) {
+	if (!mp4_serializer_init(out)) {
 		warn("Unable to open file '%s'", out->path.array);
 		return false;
 	}
 
 	out->muxer = mp4_mux_create(out->output, &out->serializer, out->flags, out->muxer_flavor);
 	if (!out->muxer) {
-		(void)buffered_file_serializer_finish(&out->serializer);
+		(void)mp4_serializer_finish(out);
 		warn("Unable to initialise the next MP4/MOV muxer.");
 		return false;
 	}
@@ -1209,7 +1305,7 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		bpm_destroy(out->output);
 	}
 
-	bool writer_success = buffered_file_serializer_finish(&out->serializer);
+	bool writer_success = mp4_serializer_finish(out);
 	mp4_clear_chapters(out);
 
 	if (!mux_success || !writer_success) {
