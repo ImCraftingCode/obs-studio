@@ -46,6 +46,7 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QAbstractSlider>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCheckBox>
 #include <QGuiApplication>
@@ -61,6 +62,7 @@
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QScreen>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSizePolicy>
 #include <QSplitter>
@@ -2695,7 +2697,7 @@ void OBSBasicSettings::UpdateSettingsWorkspaceSections()
 
 	int selectedRow = -1;
 	for (size_t i = 0; i < settingsWorkspaceSections.size(); ++i) {
-		if (settingsWorkspaceSections[i] == previousSection) {
+		if (settingsWorkspaceSections[i].data() == previousSection.data()) {
 			selectedRow = static_cast<int>(i);
 			break;
 		}
@@ -2787,7 +2789,7 @@ void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
 			continue;
 
 		for (const QPointer<QGroupBox> &candidate : settingsWorkspaceSections) {
-			if (candidate == group) {
+			if (candidate.data() == group) {
 				section = group;
 				break;
 			}
@@ -2799,10 +2801,14 @@ void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
 	if (section) {
 		settingsWorkspaceSelectedSection = section;
 		for (size_t i = 0; i < settingsWorkspaceSections.size(); ++i) {
-			if (settingsWorkspaceSections[i] != section)
+			if (settingsWorkspaceSections[i].data() != section)
 				continue;
 
 			const int row = static_cast<int>(i);
+			// Focusing a control updates the highlight only; it must not invoke
+			// NavigateToSettingsSection and scroll the user away from that control.
+			const QSignalBlocker listBlocker(settingsWorkspaceSectionList);
+			const QSignalBlocker selectorBlocker(settingsWorkspaceSectionSelector);
 			if (settingsWorkspaceSectionList && settingsWorkspaceSectionList->currentRow() != row)
 				settingsWorkspaceSectionList->setCurrentRow(row);
 			if (settingsWorkspaceSectionSelector && settingsWorkspaceSectionSelector->currentIndex() != row)
