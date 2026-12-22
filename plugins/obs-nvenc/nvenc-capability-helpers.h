@@ -4,10 +4,23 @@
 #include <stdint.h>
 #include <ffnvcodec/nvEncodeAPI.h>
 
+enum nvenc_profile_mask {
+	NVENC_PROFILE_BASELINE = 1U << 0,
+	NVENC_PROFILE_MAIN = 1U << 1,
+	NVENC_PROFILE_HIGH = 1U << 2,
+	NVENC_PROFILE_MAIN10 = 1U << 3,
+	NVENC_PROFILE_HIGH10 = 1U << 4,
+};
+
 /* Preset masks use one bit per P1-P7 entry. */
 static inline bool nvenc_preset_mask_supports(uint32_t preset_mask, uint32_t preset_index)
 {
 	return preset_index < 7 && (preset_mask & (UINT32_C(1) << preset_index)) != 0;
+}
+
+static inline bool nvenc_profile_mask_supports(uint32_t profile_mask, uint32_t profile)
+{
+	return (profile_mask & profile) != 0;
 }
 
 /* NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES returns one bit per RC enum value. */
