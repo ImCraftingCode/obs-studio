@@ -1272,7 +1272,7 @@ static obs_properties_t *vt_properties_h26x(void *data __unused, void *type_data
 	obs_property_set_modified_callback(p, rate_control_limit_bitrate_modified);
 
 	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
-	obs_property_int_set_suffix(p, " Kbps");
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_float(props, "max_bitrate_window", obs_module_text("MaxBitrateWindow"), 0.10f, 10.0f,
 				     0.25f);

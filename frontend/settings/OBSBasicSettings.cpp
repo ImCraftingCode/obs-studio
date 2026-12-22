@@ -5794,7 +5794,7 @@ void OBSBasicSettings::AdvOutRecCheckWarnings()
 static inline QString MakeMemorySizeString(int bitrate, int seconds)
 {
 	QString str = QTStr("Basic.Settings.Advanced.StreamDelay.MemoryUsage");
-	int megabytes = bitrate * seconds / 1000 / 8;
+	int megabytes = qRound64((double)bitrate * seconds / 8388.608);
 
 	return str.arg(QString::number(megabytes));
 }
