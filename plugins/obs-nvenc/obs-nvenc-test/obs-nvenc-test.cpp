@@ -112,6 +112,30 @@ static const vector<pair<string_view, GUID>> codecs = {{"h264", NV_ENC_CODEC_H26
 
 typedef unordered_map<string, unordered_map<string, int>> codec_caps_map;
 
+static uint32_t nvenc_profile_mask_for_guid(const string &codec_name, const GUID &profile_guid)
+{
+	if (codec_name == "h264") {
+		if (memcmp(&profile_guid, &NV_ENC_H264_PROFILE_BASELINE_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_BASELINE;
+		if (memcmp(&profile_guid, &NV_ENC_H264_PROFILE_MAIN_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_MAIN;
+		if (memcmp(&profile_guid, &NV_ENC_H264_PROFILE_HIGH_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_HIGH;
+		if (memcmp(&profile_guid, &NV_ENC_H264_PROFILE_HIGH_10_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_HIGH10;
+	} else if (codec_name == "hevc") {
+		if (memcmp(&profile_guid, &NV_ENC_HEVC_PROFILE_MAIN_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_MAIN;
+		if (memcmp(&profile_guid, &NV_ENC_HEVC_PROFILE_MAIN10_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_MAIN10;
+	} else if (codec_name == "av1") {
+		if (memcmp(&profile_guid, &NV_ENC_AV1_PROFILE_MAIN_GUID, sizeof(GUID)) == 0)
+			return NVENC_PROFILE_MAIN;
+	}
+
+	return 0;
+}
+
 struct device_info {
 	string pci_id;
 	string nvml_uuid;
@@ -400,6 +424,21 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 
 		caps[codec_name]["codec_supported"] = 1;
 		device_info.caps[codec_name]["codec_supported"] = 1;
+
+		uint32_t profile_count = 0;
+		if (nv.nvEncGetEncodeProfileGUIDCount(nvSession.ptr, *guid, &profile_count) == NV_ENC_SUCCESS &&
+		    profile_count > 0) {
+			vector<GUID> profile_guids(profile_count);
+			if (nv.nvEncGetEncodeProfileGUIDs(nvSession.ptr, *guid, profile_guids.data(), profile_count,
+							 &profile_count) == NV_ENC_SUCCESS) {
+				uint32_t profile_mask = 0;
+				for (const GUID &profile_guid : profile_guids)
+					profile_mask |= nvenc_profile_mask_for_guid(codec_name, profile_guid);
+				device_info.caps[codec_name]["profile_mask"] = (int)profile_mask;
+				/* Profiles are bitmasks and are unioned across devices. */
+				caps[codec_name]["profile_mask"] |= (int)profile_mask;
+			}
+		}
 
 		for (const auto &[cap, name] : capabilities) {
 			int v;
