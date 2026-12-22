@@ -379,7 +379,7 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 		pthread_mutex_unlock(&io->data_mutex);
 	}
 
-	/* Wake the writer for partial blocks; it will retain writes below 64 KiB. */
+	/* Wake the writer for partial blocks; it retains writes below the selected profile threshold. */
 	if (remaining != buf_size)
 		os_event_signal(io->new_data_available_event);
 
