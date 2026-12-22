@@ -275,6 +275,9 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	const uint64_t current_pos = io->next_pos;
 	uint64_t next_pos = current_pos;
 
+	if (current_pos > INT64_MAX)
+		invalid_position = true;
+
 	switch (seek_type) {
 	case SERIALIZE_SEEK_START:
 		if (offset < 0) {
@@ -330,7 +333,8 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	 */
 	if (io->write_tail) {
 		struct io_block *block = io->write_tail;
-		if (block->seek_offset > (uint64_t)INT64_MAX - block->data_length) {
+		if (block->data_length > io->block_size ||
+		    (uint64_t)block->data_length > (uint64_t)INT64_MAX - block->seek_offset) {
 			pthread_mutex_unlock(&io->data_mutex);
 			blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
 			io_set_error(io);
@@ -375,18 +379,20 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 		struct io_block *block = io->write_tail;
 
 		/* Protect ordering and arithmetic if a caller changed the virtual position. */
-		if (block && (block->seek_offset > (uint64_t)INT64_MAX - block->data_length ||
-			      block->seek_offset + block->data_length != io->next_pos)) {
-			if (block->seek_offset > (uint64_t)INT64_MAX - block->data_length) {
+		if (block) {
+			if (block->data_length > io->block_size ||
+			    (uint64_t)block->data_length > (uint64_t)INT64_MAX - block->seek_offset) {
 				pthread_mutex_unlock(&io->data_mutex);
 				blog(LOG_ERROR, "Output block position overflow in '%s'", out->filename.array);
 				io_set_error(io);
 				break;
 			}
-			block->ready = true;
-			io->write_tail = NULL;
-			os_event_signal(io->new_data_available_event);
-			block = NULL;
+			if (block->seek_offset + block->data_length != io->next_pos) {
+				block->ready = true;
+				io->write_tail = NULL;
+				os_event_signal(io->new_data_available_event);
+				block = NULL;
+			}
 		}
 
 		if (!block) {
@@ -413,11 +419,17 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 			}
 		}
 
+		if (block->data_length > io->block_size) {
+			pthread_mutex_unlock(&io->data_mutex);
+			blog(LOG_ERROR, "Invalid output block length while writing '%s'", out->filename.array);
+			io_set_error(io);
+			break;
+		}
+
 		size_t available = io->block_size - block->data_length;
 		size_t copy_size = remaining < available ? remaining : available;
 
-		if ((uint64_t)copy_size > (uint64_t)INT64_MAX - io->next_pos ||
-		    block->data_length > io->block_size || copy_size > io->block_size - block->data_length) {
+		if ((uint64_t)copy_size > (uint64_t)INT64_MAX - io->next_pos) {
 			pthread_mutex_unlock(&io->data_mutex);
 			blog(LOG_ERROR, "Output position overflow while writing '%s'", out->filename.array);
 			io_set_error(io);
