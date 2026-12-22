@@ -1437,10 +1437,6 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		struct encoder_packet_time ept_local;
 		struct encoder_packet_time *ept = NULL;
 		bool found_ept = false;
-		/* Carry the original composition timestamp with the packet for outputs
-		 * that do not use OBS's interleaved packet callback path. */
-		pkt->frame_cts_ns = 0;
-		pkt->frame_cts_valid = false;
 		if (pkt->type == OBS_ENCODER_VIDEO) {
 			for (size_t i = encoder->encoder_packet_times.num; i > 0; i--) {
 				ept = &encoder->encoder_packet_times.array[i - 1];
@@ -1451,13 +1447,9 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 					break;
 				}
 			}
-			if (!found_ept) {
+			if (!found_ept)
 				blog(LOG_DEBUG, "%s: Encoder packet timing for PTS %" PRId64 " not found", __FUNCTION__,
 				     pkt->pts);
-			} else {
-				pkt->frame_cts_ns = ept_local.cts;
-				pkt->frame_cts_valid = true;
-			}
 		}
 
 		pthread_mutex_lock(&encoder->callbacks_mutex);
