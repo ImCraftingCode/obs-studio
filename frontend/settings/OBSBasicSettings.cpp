@@ -4130,6 +4130,7 @@ void OBSBasicSettings::on_advOutRecEncoder_currentIndexChanged(int idx)
 		ui->advOutRecUseRescale->setVisible(false);
 		ui->advOutRecRescaleContainer->setVisible(false);
 		ui->advOutRecEncoderProps->setVisible(false);
+		UpdateOutputGuidance();
 		return;
 	}
 
@@ -4148,6 +4149,7 @@ void OBSBasicSettings::on_advOutRecEncoder_currentIndexChanged(int idx)
 	ui->advOutRecUseRescale->setVisible(true);
 	ui->advOutRecRescaleContainer->setVisible(true);
 	ui->advOutRecEncoderProps->setVisible(true);
+	UpdateOutputGuidance();
 }
 
 void OBSBasicSettings::on_advOutFFIgnoreCompat_stateChanged(int)
@@ -5543,6 +5545,8 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 			ui->simpleRecTrackWidget->setCurrentWidget(ui->simpleRecTracks);
 		}
 	}
+
+	UpdateOutputGuidance();
 
 	if (warning.isEmpty()) {
 		return;
