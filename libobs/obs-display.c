@@ -167,16 +167,23 @@ void obs_display_remove_draw_callback(obs_display_t *display, void (*draw)(void 
 	pthread_mutex_unlock(&display->draw_callbacks_mutex);
 }
 
-static inline bool render_display_begin(struct obs_display *display, uint32_t cx, uint32_t cy, bool update_color_space)
+static inline bool render_display_begin(struct obs_display *display, uint32_t cx, uint32_t cy, bool update_color_space,
+				       uint32_t background_color)
 {
 	struct vec4 clear_color;
 
 	gs_load_swapchain(display->swap);
 
-	if ((display->cx != cx) || (display->cy != cy)) {
+	pthread_mutex_lock(&display->draw_info_mutex);
+	const bool resize = (display->cx != cx) || (display->cy != cy);
+	pthread_mutex_unlock(&display->draw_info_mutex);
+
+	if (resize) {
 		gs_resize(cx, cy);
+		pthread_mutex_lock(&display->draw_info_mutex);
 		display->cx = cx;
 		display->cy = cy;
+		pthread_mutex_unlock(&display->draw_info_mutex);
 	} else if (update_color_space) {
 		gs_update_color_space();
 	}
@@ -195,12 +202,12 @@ static inline bool render_display_begin(struct obs_display *display, uint32_t cx
 		 * gamma encoding if the render target uses an sRGB color format.
 		 */
 #if defined(__APPLE__) && defined(__aarch64__)
-		vec4_from_rgba_srgb(&clear_color, display->background_color);
+		vec4_from_rgba_srgb(&clear_color, background_color);
 #else
 		if (gs_get_color_space() == GS_CS_SRGB)
-			vec4_from_rgba(&clear_color, display->background_color);
+			vec4_from_rgba(&clear_color, background_color);
 		else
-			vec4_from_rgba_srgb(&clear_color, display->background_color);
+			vec4_from_rgba_srgb(&clear_color, background_color);
 #endif
 		clear_color.w = 1.0f;
 
@@ -239,8 +246,11 @@ void render_display(struct obs_display *display)
 	uint32_t cx, cy;
 	bool update_color_space;
 
-	if (!display || !display->enabled)
+	if (!display || !os_atomic_load_bool(&display->enabled))
 		return;
+
+	uint32_t background_color;
+	uint32_t frame_rate;
 
 	/* -------------------------------------------- */
 
@@ -249,6 +259,8 @@ void render_display(struct obs_display *display)
 	cx = display->next_cx;
 	cy = display->next_cy;
 	update_color_space = display->update_color_space;
+	background_color = display->background_color;
+	frame_rate = display->frame_rate;
 
 	display->update_color_space = false;
 
@@ -256,7 +268,18 @@ void render_display(struct obs_display *display)
 
 	/* -------------------------------------------- */
 
-	if (render_display_begin(display, cx, cy, update_color_space)) {
+	if (frame_rate) {
+		const uint64_t now = os_gettime_ns();
+		uint64_t min_interval = 1000000000ULL / frame_rate;
+		if (!min_interval)
+			min_interval = 1;
+
+		if (display->last_render_time_ns && now - display->last_render_time_ns < min_interval)
+			return;
+	}
+
+	if (render_display_begin(display, cx, cy, update_color_space, background_color)) {
+		display->last_render_time_ns = os_gettime_ns();
 		GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_DISPLAY, "obs_display");
 
 		pthread_mutex_lock(&display->draw_callbacks_mutex);
@@ -281,18 +304,32 @@ void render_display(struct obs_display *display)
 void obs_display_set_enabled(obs_display_t *display, bool enable)
 {
 	if (display)
-		display->enabled = enable;
+		os_atomic_set_bool(&display->enabled, enable);
 }
 
 bool obs_display_enabled(obs_display_t *display)
 {
-	return display ? display->enabled : false;
+	return display ? os_atomic_load_bool(&display->enabled) : false;
+}
+
+void obs_display_set_frame_rate(obs_display_t *display, uint32_t frame_rate)
+{
+	if (!display)
+		return;
+
+	pthread_mutex_lock(&display->draw_info_mutex);
+	display->frame_rate = frame_rate;
+	pthread_mutex_unlock(&display->draw_info_mutex);
 }
 
 void obs_display_set_background_color(obs_display_t *display, uint32_t color)
 {
-	if (display)
-		display->background_color = color;
+	if (!display)
+		return;
+
+	pthread_mutex_lock(&display->draw_info_mutex);
+	display->background_color = color;
+	pthread_mutex_unlock(&display->draw_info_mutex);
 }
 
 void obs_display_size(obs_display_t *display, uint32_t *width, uint32_t *height)

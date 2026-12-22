@@ -1051,6 +1051,7 @@ void OBSBasic::OBSInit()
 	disableSaving--;
 
 	auto addDisplay = [this](OBSQTDisplay *window) {
+		obs_display_set_frame_rate(window->GetDisplay(), RecordingActive() ? 30 : 60);
 		obs_display_add_draw_callback(window->GetDisplay(), OBSBasic::RenderMain, this);
 
 		struct obs_video_info ovi;
