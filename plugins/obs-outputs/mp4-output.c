@@ -262,7 +262,7 @@ static void mp4_record_request_failure(struct mp4_output *out, int code)
 }
 
 static void mp4_record_process_chapter_tick(struct mp4_output *out,
-						      const struct mp4_record_item *item)
+						      const struct mp4_record_item *item, bool include_equal)
 {
 	if (!item->has_chapter_tick || !out->start_cts_valid)
 		return;
@@ -270,7 +270,7 @@ static void mp4_record_process_chapter_tick(struct mp4_output *out,
 	pthread_mutex_lock(&out->mutex);
 	while (out->muxer && out->chapters.size) {
 		struct chapter *chap = deque_data(&out->chapters, 0);
-		if (chap->ts > item->chapter_cts)
+		if (include_equal ? chap->ts > item->chapter_cts : chap->ts >= item->chapter_cts)
 			break;
 
 		/* Both timestamps are monotonic nanoseconds from the video clock. */
@@ -320,8 +320,6 @@ static int64_t packet_pts_usec(const struct encoder_packet *packet)
 		return 0;
 	return packet->pts * 1000000LL / packet->timebase_den;
 }
-
-static void *mp4_record_worker_thread(void *data);
 
 static void *mp4_record_worker_thread(void *data);
 static const char *mp4_output_name(void *unused)
@@ -826,6 +824,7 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 	out->cur_size = 0;
 	out->start_time = start_item->packet.dts_usec;
 	out->start_cts_ns = start_item->has_chapter_tick ? start_item->chapter_cts : 0;
+	out->start_cts_valid = start_item->has_chapter_tick;
 	out->received_first_keyframe = true;
 	return true;
 }
@@ -882,7 +881,7 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 				}
 
 				/* Resolve chapter requests through the split boundary in the old segment. */
-				mp4_record_process_chapter_tick(out, first_item);
+				mp4_record_process_chapter_tick(out, first_item, false);
 				if (!change_file(out, first_item))
 					return false;
 				out->split_file_ready = true;
@@ -897,7 +896,7 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 		bool success = true;
 		for (size_t i = 0; i < out->split_buffer.num; i++) {
 			struct mp4_record_item *split_item = &out->split_buffer.array[i];
-			mp4_record_process_chapter_tick(out, split_item);
+			mp4_record_process_chapter_tick(out, split_item, true);
 			if (!submit_packet(out, &split_item->packet))
 				success = false;
 			mp4_record_item_release(out, split_item);
@@ -911,7 +910,7 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 	}
 
 	/* The triggering packet may be the first packet in a video-only segment. */
-	mp4_record_process_chapter_tick(out, item);
+	mp4_record_process_chapter_tick(out, item, true);
 
 	if (!submit_packet(out, packet))
 		return false;
@@ -933,14 +932,16 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		 * packets in the current file instead of silently dropping them. */
 		for (size_t i = 0; i < out->split_buffer.num; i++) {
 			struct mp4_record_item *item = &out->split_buffer.array[i];
-			mp4_record_process_chapter_tick(out, item);
+			mp4_record_process_chapter_tick(out, item, true);
 			if (!submit_packet(out, &item->packet))
 				mux_success = false;
-			mp4_record_item_release(out, item);
 		}
-		da_free(out->split_buffer);
-		out->split_file_ready = false;
 	}
+
+	for (size_t i = 0; i < out->split_buffer.num; i++)
+		mp4_record_item_release(out, &out->split_buffer.array[i]);
+	da_free(out->split_buffer);
+	out->split_file_ready = false;
 
 	if (out->muxer) {
 		bool finalise_success = mp4_mux_finalise(out->muxer);
