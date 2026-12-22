@@ -45,22 +45,11 @@ struct chapter {
 	char *name;
 };
 
-enum mp4_record_item_type {
-	MP4_RECORD_PACKET,
-	MP4_RECORD_CHAPTER_TICK,
-};
-
 struct mp4_record_item {
-	enum mp4_record_item_type type;
 	size_t byte_size;
-	union {
-		struct encoder_packet packet;
-		struct {
-			int64_t cts;
-			int64_t pts;
-			uint32_t timebase_den;
-		} chapter;
-	} data;
+	bool has_chapter_tick;
+	uint64_t chapter_cts;
+	struct encoder_packet packet;
 };
 
 enum mp4_record_queue_result {
@@ -81,6 +70,12 @@ struct mp4_output {
 
 	bool enable_bpm;
 	bool received_first_keyframe;
+	uint64_t start_cts_ns;
+
+	/* obs_output packet callbacks run immediately before encoded_packet under interleaved_mutex. */
+	struct encoder_packet *pending_chapter_packet;
+	uint64_t pending_chapter_cts;
+	bool pending_chapter_tick;
 
 	volatile bool active;
 	volatile bool stopping;
@@ -102,6 +97,8 @@ struct mp4_output {
 	size_t record_queue_tail;
 	size_t record_queue_count;
 	size_t record_queue_bytes;
+	size_t record_queue_in_flight_count;
+	size_t record_queue_in_flight_bytes;
 	bool record_queue_accepting;
 	bool record_stop_requested;
 	bool record_discard_pending;
@@ -120,6 +117,7 @@ struct mp4_output {
 	/* File splitting state is owned by the recording worker. */
 	bool split_file_enabled;
 	bool split_file_ready;
+	bool split_has_audio;
 	volatile bool manual_split;
 
 	size_t cur_size;
@@ -129,7 +127,7 @@ struct mp4_output {
 	int64_t max_time;
 
 	/* Packets held across a file split are owned by the recording worker. */
-	DARRAY(struct encoder_packet) split_buffer;
+	DARRAY(struct mp4_record_item) split_buffer;
 };
 
 static inline bool stopping(struct mp4_output *out)
@@ -150,8 +148,11 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (out->record_queue_accepting) {
-		if (out->record_queue_count >= MP4_RECORD_QUEUE_CAPACITY ||
-		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - out->record_queue_bytes) {
+		size_t outstanding_count = out->record_queue_count + out->record_queue_in_flight_count;
+		size_t outstanding_bytes = out->record_queue_bytes + out->record_queue_in_flight_bytes;
+		if (outstanding_count >= MP4_RECORD_QUEUE_CAPACITY ||
+		    outstanding_bytes > MP4_RECORD_QUEUE_MAX_BYTES ||
+		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - outstanding_bytes) {
 			out->record_queue_accepting = false;
 			out->record_stop_requested = true;
 			out->record_discard_pending = false;
@@ -174,7 +175,7 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 	if (log_overflow) {
 		blog(LOG_WARNING,
 		     "[%s output: '%s'] Recording packet queue reached its bounded limit "
-		     "(%zu items / %zu MiB). The recording will be finalised at the last accepted packet.",
+		     "(%zu outstanding items / %zu MiB). The recording will be finalised at the last accepted packet.",
 		     out->muxer_flavor == FLAVOR_MOV ? "mov" : "mp4", obs_output_get_name(out->output),
 		     (size_t)MP4_RECORD_QUEUE_CAPACITY,
 		     (size_t)(MP4_RECORD_QUEUE_MAX_BYTES / (1024ULL * 1024ULL)));
@@ -183,28 +184,31 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 }
 
 static enum mp4_record_queue_result mp4_record_queue_packet(struct mp4_output *out,
-							    struct encoder_packet *packet)
+							    struct encoder_packet *packet,
+							    bool has_chapter_tick, uint64_t chapter_cts)
 {
 	struct mp4_record_item item = {0};
-	item.type = MP4_RECORD_PACKET;
 	item.byte_size = packet->size;
-	obs_encoder_packet_ref(&item.data.packet, packet);
+	item.has_chapter_tick = has_chapter_tick;
+	item.chapter_cts = chapter_cts;
+	obs_encoder_packet_ref(&item.packet, packet);
+
 	enum mp4_record_queue_result result = mp4_record_queue_push(out, &item);
 	if (result != MP4_RECORD_QUEUE_ACCEPTED)
-		obs_encoder_packet_release(&item.data.packet);
+		obs_encoder_packet_release(&item.packet);
 	return result;
 }
 
-static enum mp4_record_queue_result mp4_record_queue_chapter_tick(struct mp4_output *out,
-								  struct encoder_packet *packet,
-								  struct encoder_packet_time *packet_time)
+static void mp4_record_queue_complete(struct mp4_output *out, const struct mp4_record_item *item)
 {
-	struct mp4_record_item item = {0};
-	item.type = MP4_RECORD_CHAPTER_TICK;
-	item.data.chapter.cts = packet_time->cts;
-	item.data.chapter.pts = packet->pts;
-	item.data.chapter.timebase_den = packet->timebase_den;
-	return mp4_record_queue_push(out, &item);
+	pthread_mutex_lock(&out->record_queue_mutex);
+	if (out->record_queue_in_flight_count)
+		out->record_queue_in_flight_count--;
+	if (item->byte_size <= out->record_queue_in_flight_bytes)
+		out->record_queue_in_flight_bytes -= item->byte_size;
+	else
+		out->record_queue_in_flight_bytes = 0;
+	pthread_mutex_unlock(&out->record_queue_mutex);
 }
 
 static void mp4_record_request_stop(struct mp4_output *out, int code)
@@ -230,9 +234,83 @@ static void mp4_record_request_failure(struct mp4_output *out, int code)
 	pthread_mutex_unlock(&out->record_queue_mutex);
 }
 
-static inline int64_t packet_pts_usec(struct encoder_packet *packet)
+static void mp4_record_process_chapter_tick(struct mp4_output *out,
+						      const struct mp4_record_item *item)
 {
-	return packet->pts * 1000000 / packet->timebase_den;
+	if (!item->has_chapter_tick || !out->start_cts_ns)
+		return;
+
+	pthread_mutex_lock(&out->mutex);
+	while (out->muxer && out->chapters.size) {
+		struct chapter *chap = deque_data(&out->chapters, 0);
+		if (chap->ts > item->chapter_cts)
+			break;
+
+		/* Both timestamps are monotonic nanoseconds from the video clock. */
+		uint64_t chapter_offset_ns = chap->ts > out->start_cts_ns ? chap->ts - out->start_cts_ns : 0;
+		int64_t chapter_dts_usec = (int64_t)(chapter_offset_ns / 1000ULL);
+		int64_t chapter_dts_msec = chapter_dts_usec / 1000;
+		int64_t chapter_dts_sec = chapter_dts_msec / 1000;
+
+		int milliseconds = (int)(chapter_dts_msec % 1000);
+		int seconds = (int)chapter_dts_sec % 60;
+		int minutes = (int)(chapter_dts_sec / 60) % 60;
+		int hours = (int)(chapter_dts_sec / 3600);
+		info("Adding chapter \"%s\" at %02d:%02d:%02d.%03d", chap->name, hours, minutes, seconds,
+		     milliseconds);
+
+		if (!mp4_mux_add_chapter(out->muxer, chapter_dts_usec, chap->name))
+			warn("Unable to add chapter marker \"%s\" to the current recording segment.", chap->name);
+		bfree(chap->name);
+		deque_pop_front(&out->chapters, NULL, sizeof(struct chapter));
+	}
+	pthread_mutex_unlock(&out->mutex);
+}
+
+static void mp4_prune_chapters_before(struct mp4_output *out, uint64_t split_cts_ns)
+{
+	struct deque retained;
+	deque_init(&retained);
+
+	pthread_mutex_lock(&out->mutex);
+	while (out->chapters.size) {
+		struct chapter chap;
+		deque_pop_front(&out->chapters, &chap, sizeof(chap));
+		if (chap.ts >= split_cts_ns)
+			deque_push_back(&retained, &chap, sizeof(chap));
+		else
+			bfree(chap.name);
+	}
+	deque_free(&out->chapters);
+	out->chapters = retained;
+	pthread_mutex_unlock(&out->mutex);
+}
+
+static int64_t packet_pts_usec(const struct encoder_packet *packet)
+{
+	if (packet->timebase_num <= 0 || packet->timebase_den <= 0)
+		return 0;
+
+	/* Convert the complete timebase without multiplying the full PTS first. */
+	const int64_t denominator = packet->timebase_den;
+	const int64_t scale = (int64_t)packet->timebase_num * 1000000LL;
+	const int64_t quotient = packet->pts / denominator;
+	const int64_t remainder = packet->pts % denominator;
+	if (quotient > INT64_MAX / scale)
+		return INT64_MAX;
+	if (quotient < INT64_MIN / scale)
+		return INT64_MIN;
+
+	const int64_t scale_quotient = scale / denominator;
+	const int64_t scale_remainder = scale % denominator;
+	const int64_t whole = quotient * scale;
+	const int64_t fraction = remainder * scale_quotient +
+				  (remainder * scale_remainder) / denominator;
+	if (fraction > 0 && whole > INT64_MAX - fraction)
+		return INT64_MAX;
+	if (fraction < 0 && whole < INT64_MIN - fraction)
+		return INT64_MIN;
+	return whole + fraction;
 }
 
 static void *mp4_record_worker_thread(void *data);
@@ -287,7 +365,7 @@ static void mp4_output_destroy(void *data)
 		(void)buffered_file_serializer_finish(&out->serializer);
 
 	for (size_t i = 0; i < out->split_buffer.num; i++)
-		obs_encoder_packet_release(&out->split_buffer.array[i]);
+		obs_encoder_packet_release(&out->split_buffer.array[i].packet);
 	da_free(out->split_buffer);
 
 	mp4_clear_chapters(out);
@@ -306,10 +384,15 @@ void mp4_pkt_callback(obs_output_t *output, struct encoder_packet *pkt, struct e
 	UNUSED_PARAMETER(output);
 	struct mp4_output *out = param;
 
-	/* The callback runs before encoded_packet. Queue only the timing marker; the worker mutates the muxer. */
+	out->pending_chapter_tick = false;
+	out->pending_chapter_packet = NULL;
 	if (!active(out) || !pkt_time || !pkt || pkt->type != OBS_ENCODER_VIDEO || pkt->track_idx != 0)
 		return;
-	(void)mp4_record_queue_chapter_tick(out, pkt, pkt_time);
+
+	/* send_interleaved invokes this immediately before mp4_output_packet for this same packet. */
+	out->pending_chapter_packet = pkt;
+	out->pending_chapter_cts = pkt_time->cts;
+	out->pending_chapter_tick = true;
 }
 
 static void mp4_add_chapter_proc(void *data, calldata_t *cd)
@@ -486,7 +569,18 @@ static bool mp4_output_start(void *data)
 	os_atomic_set_bool(&out->active, false);
 	out->stop_ts = 0;
 	out->received_first_keyframe = false;
+	out->start_cts_ns = 0;
+	out->pending_chapter_packet = NULL;
+	out->pending_chapter_cts = 0;
+	out->pending_chapter_tick = false;
 	out->split_file_ready = false;
+	out->split_has_audio = false;
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+		if (obs_output_get_audio_encoder(out->output, i)) {
+			out->split_has_audio = true;
+			break;
+		}
+	}
 	os_atomic_set_bool(&out->manual_split, false);
 
 	obs_data_t *settings = obs_output_get_settings(out->output);
@@ -548,6 +642,8 @@ static bool mp4_output_start(void *data)
 	out->record_queue_tail = 0;
 	out->record_queue_count = 0;
 	out->record_queue_bytes = 0;
+	out->record_queue_in_flight_count = 0;
+	out->record_queue_in_flight_bytes = 0;
 	out->record_queue_accepting = true;
 	out->record_stop_requested = false;
 	out->record_discard_pending = false;
@@ -662,7 +758,7 @@ static void generate_filename(struct mp4_output *out, struct dstr *dst, bool ove
 	obs_data_release(settings);
 }
 
-static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
+static bool change_file(struct mp4_output *out, struct mp4_record_item *start_item)
 {
 	uint64_t start_time = os_gettime_ns();
 
@@ -674,7 +770,10 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 	bool writer_success = buffered_file_serializer_finish(&out->serializer);
 	mp4_mux_destroy(out->muxer);
 	out->muxer = NULL;
-	mp4_clear_chapters(out);
+
+	/* Keep chapter requests at/after the new segment boundary. */
+	if (start_item->has_chapter_tick)
+		mp4_prune_chapters_before(out, start_item->chapter_cts);
 
 	info("File split complete. Finalization took %" PRIu64 " ms.", (os_gettime_ns() - start_time) / 1000000);
 	if (!mux_success || !writer_success) {
@@ -705,42 +804,17 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 	calldata_free(&cd);
 
 	out->cur_size = 0;
-	out->start_time = pkt->dts_usec;
+	out->start_time = start_item->packet.dts_usec;
+	out->start_cts_ns = start_item->has_chapter_tick ? start_item->chapter_cts : 0;
+	out->received_first_keyframe = true;
 	return true;
 }
 
-static void mp4_record_process_chapter_tick(struct mp4_output *out, const struct mp4_record_item *item)
+static void push_back_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
-	pthread_mutex_lock(&out->mutex);
-	while (out->muxer && out->chapters.size) {
-		struct chapter *chap = deque_data(&out->chapters, 0);
-		if (chap->ts > (uint64_t)item->data.chapter.cts)
-			break;
-
-		int64_t chap_dts_usec =
-			(item->data.chapter.pts * 1000000 / item->data.chapter.timebase_den) - out->start_time;
-		int64_t chap_dts_msec = chap_dts_usec / 1000;
-		int64_t chap_dts_sec = chap_dts_msec / 1000;
-
-		int milliseconds = (int)(chap_dts_msec % 1000);
-		int seconds = (int)chap_dts_sec % 60;
-		int minutes = ((int)chap_dts_sec / 60) % 60;
-		int hours = (int)chap_dts_sec / 3600;
-		info("Adding chapter \"%s\" at %02d:%02d:%02d.%03d", chap->name, hours, minutes, seconds,
-		     milliseconds);
-
-		mp4_mux_add_chapter(out->muxer, chap_dts_usec, chap->name);
-		bfree(chap->name);
-		deque_pop_front(&out->chapters, NULL, sizeof(struct chapter));
-	}
-	pthread_mutex_unlock(&out->mutex);
-}
-
-static void push_back_packet(struct mp4_output *out, struct encoder_packet *packet)
-{
-	struct encoder_packet pkt;
-	obs_encoder_packet_ref(&pkt, packet);
-	da_push_back(out->split_buffer, &pkt);
+	struct mp4_record_item copy = *item;
+	obs_encoder_packet_ref(&copy.packet, &item->packet);
+	da_push_back(out->split_buffer, &copy);
 }
 
 static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *pkt)
@@ -753,34 +827,39 @@ static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *
 	return mp4_mux_submit_packet(out->muxer, pkt);
 }
 
-static bool mp4_record_process_packet(struct mp4_output *out, struct encoder_packet *packet)
+static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
+	struct encoder_packet *packet = &item->packet;
 	if (!out->muxer)
 		return false;
 
 	if (!out->received_first_keyframe && packet->type == OBS_ENCODER_VIDEO && packet->track_idx == 0 &&
 	    packet->keyframe) {
 		out->start_time = packet->dts_usec;
+		out->start_cts_ns = item->has_chapter_tick ? item->chapter_cts : 0;
 		out->received_first_keyframe = true;
 	}
 
 	if (out->split_file_enabled) {
 		if (out->split_buffer.num) {
 			int64_t pts_usec = packet_pts_usec(packet);
-			struct encoder_packet *first_pkt = out->split_buffer.array;
-			int64_t first_pts_usec = packet_pts_usec(first_pkt);
+			struct mp4_record_item *first_item = out->split_buffer.array;
+			int64_t first_pts_usec = packet_pts_usec(&first_item->packet);
 
 			if (pts_usec >= first_pts_usec) {
-				if (packet->type != OBS_ENCODER_AUDIO) {
-					push_back_packet(out, packet);
+				if (packet->type != OBS_ENCODER_AUDIO && out->split_has_audio) {
+					push_back_packet(out, item);
 					return true;
 				}
-				if (!change_file(out, first_pkt))
+
+				/* Resolve chapter requests through the split boundary in the old segment. */
+				mp4_record_process_chapter_tick(out, first_item);
+				if (!change_file(out, first_item))
 					return false;
 				out->split_file_ready = true;
 			}
 		} else if (should_split(out, packet)) {
-			push_back_packet(out, packet);
+			push_back_packet(out, item);
 			return true;
 		}
 	}
@@ -788,27 +867,26 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct encoder_pac
 	if (out->split_file_ready) {
 		bool success = true;
 		for (size_t i = 0; i < out->split_buffer.num; i++) {
-			struct encoder_packet *pkt = &out->split_buffer.array[i];
-			if (!submit_packet(out, pkt))
+			struct mp4_record_item *split_item = &out->split_buffer.array[i];
+			mp4_record_process_chapter_tick(out, split_item);
+			if (!submit_packet(out, &split_item->packet))
 				success = false;
-			obs_encoder_packet_release(pkt);
+			obs_encoder_packet_release(&split_item->packet);
 		}
+
 		da_free(out->split_buffer);
 		out->split_file_ready = false;
 		os_atomic_set_bool(&out->manual_split, false);
 		if (!success)
 			return false;
+	} else {
+		/* Only accepted packets can advance chapter timing. */
+		mp4_record_process_chapter_tick(out, item);
 	}
 
 	if (!submit_packet(out, packet))
 		return false;
 	return serializer_get_pos(&out->serializer) != -1;
-}
-
-static void mp4_record_release_item(struct mp4_record_item *item)
-{
-	if (item->type == MP4_RECORD_PACKET)
-		obs_encoder_packet_release(&item->data.packet);
 }
 
 static void mp4_record_finish(struct mp4_output *out, int stop_code)
@@ -840,7 +918,7 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	mp4_clear_chapters(out);
 
 	for (size_t i = 0; i < out->split_buffer.num; i++)
-		obs_encoder_packet_release(&out->split_buffer.array[i]);
+		obs_encoder_packet_release(&out->split_buffer.array[i].packet);
 	da_free(out->split_buffer);
 	out->split_file_ready = false;
 
@@ -854,7 +932,6 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	bool destroying = out->destroying;
-	/* Include a late encoder error callback that may follow a forced stop request. */
 	if (out->record_stop_code)
 		stop_code = out->record_stop_code;
 	out->record_worker_done = true;
@@ -887,10 +964,9 @@ static void *mp4_record_worker_thread(void *data)
 			       sizeof(out->record_queue[out->record_queue_head]));
 			out->record_queue_head = (out->record_queue_head + 1) % MP4_RECORD_QUEUE_CAPACITY;
 			out->record_queue_count--;
-			if (item.byte_size <= out->record_queue_bytes)
-				out->record_queue_bytes -= item.byte_size;
-			else
-				out->record_queue_bytes = 0;
+			out->record_queue_bytes -= item.byte_size;
+			out->record_queue_in_flight_count++;
+			out->record_queue_in_flight_bytes += item.byte_size;
 			have_item = true;
 			discard_item = out->record_discard_pending;
 		} else if (out->record_stop_requested) {
@@ -902,17 +978,13 @@ static void *mp4_record_worker_thread(void *data)
 		pthread_mutex_unlock(&out->record_queue_mutex);
 
 		if (have_item) {
-			if (discard_item) {
-				mp4_record_release_item(&item);
-			} else if (item.type == MP4_RECORD_CHAPTER_TICK) {
-				mp4_record_process_chapter_tick(out, &item);
-			} else if (!mp4_record_process_packet(out, &item.data.packet)) {
+			if (!discard_item && !mp4_record_process_packet(out, &item)) {
 				warn("The recording worker could not submit a packet to the MP4/MOV muxer.");
 				mp4_record_request_failure(out, OBS_OUTPUT_ERROR);
 			}
 
-			if (!discard_item && item.type == MP4_RECORD_PACKET)
-				obs_encoder_packet_release(&item.data.packet);
+			obs_encoder_packet_release(&item.packet);
+			mp4_record_queue_complete(out, &item);
 			continue;
 		}
 
@@ -939,6 +1011,12 @@ static void mp4_output_packet(void *data, struct encoder_packet *packet)
 {
 	struct mp4_output *out = data;
 
+	bool has_chapter_tick = packet && out->pending_chapter_tick && out->pending_chapter_packet == packet;
+	uint64_t chapter_cts = has_chapter_tick ? out->pending_chapter_cts : 0;
+	out->pending_chapter_tick = false;
+	out->pending_chapter_packet = NULL;
+	out->pending_chapter_cts = 0;
+
 	/* A forced stop can be followed by the encoder's NULL error sentinel. */
 	if (!packet) {
 		mp4_record_request_stop(out, OBS_OUTPUT_ENCODE_ERROR);
@@ -950,7 +1028,7 @@ static void mp4_output_packet(void *data, struct encoder_packet *packet)
 		mp4_record_request_stop(out, 0);
 		return;
 	}
-	(void)mp4_record_queue_packet(out, packet);
+	(void)mp4_record_queue_packet(out, packet, has_chapter_tick, chapter_cts);
 }
 
 
