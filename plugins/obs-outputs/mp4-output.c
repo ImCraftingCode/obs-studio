@@ -960,10 +960,6 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	bool writer_success = buffered_file_serializer_finish(&out->serializer);
 	mp4_clear_chapters(out);
 
-	for (size_t i = 0; i < out->split_buffer.num; i++)
-		mp4_record_item_release(out, &out->split_buffer.array[i]);
-	da_free(out->split_buffer);
-
 	if (!mux_success || !writer_success) {
 		warn("Recording finalisation or storage I/O failed.");
 		stop_code = OBS_OUTPUT_ERROR;
@@ -976,17 +972,33 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	bool suppress_stop_signal = out->destroying || out->start_failed;
 	if (out->record_stop_code)
 		stop_code = out->record_stop_code;
-	out->record_worker_done = true;
 	if (!suppress_stop_signal && stop_code)
 		out->stop_signal_sent = true;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 
+	/*
+	 * Notify OBS before marking the worker complete. A late encoder NULL
+	 * sentinel can still upgrade a successful drain to an encode error while
+	 * this notification is in progress.
+	 */
 	if (!suppress_stop_signal) {
 		if (stop_code)
 			obs_output_signal_stop(out->output, stop_code);
 		else
 			obs_output_end_data_capture(out->output);
 	}
+
+	int late_stop_code = 0;
+	pthread_mutex_lock(&out->record_queue_mutex);
+	if (!suppress_stop_signal && out->record_stop_code && !out->stop_signal_sent) {
+		late_stop_code = out->record_stop_code;
+		out->stop_signal_sent = true;
+	}
+	out->record_worker_done = true;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+
+	if (late_stop_code)
+		obs_output_signal_stop(out->output, late_stop_code);
 }
 
 static void *mp4_record_worker_thread(void *data)
