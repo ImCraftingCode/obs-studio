@@ -766,11 +766,22 @@ static bool vt_update(void *data, obs_data_t *settings)
 	struct vt_encoder *enc = data;
 
 	uint32_t old_bitrate = enc->bitrate;
+	uint32_t old_max_bitrate = enc->rc_max_bitrate;
+	double old_max_bitrate_window = enc->rc_max_bitrate_window;
+	float old_quality = enc->quality;
 	bool old_limit_bitrate = enc->limit_bitrate;
+	bool old_cbr = strcmp(enc->rate_control, "CBR") == 0;
+	bool old_abr = strcmp(enc->rate_control, "ABR") == 0;
+	bool old_crf = strcmp(enc->rate_control, "CRF") == 0;
 
 	update_params(enc, settings);
 
-	if (old_bitrate == enc->bitrate && old_limit_bitrate == enc->limit_bitrate)
+	bool rate_control_changed = old_cbr != (strcmp(enc->rate_control, "CBR") == 0) ||
+				    old_abr != (strcmp(enc->rate_control, "ABR") == 0) ||
+				    old_crf != (strcmp(enc->rate_control, "CRF") == 0);
+	if (old_bitrate == enc->bitrate && old_max_bitrate == enc->rc_max_bitrate &&
+	    old_max_bitrate_window == enc->rc_max_bitrate_window && old_quality == enc->quality &&
+	    old_limit_bitrate == enc->limit_bitrate && !rate_control_changed)
 		return true;
 
 	OSStatus code = session_set_bitrate(enc->session, enc->rate_control, enc->bitrate, enc->quality,
