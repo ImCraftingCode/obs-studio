@@ -419,19 +419,26 @@ static bool change_file(struct mp4_output *out, struct encoder_packet *pkt)
 {
 	uint64_t start_time = os_gettime_ns();
 
-	/* finalise file */
-	mp4_mux_finalise(out->muxer);
+	/* Finalise the current container and wait for its queued file writes. */
+	bool mux_success = mp4_mux_finalise(out->muxer);
+	if (serializer_get_pos(&out->serializer) == -1)
+		mux_success = false;
 
 	info("Waiting for file writer to finish...");
 
-	/* flush/close file and destroy old muxer */
-	buffered_file_serializer_free(&out->serializer);
+	bool writer_success = buffered_file_serializer_finish(&out->serializer);
 	mp4_mux_destroy(out->muxer);
+	out->muxer = NULL;
 	mp4_clear_chapters(out);
 
 	info("File split complete. Finalization took %" PRIu64 " ms.", (os_gettime_ns() - start_time) / 1000000);
 
-	/* open new file */
+	if (!mux_success || !writer_success) {
+		warn("Unable to finalise the previous recording file.");
+		return false;
+	}
+
+	/* Open the next file only after the previous writer has fully stopped. */
 	generate_filename(out, &out->path, out->allow_overwrite);
 	info("Changing output file to '%s'", out->path.array);
 
@@ -473,29 +480,41 @@ static void mp4_output_actual_stop(struct mp4_output *out, int code)
 	obs_output_remove_packet_callback(out->output, mp4_pkt_callback, NULL);
 
 	uint64_t start_time = os_gettime_ns();
+	bool mux_success = true;
 
-	mp4_mux_finalise(out->muxer);
+	if (out->muxer) {
+		mux_success = mp4_mux_finalise(out->muxer);
+		if (serializer_get_pos(&out->serializer) == -1)
+			mux_success = false;
+	}
 
 	if (out->enable_bpm) {
 		obs_output_remove_packet_callback(out->output, bpm_inject, NULL);
 		bpm_destroy(out->output);
 	}
 
-	if (code) {
-		obs_output_signal_stop(out->output, code);
-	} else {
-		obs_output_end_data_capture(out->output);
-	}
-
 	info("Waiting for file writer to finish...");
 
-	/* Flush/close output file and destroy muxer */
-	buffered_file_serializer_free(&out->serializer);
-	obs_queue_task(OBS_TASK_DESTROY, mp4_mux_destroy_task, out->muxer, false);
-	out->muxer = NULL;
+	/* Report success only after the background writer has drained and closed the file. */
+	bool writer_success = buffered_file_serializer_finish(&out->serializer);
+	if (!mux_success || !writer_success) {
+		warn("Recording file finalisation or disk writing failed.");
+		if (!code)
+			code = OBS_OUTPUT_ERROR;
+	}
+
+	if (out->muxer) {
+		obs_queue_task(OBS_TASK_DESTROY, mp4_mux_destroy_task, out->muxer, false);
+		out->muxer = NULL;
+	}
 
 	/* Clear chapter data */
 	mp4_clear_chapters(out);
+
+	if (code)
+		obs_output_signal_stop(out->output, code);
+	else
+		obs_output_end_data_capture(out->output);
 
 	info("File output complete. Finalization took %" PRIu64 " ms.", (os_gettime_ns() - start_time) / 1000000);
 }

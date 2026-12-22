@@ -25,6 +25,9 @@ extern "C" {
 EXPORT bool buffered_file_serializer_init_defaults(struct serializer *s, const char *path);
 EXPORT bool buffered_file_serializer_init(struct serializer *s, const char *path, size_t max_bufsize,
 					  size_t chunk_size);
+/* Finishes queued writes, closes the file and returns whether all I/O succeeded. */
+EXPORT bool buffered_file_serializer_finish(struct serializer *s);
+/* Compatibility wrapper for callers that do not need the final I/O result. */
 EXPORT void buffered_file_serializer_free(struct serializer *s);
 
 #ifdef __cplusplus
