@@ -4311,6 +4311,8 @@ void OBSBasicSettings::showEvent(QShowEvent *event)
 	if (size().height() >= maxHeight) {
 		resize(size().width(), maxHeight);
 	}
+
+	UpdateOutputRecordingWorkspaceLayout();
 }
 
 void OBSBasicSettings::reject()
