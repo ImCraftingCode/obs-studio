@@ -623,9 +623,12 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 			obs_data_set_string(settings, "rate_control", fallback_rate_control);
 	}
 	bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
+	const unsigned int preset_index = nvenc_preset_index(obs_data_get_string(settings, "preset"));
+	const uint32_t preset_bit = UINT32_C(1) << preset_index;
 	bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
 
-	if (uhq && !caps->uhq) {
+	/* UHQ availability and its B-frame structure can differ by preset. */
+	if (uhq && !(caps->uhq_preset_mask & preset_bit)) {
 		obs_data_set_string(settings, "tune", "hq");
 		uhq = false;
 	}
@@ -651,7 +654,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	 * use the device maximum rather than exposing an invalid preset-derived
 	 * combination before session creation.
 	 */
-	const int effective_bframes = uhq ? max(0, caps->bframes) : effective_configured_bframes;
+	const int effective_bframes =
+		uhq ? max(0, caps->uhq_bframes[preset_index]) : effective_configured_bframes;
 	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
 	const int available_iterations = state_buffer_count - effective_bframes;
 	const bool iterative_available = nvenc_codec_supports_iterative(codec) && !lossless &&
@@ -678,7 +682,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		obs_data_set_double(settings, "iterative_target_psnr", target_psnr);
 	}
 
-	int bframe_ref_mode = (int)obs_data_get_int(settings, "bframe_ref_mode");
+	/* UHQ supplies its own reference structure; the manual selector is
+	 * disabled and must not be used to infer the preset's effective mode. */
+	int bframe_ref_mode = uhq ? NV_ENC_BFRAME_REF_MODE_DISABLED
+				  : (int)obs_data_get_int(settings, "bframe_ref_mode");
 	bool bframe_ref_supported = bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_DISABLED;
 	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_EACH)
 		bframe_ref_supported = (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH) != 0;
@@ -700,8 +707,9 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	}
 
 #ifdef NVENC_13_1_OR_LATER
-	bool hierarchical = codec == CODEC_AV1 &&
-			    bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL;
+	const bool hierarchical = codec == CODEC_AV1 &&
+		(uhq ? (caps->uhq_hierarchical_preset_mask & preset_bit) != 0
+		     : bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
 #else
 	const bool hierarchical = false;
 #endif
@@ -724,7 +732,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 					       !nvenc_rate_control_mode_supported(caps->rate_control_modes,
 								  NV_ENC_PARAMS_RC_CONSTQP));
 	set_property_enabled(props, "tune", true);
-	set_string_list_item_disabled(props, "tune", "uhq", !caps->uhq);
+	set_string_list_item_disabled(props, "tune", "uhq", !(caps->uhq_preset_mask & preset_bit));
 	set_property_enabled(props, "profile", true);
 	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
 	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
