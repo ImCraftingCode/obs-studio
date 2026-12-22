@@ -3071,7 +3071,7 @@ void OBSBasicSettings::UpdateOutputRecordingWorkspaceLayout()
 
 	const int availableWidth = outputRecordingSplitter->width();
 	const bool compactNavigation = availableWidth < 600;
-	const bool showInspector = false;
+	const bool showInspector = availableWidth >= 980;
 
 	if (outputRecordingWorkspaceInitialized && compactNavigation == outputRecordingCompactNavigation &&
 	    showInspector == outputRecordingInspectorVisible)
@@ -3083,10 +3083,10 @@ void OBSBasicSettings::UpdateOutputRecordingWorkspaceLayout()
 
 	outputRecordingSectionList->setVisible(!compactNavigation);
 	outputRecordingSectionSelector->setVisible(compactNavigation);
-	outputRecordingInspector->setVisible(false);
+	outputRecordingInspector->setVisible(showInspector);
 
 	const int navigationWidth = compactNavigation ? 0 : (availableWidth >= 900 ? 150 : 128);
-	const int inspectorWidth = 0;
+	const int inspectorWidth = showInspector ? qBound(170, availableWidth / 5, 225) : 0;
 	const int centerWidth = qMax(260, availableWidth - navigationWidth - inspectorWidth -
 						       (outputRecordingSplitter->handleWidth() * 2));
 	outputRecordingSplitter->setSizes({navigationWidth, centerWidth, inspectorWidth});
