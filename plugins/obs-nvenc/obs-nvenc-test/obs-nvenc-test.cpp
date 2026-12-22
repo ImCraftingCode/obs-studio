@@ -826,7 +826,7 @@ static bool iterative_selection_logic_tests()
 	    nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_TWO_FORCED_MODE, 1) ||
 	    !nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_THREE_FORCED_MODE, 2))
 		return false;
-#ifdef NVENC_13_0_OR_LATER
+#if NVENCAPI_MAJOR_VERSION >= 13
 	if (!nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 2) ||
 	    !nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 3) ||
 	    nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 1))
