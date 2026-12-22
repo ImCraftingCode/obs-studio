@@ -30,6 +30,7 @@
 #include <util/windows/device-enum.h>
 #include <util/buffered-file-serializer.h>
 #include <utility/audio-encoders.hpp>
+#include <utility/EncoderBitrate.hpp>
 #include <utility/BaseLexer.hpp>
 #include <utility/FFmpegCodec.hpp>
 #include <utility/FFmpegFormat.hpp>
@@ -5852,7 +5853,7 @@ void OBSBasicSettings::UpdateAdvOutStreamDelayEstimate()
 	}
 
 	int seconds = ui->streamDelaySec->value();
-	int vBitrate = (int)obs_data_get_int(settings, "bitrate");
+	int vBitrate = (int)obs_frontend::GetVideoBitrateKbps(settings);
 	int aBitrate = aBitrateText.toInt();
 
 	QString msg = MakeMemorySizeString(vBitrate + aBitrate, seconds);
@@ -6216,7 +6217,7 @@ void OBSBasicSettings::AdvReplayBufferChanged()
 		}
 	}
 
-	int vbitrate = (int)obs_data_get_int(settings, "bitrate");
+	int vbitrate = (int)obs_frontend::GetVideoBitrateKbps(settings);
 	const char *rateControl = obs_data_get_string(settings, "rate_control");
 
 	if (!rateControl) {

@@ -16,6 +16,8 @@
 ******************************************************************************/
 #pragma once
 
+#include <utility/EncoderBitrate.hpp>
+
 struct WHIPSimulcastEncoders {
 public:
 	void Create(const char *encoderId, int rescaleFilter, int whipSimulcastTotalLayers, uint32_t outputWidth,
@@ -62,7 +64,7 @@ public:
 		auto bitrateStep = videoBitrate / static_cast<int>(whipSimulcastEncoders.size() + 1);
 		for (auto &whipSimulcastEncoder : whipSimulcastEncoders) {
 			videoBitrate -= bitrateStep;
-			obs_data_set_int(videoSettings, "bitrate", videoBitrate);
+			obs_frontend::SetVideoBitrateKbps(videoSettings, videoBitrate);
 			obs_encoder_update(whipSimulcastEncoder, videoSettings);
 		}
 	}
