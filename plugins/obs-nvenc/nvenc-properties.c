@@ -682,17 +682,62 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 			obs_data_set_string(settings, "rate_control", fallback_rate_control);
 	}
 	bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
-	const unsigned int preset_index = nvenc_preset_index(obs_data_get_string(settings, "preset"));
-	const uint32_t preset_bit = UINT32_C(1) << preset_index;
+	unsigned int preset_index = nvenc_preset_index(obs_data_get_string(settings, "preset"));
+	uint32_t preset_bit = UINT32_C(1) << preset_index;
+	unsigned int tuning_index = nvenc_tuning_index(obs_data_get_string(settings, "tune"));
 	bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
+	bool selection_changed = false;
 
-	/* UHQ availability and its B-frame structure can differ by preset. */
+	/* The capability process queried the real NVENC preset configuration for
+	 * every preset/tuning pair on this GPU. Repair stale profiles using only
+	 * combinations that the selected device reported as supported. */
 	if (uhq && !(caps->uhq_preset_mask & preset_bit)) {
-		obs_data_set_string(settings, "tune", "hq");
-		uhq = false;
-		/* Refresh visibility after replacing a stale/incompatible UHQ profile. */
-		tuning_modified(props, NULL, settings);
+		unsigned int fallback_tuning = 0;
+		if (nvenc_find_tuning_for_preset(caps, preset_index, 0, &fallback_tuning)) {
+			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
+			tuning_index = fallback_tuning;
+			uhq = false;
+			selection_changed = true;
+		} else if (nvenc_find_supported_tuning_preset(caps, 0, &fallback_tuning, &preset_index)) {
+			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
+			obs_data_set_string(settings, "preset", nvenc_preset_name(preset_index));
+			tuning_index = fallback_tuning;
+			preset_bit = UINT32_C(1) << preset_index;
+			uhq = false;
+			selection_changed = true;
+		}
+	} else if (!uhq && !(caps->tune_preset_mask[tuning_index] & preset_bit)) {
+		unsigned int fallback_tuning = tuning_index;
+		if (nvenc_find_tuning_for_preset(caps, preset_index, tuning_index, &fallback_tuning)) {
+			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
+			tuning_index = fallback_tuning;
+			selection_changed = true;
+		} else if (nvenc_find_supported_tuning_preset(caps, tuning_index, &fallback_tuning, &preset_index)) {
+			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
+			obs_data_set_string(settings, "preset", nvenc_preset_name(preset_index));
+			tuning_index = fallback_tuning;
+			preset_bit = UINT32_C(1) << preset_index;
+			selection_changed = true;
+		}
 	}
+	if (selection_changed)
+		tuning_modified(props, NULL, settings);
+
+	const uint32_t valid_preset_mask =
+		uhq ? caps->uhq_preset_mask : caps->tune_preset_mask[tuning_index];
+	set_string_list_item_disabled(props, "tune", "hq",
+				      !(caps->tune_preset_mask[0] & preset_bit));
+	set_string_list_item_disabled(props, "tune", "ll",
+				      !(caps->tune_preset_mask[1] & preset_bit));
+	set_string_list_item_disabled(props, "tune", "ull",
+				      !(caps->tune_preset_mask[2] & preset_bit));
+	set_string_list_item_disabled(props, "tune", "uhq",
+				      !(caps->uhq_preset_mask & preset_bit));
+	for (unsigned int candidate_preset = 0; candidate_preset < 7; candidate_preset++)
+		set_string_list_item_disabled(props, "preset", nvenc_preset_name(candidate_preset),
+					      !(valid_preset_mask & (UINT32_C(1) << candidate_preset)));
+	set_property_enabled(props, "preset", valid_preset_mask != 0);
+	set_property_enabled(props, "tune", valid_preset_mask != 0);
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
 	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
 	int effective_configured_bframes =
@@ -834,10 +879,11 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	}
 
 	bool temporal_filter = obs_data_get_bool(settings, "temporal_filter");
-	/* The ULL tuning preset selects zero-reorder operation. Iterative mode
-	 * switches temporal filtering to its SDK 12.1+ external-lookahead path. */
-	const bool zero_reorder_delay = !iterative &&
-				       astrcmpi(obs_data_get_string(settings, "tune"), "ull") == 0;
+	/* Use the selected preset's queried zero-reorder flag. UHQ presets are
+	 * admitted only when their probe confirms that zero reorder is disabled.
+	 * Iterative temporal filtering uses the SDK external-lookahead path. */
+	const bool zero_reorder_delay = !iterative && !uhq &&
+		(caps->zero_reorder_delay_preset_mask[tuning_index] & preset_bit) != 0;
 	const bool temporal_filter_bframes_valid =
 		nvenc_temporal_filter_bframes_valid(iterative, effective_bframes, zero_reorder_delay);
 	const bool temporal_filter_supported = caps->temporal_filter != 0 &&
