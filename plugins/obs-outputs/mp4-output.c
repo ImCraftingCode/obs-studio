@@ -316,6 +316,26 @@ static void mp4_record_request_failure(struct mp4_output *out, int code)
 	mp4_record_begin_shutdown(out, code, true);
 }
 
+static void mp4_pkt_callback(obs_output_t *output, struct encoder_packet *packet,
+		      struct encoder_packet_time *packet_time, void *param)
+{
+	UNUSED_PARAMETER(output);
+	struct mp4_output *out = param;
+
+	if (!packet || !active(out))
+		return;
+	if (stopping(out) && out->stop_ts && packet->sys_dts_usec >= (int64_t)out->stop_ts)
+		return;
+
+	const bool has_chapter_tick = packet->type == OBS_ENCODER_VIDEO && packet->track_idx == 0 &&
+				      packet_time != NULL;
+	const uint64_t chapter_cts = has_chapter_tick ? packet_time->cts : 0;
+	enum mp4_record_queue_result result =
+		mp4_record_queue_packet(out, packet, has_chapter_tick, chapter_cts);
+	if (result == MP4_RECORD_QUEUE_OVERFLOW)
+		mp4_record_begin_shutdown(out, OBS_OUTPUT_ERROR, false);
+}
+
 static void mp4_record_process_chapter_tick(struct mp4_output *out,
 						      const struct mp4_record_item *item, bool include_equal)
 {
@@ -730,17 +750,8 @@ static bool mp4_output_start(void *data)
 
 	obs_data_release(settings);
 
-	if (out->enable_bpm) {
-		info("Enabling BPM");
-		obs_output_add_packet_callback(out->output, bpm_inject, NULL);
-	}
-
 	if (!buffered_file_serializer_init_profile(&out->serializer, out->path.array, out->buffer_size,
 						   out->chunk_size, out->storage_profile)) {
-		if (out->enable_bpm) {
-			obs_output_remove_packet_callback(out->output, bpm_inject, NULL);
-			bpm_destroy(out->output);
-		}
 		warn("Unable to open file '%s'", out->path.array);
 		return false;
 	}
@@ -791,6 +802,13 @@ static bool mp4_output_start(void *data)
 		return false;
 	}
 	out->record_worker_started = true;
+
+	/* add_packet_callback inserts at the front: BPM must run before packet capture. */
+	obs_output_add_packet_callback(out->output, mp4_pkt_callback, out);
+	if (out->enable_bpm) {
+		info("Enabling BPM");
+		obs_output_add_packet_callback(out->output, bpm_inject, NULL);
+	}
 
 	if (!obs_output_begin_data_capture(out->output, 0)) {
 		pthread_mutex_lock(&out->record_queue_mutex);
@@ -1147,6 +1165,8 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 
+	/* deactivate is emitted after all encoder packet callbacks have drained. */
+	obs_output_remove_packet_callback(out->output, mp4_pkt_callback, out);
 	if (out->enable_bpm) {
 		obs_output_remove_packet_callback(out->output, bpm_inject, NULL);
 		bpm_destroy(out->output);
@@ -1245,22 +1265,13 @@ static void mp4_output_packet(void *data, struct encoder_packet *packet)
 {
 	struct mp4_output *out = data;
 
-	/* A forced encoder failure can append a NULL sentinel while OBS drains. */
-	if (!packet) {
+	/*
+	 * Normal packets are queued by mp4_pkt_callback(), which also receives
+	 * the matching encoder_packet_time. libobs calls this output callback
+	 * directly for the NULL error sentinel from full_stop().
+	 */
+	if (!packet)
 		mp4_record_begin_shutdown(out, OBS_OUTPUT_ENCODE_ERROR, false);
-		return;
-	}
-	if (!active(out))
-		return;
-	if (stopping(out) && out->stop_ts && packet->sys_dts_usec >= (int64_t)out->stop_ts)
-		return;
-
-	bool has_chapter_tick = packet->type == OBS_ENCODER_VIDEO && packet->track_idx == 0 &&
-				packet->frame_cts_valid;
-	enum mp4_record_queue_result result =
-		mp4_record_queue_packet(out, packet, has_chapter_tick, packet->frame_cts_ns);
-	if (result == MP4_RECORD_QUEUE_OVERFLOW)
-		mp4_record_begin_shutdown(out, OBS_OUTPUT_ERROR, false);
 }
 
 
