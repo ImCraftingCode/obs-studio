@@ -239,6 +239,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		gs_texture_t *tex;
 		gs_texture_t *tex_uv;
 
+		tex = NULL;
+		tex_uv = NULL;
 		if (info->format == VIDEO_FORMAT_P010) {
 			gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
 					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);
@@ -246,7 +248,11 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 			gs_texture_create_nv12(&tex, &tex_uv, info->width, info->height,
 					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);
 		}
-		if (!tex) {
+		if (!tex || !tex_uv) {
+			if (tex)
+				gs_texture_destroy(tex);
+			if (tex_uv)
+				gs_texture_destroy(tex_uv);
 			return false;
 		}
 
