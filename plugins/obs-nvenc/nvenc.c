@@ -276,6 +276,30 @@ static inline NV_ENC_MULTI_PASS get_nv_multipass(const char *multipass)
 	}
 }
 
+#ifdef NVENC_12_1_OR_LATER
+static const char *nvenc_split_encode_mode_name(int64_t mode)
+{
+	switch (mode) {
+	case NV_ENC_SPLIT_AUTO_MODE:
+		return "Auto";
+	case NV_ENC_SPLIT_AUTO_FORCED_MODE:
+		return "Auto (forced)";
+	case NV_ENC_SPLIT_TWO_FORCED_MODE:
+		return "Two-way";
+	case NV_ENC_SPLIT_THREE_FORCED_MODE:
+		return "Three-way";
+#ifdef NVENC_13_0_OR_LATER
+	case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+		return "Four-way";
+#endif
+	case NV_ENC_SPLIT_DISABLE_MODE:
+		return "Disabled";
+	default:
+		return "Invalid";
+	}
+}
+#endif
+
 static bool is_10_bit(const struct nvenc_data *enc)
 {
 	return enc->non_texture ? enc->in_format == VIDEO_FORMAT_P010
@@ -715,9 +739,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		  enc->props.aq_mode == NVENC_AQ_SPATIAL ? "spatial" :
 		  (enc->props.aq_mode == NVENC_AQ_TEMPORAL ? "temporal" : "disabled"));
 
-	if (enc->props.split_encode) {
-		dstr_catf(&log, "\tsplit encode: %ld\n", enc->props.split_encode);
-	}
+#ifdef NVENC_12_1_OR_LATER
+	dstr_catf(&log, "\tsplit encode: %s (%lld)\n",
+		  nvenc_split_encode_mode_name(enc->props.split_encode), (long long)enc->props.split_encode);
+#endif
+	dstr_catf(&log, "\titerative search: %s\n", enc->iterative_enabled ? "enabled" : "disabled");
 	if (enc->props.opts.count)
 		dstr_catf(&log, "\tuser opts:    %s\n", enc->props.opts_str);
 
@@ -813,20 +839,42 @@ static bool validate_codec_options(struct nvenc_data *enc)
 	}
 
 	if (bframe_ref_mode == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) {
-		const int frame_interval = config->frameIntervalP;
+		if (enc->codec != CODEC_AV1) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameCodecUnsupported"));
+			return false;
+		}
+
+		if (!nvenc_av1_hierarchical_bframes_valid((int)enc->props.bf,
+							  nv_get_cap(enc, NV_ENC_CAPS_NUM_MAX_BFRAMES))) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameCountInvalid"), (long long)enc->props.bf);
+			return false;
+		}
+
+		if (enc->params.enablePTD != 1) {
+			NV_FAIL(obs_module_text("HierarchicalBFramePTDRequired"));
+			return false;
+		}
+
 		bool lookahead_enabled = config->rcParams.enableLookahead != 0;
 #ifdef NVENC_12_1_OR_LATER
 		lookahead_enabled = lookahead_enabled || config->rcParams.enableExtLookahead != 0;
 #endif
-		if (enc->codec != CODEC_AV1 || frame_interval < 2 || frame_interval > 32 ||
-		    (frame_interval & (frame_interval - 1)) != 0 || enc->params.enablePTD != 1 ||
-		    (lookahead_enabled && config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) ||
-		    config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED ||
-		    (enc->params.splitEncodeMode != NV_ENC_SPLIT_AUTO_MODE &&
-		     enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE)) {
-			NV_FAIL(obs_module_text("HierarchicalBFrameSettingsConflict"));
+		if (lookahead_enabled && config->rcParams.lookaheadLevel != NV_ENC_LOOKAHEAD_LEVEL_0) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameLookaheadLevelInvalid"));
 			return false;
 		}
+
+		if (config->rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameMultipassInvalid"));
+			return false;
+		}
+
+#ifdef NVENC_12_1_OR_LATER
+		if (!nvenc_av1_hierarchical_split_mode_valid((int)enc->params.splitEncodeMode)) {
+			NV_FAIL(obs_module_text("HierarchicalBFrameSplitModeInvalid"));
+			return false;
+		}
+#endif
 
 		/* The SDK requires both adaptive decisions disabled for this mode. */
 		if (lookahead_enabled &&

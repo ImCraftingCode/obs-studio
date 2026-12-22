@@ -690,6 +690,33 @@ static bool iterative_selection_logic_tests()
 	    nvenc_rate_control_mode_supported(-1, NV_ENC_PARAMS_RC_CBR))
 		return false;
 
+	/* AV1 hierarchical frameIntervalP includes the anchor P-frame.
+	 * The user-facing B-frame count is therefore 1, 3, 7, 15 or 31. */
+	const int hierarchical_bframes[] = {1, 3, 7, 15, 31};
+	for (const int value : hierarchical_bframes) {
+		if (!nvenc_av1_hierarchical_bframes_valid(value, 31))
+			return false;
+	}
+	if (nvenc_av1_hierarchical_bframes_valid(0, 31) ||
+	    nvenc_av1_hierarchical_bframes_valid(2, 31) ||
+	    nvenc_av1_hierarchical_bframes_valid(4, 31) ||
+	    nvenc_av1_hierarchical_bframes_valid(6, 31) ||
+	    nvenc_av1_hierarchical_bframes_valid(31, 15) ||
+	    nvenc_av1_hierarchical_bframes_valid(32, 31))
+		return false;
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
+	if (!nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_AUTO_MODE) ||
+	    !nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_DISABLE_MODE) ||
+	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_AUTO_FORCED_MODE) ||
+	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_TWO_FORCED_MODE) ||
+	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_THREE_FORCED_MODE))
+		return false;
+#ifdef NVENC_13_0_OR_LATER
+	if (nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE))
+		return false;
+#endif
+#endif
+
 	const double target = 40.0;
 	struct nvenc_iterative_measurement candidates[] = {
 		{38.0, 190, 0, 0, true, true},

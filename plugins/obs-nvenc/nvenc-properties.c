@@ -2,6 +2,7 @@
 #include "nvenc-capability-helpers.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include <util/dstr.h>
@@ -633,9 +634,20 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	obs_property_t *bframes = obs_properties_get(props, "bf");
 	if (bframes) {
-		obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
-		/* Iterative mode keeps the user's B-frame structure but does not
-		 * allow changing it while the encoder's PTD/state pipeline is active. */
+		if (codec == CODEC_AV1) {
+			const bool hierarchical =
+				obs_data_get_int(settings, "bframe_ref_mode") == NV_ENC_BFRAME_REF_MODE_HIERARCHICAL;
+			for (size_t i = 0; i < obs_property_list_item_count(bframes); i++) {
+				const int value = (int)obs_property_list_item_int(bframes, i);
+				const bool device_supported = value <= caps->bframes;
+				const bool mode_supported =
+					!hierarchical || nvenc_av1_hierarchical_bframes_valid(value, caps->bframes);
+				obs_property_list_item_disable(bframes, i, !device_supported || !mode_supported);
+			}
+		} else {
+			obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
+		}
+		/* B-frame structure is fixed for the lifetime of an active encoder. */
 		set_property_enabled(props, "bf", !uhq && !lossless && !iterative);
 	}
 
@@ -771,6 +783,21 @@ static bool bframes_modified_device(void *priv, obs_properties_t *props, obs_pro
 	return nvenc_modified_with_device_caps(priv, props, property, settings, bframes_modified);
 }
 
+static bool bframe_ref_mode_modified(obs_properties_t *props, obs_property_t *property,
+				    obs_data_t *settings)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	UNUSED_PARAMETER(settings);
+	return true;
+}
+
+static bool bframe_ref_mode_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+					    obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, bframe_ref_mode_modified);
+}
+
 obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *settings)
 {
 	nvenc_sanitize_settings_iterative(codec, settings);
@@ -791,23 +818,29 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 		obs_property_list_add_string(p, obs_module_text("Lossless"), "lossless");
 	}
 
+	obs_property_set_long_description(p, obs_module_text("RateControl.ToolTip"));
 	obs_property_set_modified_callback2(p, rate_control_modified_device, (void *)&property_codec_contexts[codec]);
 
 	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, UINT32_MAX / 1000, 50);
 	obs_property_int_set_suffix(p, " Kbps");
+	obs_property_set_long_description(p, obs_module_text("Bitrate.ToolTip"));
 
-	obs_properties_add_int(props, "target_quality", obs_module_text("TargetQuality"), 1,
-			       codec == CODEC_AV1 ? 63 : 51, 1);
+	p = obs_properties_add_int(props, "target_quality", obs_module_text("TargetQuality"), 1,
+				   codec == CODEC_AV1 ? 63 : 51, 1);
+	obs_property_set_long_description(p, obs_module_text("TargetQuality.ToolTip"));
 
 	p = obs_properties_add_int(props, "max_bitrate", obs_module_text("MaxBitrate"), 0, UINT32_MAX / 1000, 50);
 	obs_property_int_set_suffix(p, " Kbps");
+	obs_property_set_long_description(p, obs_module_text("MaxBitrate.ToolTip"));
 
 	/* AV1 uses 0-255 instead of 0-51 for QP, and most implementations just
 	 * multiply the value by 4 to keep the range smaller. */
-	obs_properties_add_int(props, "cqp", obs_module_text("CQP"), 1, codec == CODEC_AV1 ? 63 : 51, 1);
+	p = obs_properties_add_int(props, "cqp", obs_module_text("CQP"), 1, codec == CODEC_AV1 ? 63 : 51, 1);
+	obs_property_set_long_description(p, obs_module_text("CQP.ToolTip"));
 
 	p = obs_properties_add_int(props, "keyint_sec", obs_module_text("KeyframeIntervalSec"), 0, 10, 1);
 	obs_property_int_set_suffix(p, " s");
+	obs_property_set_long_description(p, obs_module_text("KeyframeIntervalSec.ToolTip"));
 
 	p = obs_properties_add_list(props, "preset", obs_module_text("Preset"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
@@ -821,6 +854,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	add_preset("p5");
 	add_preset("p6");
 	add_preset("p7");
+	obs_property_set_long_description(p, obs_module_text("Preset.ToolTip"));
 #undef add_preset
 
 	p = obs_properties_add_list(props, "tune", obs_module_text("Tuning"), OBS_COMBO_TYPE_LIST,
@@ -880,6 +914,7 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 		add_profile("main");
 		add_profile("baseline");
 	}
+	obs_property_set_long_description(p, obs_module_text("Profile.ToolTip"));
 #undef add_profile
 
 	if (caps->lookahead) {
@@ -933,7 +968,17 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	}
 
 	if (caps->bframes > 0) {
-		p = obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
+		if (codec == CODEC_AV1) {
+			p = obs_properties_add_list(props, "bf", obs_module_text("BFrames"), OBS_COMBO_TYPE_LIST,
+					    OBS_COMBO_FORMAT_INT);
+			for (int value = 0; value <= caps->bframes; value++) {
+				char label[16];
+				snprintf(label, sizeof(label), "%d", value);
+				obs_property_list_add_int(p, label, value);
+			}
+		} else {
+			p = obs_properties_add_int(props, "bf", obs_module_text("BFrames"), 0, caps->bframes, 1);
+		}
 		obs_property_set_long_description(p, obs_module_text("BFrames.ToolTip"));
 		obs_property_set_modified_callback2(p, bframes_modified_device, (void *)&property_codec_contexts[codec]);
 	}
@@ -962,6 +1007,8 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 		}
 #endif
 		obs_property_set_long_description(p, obs_module_text("BframeRefMode.ToolTip"));
+		obs_property_set_modified_callback2(p, bframe_ref_mode_modified_device,
+					    (void *)&property_codec_contexts[codec]);
 	}
 
 #ifdef NVENC_12_1_OR_LATER
