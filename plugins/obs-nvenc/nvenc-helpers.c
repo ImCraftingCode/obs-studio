@@ -315,6 +315,17 @@ static void read_codec_caps(config_t *config, const char *section, struct encode
 	caps->temporal_aq = config_get_bool(config, section, "temporal_aq");
 	caps->iterative_encoding = config_get_bool(config, section, "iterative_encoding");
 	caps->recon_output = config_get_bool(config, section, "recon_output");
+	static const char *const tune_mask_keys[] = {
+		"hq_preset_mask", "ll_preset_mask", "ull_preset_mask",
+	};
+	static const char *const zero_reorder_mask_keys[] = {
+		"hq_zero_reorder_delay_mask", "ll_zero_reorder_delay_mask", "ull_zero_reorder_delay_mask",
+	};
+	for (size_t i = 0; i < 3; i++) {
+		caps->tune_preset_mask[i] = (uint32_t)config_get_int(config, section, tune_mask_keys[i]);
+		caps->zero_reorder_delay_preset_mask[i] =
+			(uint32_t)config_get_int(config, section, zero_reorder_mask_keys[i]);
+	}
 	caps->uhq_preset_mask = (uint32_t)config_get_int(config, section, "uhq_preset_mask");
 	caps->uhq_hierarchical_preset_mask =
 		(uint32_t)config_get_int(config, section, "uhq_hierarchical_preset_mask");
