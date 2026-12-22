@@ -125,6 +125,47 @@ static inline bool nv_supports_iterative_encoding(struct nvenc_data *enc)
 	       iterative_encoding_supported != 0;
 }
 
+static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *operation,
+					    const NV_ENC_INITIALIZE_PARAMS *params)
+{
+	const int requested_device = (int)enc->props.device;
+	int nvenc_device_index = requested_device;
+	if (nvenc_device_index < 0 || nvenc_device_index >= num_encoder_devices())
+		nvenc_device_index = 0;
+	const int cuda_device_index = encoder_cuda_device_index(nvenc_device_index);
+	const NV_ENC_CONFIG *config = params->encodeConfig;
+	const int frame_interval_p = config ? config->frameIntervalP : -1;
+	const int rate_control_mode = config ? (int)config->rcParams.rateControlMode : -1;
+	const int multipass_mode = config ? (int)config->rcParams.multiPass : -1;
+	const unsigned int internal_lookahead = config ? config->rcParams.enableLookahead : 0;
+	const unsigned int lookahead_depth = config ? config->rcParams.lookaheadDepth : 0;
+	const int lookahead_level = config ? (int)config->rcParams.lookaheadLevel : -1;
+	unsigned int external_lookahead = 0;
+#ifdef NVENC_12_1_OR_LATER
+	if (config)
+		external_lookahead = config->rcParams.enableExtLookahead;
+	const int split_mode = (int)params->splitEncodeMode;
+	const char *split_mode_name = nvenc_split_encode_mode_name(split_mode);
+#else
+	const int split_mode = -1;
+	const char *split_mode_name = "unavailable";
+#endif
+
+	info("session %s configuration: session=%p codec=%s requested_nvenc_device=%d "
+	     "selected_nvenc_device=%d cuda_device=%d iterative_enabled=%s splitEncodeMode=%d (%s) "
+	     "frameIntervalP=%d enablePTD=%u enableOutputInVidmem=%u enableReconFrameOutput=%u "
+	     "numStateBuffers=%u enableEncodeAsync=%u enableSubFrameWrite=%u enableWeightedPrediction=%u "
+	     "rateControlMode=%d multipass=%d internalLookahead=%u externalLookahead=%u "
+	     "lookaheadDepth=%u lookaheadLevel=%d tuningInfo=%d size=%ux%u",
+	     operation, enc->session, get_codec_name(enc->codec), requested_device, nvenc_device_index,
+	     cuda_device_index, enc->iterative_enabled ? "true" : "false", split_mode, split_mode_name,
+	     frame_interval_p, params->enablePTD, params->enableOutputInVidmem, params->enableReconFrameOutput,
+	     params->numStateBuffers, params->enableEncodeAsync, params->enableSubFrameWrite,
+	     params->enableWeightedPrediction, rate_control_mode, multipass_mode, internal_lookahead,
+	     external_lookahead, lookahead_depth, lookahead_level, (int)params->tuningInfo,
+	     params->encodeWidth, params->encodeHeight);
+}
+
 static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encoder_state)
 {
 	NV_ENC_RECONFIGURE_PARAMS params = {0};
@@ -138,6 +179,8 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encode
 	params.resetEncoder = !preserve_encoder_state;
 	params.forceIDR = !preserve_encoder_state;
 
+	nvenc_log_session_configuration(enc, "reconfigure", &params.reInitEncodeParams);
+	info("session reconfigure flags: resetEncoder=%u forceIDR=%u", params.resetEncoder, params.forceIDR);
 	if (NV_FAILED(nv.nvEncReconfigureEncoder(enc->session, &params)))
 		return false;
 
@@ -330,9 +373,8 @@ static const char *nvenc_iterative_settings_error(const struct nvenc_data *enc)
 	if (enc->config.rcParams.enableLookahead)
 		return "IterativeInternalLookaheadConflict";
 
-	/* Split encode is not categorically incompatible with iterative encoding.
-	 * It remains subject to normal codec/GPU restrictions and the separate
-	 * AV1 hierarchical B-frame requirements. */
+	/* Iterative submissions that freeze encoder state require split encoding
+	 * to be explicitly disabled in NV_ENC_INITIALIZE_PARAMS. */
 	return NULL;
 }
 
@@ -1008,6 +1050,7 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 	if (!validate_codec_options(enc))
 		return false;
 
+	nvenc_log_session_configuration(enc, "initialize", &enc->params);
 	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
 		return false;
 	}
