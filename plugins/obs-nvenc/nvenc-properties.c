@@ -867,35 +867,33 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	const bool split_supported = caps->engines > 1 && !has_broken_split_encoding() &&
 				     is_codec_supported_for_device(CODEC_AV1, device);
+#ifdef NVENC_12_1_OR_LATER
+	int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
+	bool selected_split_mode_valid = selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE;
+	if (selected_split_mode == NV_ENC_SPLIT_AUTO_MODE)
+		selected_split_mode_valid = split_supported;
+	else if (selected_split_mode == NV_ENC_SPLIT_AUTO_FORCED_MODE ||
+		 selected_split_mode == NV_ENC_SPLIT_TWO_FORCED_MODE)
+		selected_split_mode_valid = split_supported;
+	else if (selected_split_mode == NV_ENC_SPLIT_THREE_FORCED_MODE)
+		selected_split_mode_valid = split_supported && caps->engines >= 3;
+#ifdef NVENC_13_0_OR_LATER
+	else if (selected_split_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE)
+		selected_split_mode_valid = split_supported && caps->engines >= 4;
+#endif
+	if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
+		selected_split_mode_valid = false;
+	if (iterative || !selected_split_mode_valid)
+		selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
+	obs_data_set_int(settings, "split_encode", selected_split_mode);
+#endif
+
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
 #ifdef NVENC_12_1_OR_LATER
-		int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
-		bool selected_split_mode_valid = selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE;
-		if (selected_split_mode == NV_ENC_SPLIT_AUTO_MODE)
-			selected_split_mode_valid = true;
-		else if (selected_split_mode == NV_ENC_SPLIT_AUTO_FORCED_MODE ||
-			 selected_split_mode == NV_ENC_SPLIT_TWO_FORCED_MODE)
-			selected_split_mode_valid = split_supported;
-		else if (selected_split_mode == NV_ENC_SPLIT_THREE_FORCED_MODE)
-			selected_split_mode_valid = split_supported && caps->engines >= 3;
-#ifdef NVENC_13_0_OR_LATER
-		else if (selected_split_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE)
-			selected_split_mode_valid = split_supported && caps->engines >= 4;
-#endif
-		if (!split_supported && selected_split_mode != NV_ENC_SPLIT_DISABLE_MODE)
-			selected_split_mode_valid = false;
-		if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
-			selected_split_mode_valid = false;
-		if (!selected_split_mode_valid)
-			selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
-		if (iterative)
-			selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
-		obs_data_set_int(settings, "split_encode", selected_split_mode);
 		/* Hierarchical AV1 permits Auto or Disabled split mode; only forced
 		 * split modes are unavailable. Iterative encoding locks the control. */
 		set_property_enabled(props, "split_encode", split_supported && !iterative);
-
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE,
 				   !split_supported || hierarchical);
