@@ -145,13 +145,8 @@ private:
 	QListWidget *outputRecordingSectionList = nullptr;
 	QComboBox *outputRecordingSectionSelector = nullptr;
 	QStackedWidget *outputRecordingSectionPages = nullptr;
-	QWidget *outputRecordingInspector = nullptr;
-	QLabel *outputRecordingInspectorTitle = nullptr;
-	QLabel *outputRecordingInspectorDescription = nullptr;
-	QLabel *outputRecordingInspectorSummary = nullptr;
 	QLabel *outputRecordingEncoderEmptyState = nullptr;
 	bool outputRecordingCompactNavigation = false;
-	bool outputRecordingInspectorVisible = false;
 	bool outputRecordingWorkspaceInitialized = false;
 
 	QSplitter *settingsWorkspaceSplitter = nullptr;
