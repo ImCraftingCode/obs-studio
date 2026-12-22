@@ -3254,33 +3254,50 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		return false;
 	}
 
+	/*
+	 * Claim the output ring slot before handing its bitstream buffer to NVENC.
+	 * Once nvEncEncodePicture accepts the picture, the SDK owns that buffer
+	 * until its output is locked and unlocked.
+	 */
+	size_t seed_index = SIZE_MAX;
+	if (enc->iterative_enabled) {
+		if (!iterative_seed || iterative_seed->deferred ||
+		    enc->iterative_deferred_count == UINT32_MAX || enc->next_bitstream >= enc->bitstreams.num ||
+		    bs != &enc->bitstreams.array[enc->next_bitstream]) {
+			error("Iterative seed output-ring state is invalid before submission.");
+			return false;
+		}
+
+		seed_index = enc->next_bitstream;
+		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index)) {
+			error("Iterative seed could not claim output ring slot %zu.", seed_index);
+			return false;
+		}
+	}
+
 	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
+		if (enc->iterative_enabled)
+			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index);
 		nv_failed(enc->encoder, err, __FUNCTION__, "nvEncEncodePicture");
 		return false;
 	}
 
 	/* Track only frames accepted by NVENC; input setup can fail before this point. */
 	enc->encode_started = true;
-	if (enc->iterative_enabled) {
-		const size_t seed_index = enc->next_bitstream;
-		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index)) {
-			error("Iterative seed could not claim output ring slot %zu.", seed_index);
-			return false;
-		}
-	}
 	enc->buffers_queued++;
 	if (enc->iterative_enabled) {
 		enc->iterative_frame_idx++;
 		if (!nvenc_iterative_mark_deferred_submission(err == NV_ENC_ERR_NEED_MORE_INPUT,
 							       &iterative_seed->deferred,
-								       &enc->iterative_deferred_count)) {
-			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
-						     (uint32_t)(enc->next_bitstream == 0 ? enc->buf_count - 1
-											 : enc->next_bitstream - 1));
-			enc->buffers_queued--;
-			error("NVENC iterative seed entered an invalid deferred-output state.");
+							       &enc->iterative_deferred_count)) {
+			/*
+			 * The API already accepted the bitstream buffer. Keep its ring
+			 * ownership/accounting intact so teardown can drain or destroy
+			 * the session without reusing memory still owned by NVENC.
+			 */
+			error("NVENC iterative seed entered an invalid deferred-output state after submission.");
 			return false;
 		}
 		if (err == NV_ENC_SUCCESS)
