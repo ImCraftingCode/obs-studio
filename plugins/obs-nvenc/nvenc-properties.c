@@ -1017,11 +1017,11 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		if (!lossless) {
 			if (uhq) {
 				state_message = "BframeRefMode.State.UHQ";
+			} else if (!caps->bref_modes) {
+				state_message = "BframeRefMode.State.Unsupported";
 			} else if (effective_bframes <= 0) {
 				state_message = caps->bframes > 0 ? "BframeRefMode.State.RequiresBFrames"
 									 : "BframeRefMode.State.NoBFrames";
-			} else if (!caps->bref_modes) {
-				state_message = "BframeRefMode.State.Unsupported";
 			}
 		}
 		obs_property_set_visible(bref_state, state_message != NULL);
