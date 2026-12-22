@@ -1030,7 +1030,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 				     is_codec_supported_for_device(CODEC_AV1, device);
 #ifdef NVENC_12_1_OR_LATER
 	int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
-	const bool selected_split_mode_valid =
+	bool selected_split_mode_valid =
 		selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE ||
 		(selected_split_mode == NV_ENC_SPLIT_AUTO_MODE && split_driver_healthy) ||
 		(split_supported &&
