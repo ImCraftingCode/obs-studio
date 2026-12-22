@@ -318,6 +318,12 @@ static void read_codec_caps(config_t *config, const char *section, struct encode
 	caps->uhq_preset_mask = (uint32_t)config_get_int(config, section, "uhq_preset_mask");
 	caps->uhq_hierarchical_preset_mask =
 		(uint32_t)config_get_int(config, section, "uhq_hierarchical_preset_mask");
+	static const char *const uhq_bframe_keys[] = {
+		"uhq_p1_bframes", "uhq_p2_bframes", "uhq_p3_bframes", "uhq_p4_bframes",
+		"uhq_p5_bframes", "uhq_p6_bframes", "uhq_p7_bframes",
+	};
+	for (size_t i = 0; i < sizeof(uhq_bframe_keys) / sizeof(uhq_bframe_keys[0]); i++)
+		caps->uhq_bframes[i] = (int)config_get_int(config, section, uhq_bframe_keys[i]);
 	caps->ten_bit = config_get_bool(config, section, "10bit");
 	caps->four_four_four = config_get_bool(config, section, "yuv_444");
 	caps->four_two_two = config_get_bool(config, section, "yuv_422");
