@@ -431,9 +431,9 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	bool cqvbr = strcmp(rc, "CQVBR") == 0;
 	bool lossless = strcmp(rc, "lossless") == 0;
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mbs");
 	obs_property_set_visible(p, !cqp && !lossless && !cqvbr);
-	p = obs_properties_get(ppts, "max_bitrate");
+	p = obs_properties_get(ppts, "max_bitrate_mbs");
 	obs_property_set_visible(p, vbr || cqvbr);
 	p = obs_properties_get(ppts, "target_quality");
 	obs_property_set_visible(p, cqvbr);
@@ -698,7 +698,7 @@ static const char *nvenc_first_supported_rate_control(const struct encoder_caps 
 }
 
 static const char *const nvenc_codec_properties[] = {
-	"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
+	"rate_control", "bitrate_mbs", "max_bitrate_mbs", "target_quality", "cqp", "keyint_sec",
 	"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
 	"lookahead_level", "aq_mode", "aq_strength", "temporal_filter", "bf",
 	"bframe_ref_mode", "split_encode", "iterative_encoding", "iterative_target_psnr",
