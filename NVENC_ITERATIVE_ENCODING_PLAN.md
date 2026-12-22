@@ -20,11 +20,11 @@
 
 ## Current repository snapshot
 
-- Snapshot HEAD when this artifact was last reconciled: `b38058827870e29664d6ba922916f67cd6eed0cf`.
+- Snapshot HEAD when this artifact was last reconciled: `7db92ac73ccdbd37eb759cd5a9f0f998058355eb`.
 - PR #3 is open, draft, and based on `work/nvenc-sdk-13.1`.
 - No local checkout or local build environment is available in this execution session. Repository edits use complete GitHub file contents, Git objects and expected-HEAD updates.
 - The SDK base and PR #2 head both resolve to `07b4d6cef4b0c43d7c6a7ffbf01970d0a036315c`; `master` resolves to `8057a2e642bd3700d3ace9dce987e12d3c99b0b8`. These are recorded read-only reference SHAs; recheck before final reporting.
-- The latest checked compare had 227 commits ahead, 0 behind, and 24 changed files. Refresh before each write and before final report.
+- The latest checked compare had 230 commits ahead, 0 behind, and 24 changed files. Refresh before each write and before final report.
 - The PR head has no associated Actions runs and no combined commit status checks. Absence is not a CI pass.
 
 ## Required behavior
@@ -93,4 +93,4 @@
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
 - No local compilation, static analysis, formatter or unit test has run in this session. No PR Actions runs or combined statuses were returned for the current checked PR head. Do not report these as passed.
 - No GPU/gameplay hardware tests have been run; those remain for the repository owner after source work is complete.
-- The updated `OBSBasicSettings.ui` was checked for balanced XML element nesting and balanced `<item>` elements. It has not been run through Qt `uic`/Designer or compiled; this is a structural check, not a build result.
+- The updated `OBSBasicSettings.ui` was checked for balanced XML element nesting and balanced `<item>` elements after the Simple tabs and Advanced Recording sections were added. It has not been run through Qt `uic`/Designer or compiled; this is a structural check, not a build result.
