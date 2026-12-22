@@ -433,11 +433,6 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 	if (encoder->encoder_group) {
 		struct obs_encoder_group *group = encoder->encoder_group;
 		pthread_mutex_lock(&group->mutex);
-		const bool reconfigure_pending =
-			group->reconfigure_request != 0 &&
-			(group->encoders_updated_next_pts != group->num_encoders_started ||
-			 group->encoders_reconfigured != group->num_encoders_started ||
-			 group->reconfigure_again);
 		if (--group->num_encoders_started == 0) {
 			group->start_timestamp = 0;
 			group->frame_rate_divisors_lcm = 1;
@@ -451,15 +446,26 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 			/* Membership changed while the group remains active. Restart the
 			 * alignment barrier for the encoders that are still connected. */
 			group->frame_rate_divisors_lcm = 1;
+			if (group->reconfigure_request) {
+				group->encoders_updated_next_pts = 0;
+				group->encoders_reconfigured = 0;
+			}
 			for (size_t i = 0; i < group->encoders.num; i++) {
 				struct obs_encoder *member = group->encoders.array[i];
-				if (member != encoder && encoder_active(member))
-					group->frame_rate_divisors_lcm =
-						lcm(group->frame_rate_divisors_lcm, member->frame_rate_divisor);
-			}
-			if (reconfigure_pending) {
-				group->next_pts = 0;
-				encoder_group_new_reconfigure_request(group);
+				if (member == encoder || !encoder_active(member))
+					continue;
+
+				group->frame_rate_divisors_lcm =
+					lcm(group->frame_rate_divisors_lcm, member->frame_rate_divisor);
+
+				/* These counters represent acknowledgements from active
+				 * members, not the group's full configured membership. */
+				if (group->reconfigure_request) {
+					if (member->last_reconfigure_request == group->reconfigure_request)
+						group->encoders_updated_next_pts++;
+					if (member->last_handled_reconfigure_request == group->reconfigure_request)
+						group->encoders_reconfigured++;
+				}
 			}
 		}
 		pthread_mutex_unlock(&group->mutex);

@@ -69,8 +69,18 @@ static void *gpu_encode_thread(void *data)
 
 		for (size_t i = 0; i < video->gpu_encoders.num; i++) {
 			obs_encoder_t *encoder = obs_encoder_get_ref(video->gpu_encoders.array[i]);
-			if (encoder)
-				da_push_back(encoders, &encoder);
+			if (!encoder)
+				continue;
+
+			/* Once a failure task is queued, this encoder must not be
+			 * invoked again while the deferred shutdown is pending. */
+			if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) ==
+			    os_atomic_load_long(&encoder->connection_generation)) {
+				obs_encoder_release(encoder);
+				continue;
+			}
+
+			da_push_back(encoders, &encoder);
 		}
 
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
