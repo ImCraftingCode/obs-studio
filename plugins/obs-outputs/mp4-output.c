@@ -960,13 +960,13 @@ static void push_back_packet(struct mp4_output *out, struct mp4_record_item *ite
 
 static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *pkt)
 {
+	if (!mp4_mux_submit_packet(out->muxer, pkt))
+		return false;
+
 	pthread_mutex_lock(&out->mutex);
 	out->total_bytes += pkt->size;
 	pthread_mutex_unlock(&out->mutex);
-
 	out->cur_size += pkt->size;
-	if (!mp4_mux_submit_packet(out->muxer, pkt))
-		return false;
 
 	size_t pending_bytes = mp4_mux_get_pending_packet_bytes(out->muxer);
 	size_t pending_count = mp4_mux_get_pending_packet_count(out->muxer);
