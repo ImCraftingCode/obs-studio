@@ -2609,6 +2609,289 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 	UpdateSettingsWorkspacePage();
 }
 
+
+void OBSBasicSettings::UpdateSettingsWorkspaceLayout()
+{
+	if (!settingsWorkspaceSplitter || !settingsWorkspaceSectionPanel || !settingsWorkspaceSectionList ||
+	    !settingsWorkspaceSectionSelector || !settingsWorkspacePageSelector || !settingsWorkspaceInspector ||
+	    !ui->listWidget)
+		return;
+
+	const int dialogWidth = width();
+	const int splitterWidth = settingsWorkspaceSplitter->width();
+	if (splitterWidth <= 0)
+		return;
+
+	// Keep the page selector in the header when the category rail no longer
+	// leaves enough room for the actual settings controls.
+	const bool compactPageNavigation = dialogWidth < 980;
+	const bool compactSectionNavigation = splitterWidth < 720;
+	const bool showInspector = splitterWidth >= 1040;
+
+	const bool layoutChanged =
+		ui->listWidget->isHidden() != compactPageNavigation ||
+		settingsWorkspacePageSelector->isHidden() != !compactPageNavigation ||
+		settingsWorkspaceSectionPanel->isHidden() != compactSectionNavigation ||
+		settingsWorkspaceSectionList->isHidden() != compactSectionNavigation ||
+		settingsWorkspaceSectionSelector->isHidden() != !compactSectionNavigation ||
+		settingsWorkspaceInspector->isHidden() != !showInspector;
+
+	if (!layoutChanged)
+		return;
+
+	ui->listWidget->setVisible(!compactPageNavigation);
+	settingsWorkspacePageSelector->setVisible(compactPageNavigation);
+	settingsWorkspaceSectionPanel->setVisible(!compactSectionNavigation);
+	settingsWorkspaceSectionList->setVisible(!compactSectionNavigation);
+	settingsWorkspaceSectionSelector->setVisible(compactSectionNavigation);
+	settingsWorkspaceInspector->setVisible(showInspector);
+
+	const int handleWidth = settingsWorkspaceSplitter->handleWidth();
+	const int navigationWidth = compactSectionNavigation ? 0 : qMin(165, qMax(120, splitterWidth / 8));
+	const int inspectorWidth = showInspector ? qMin(235, splitterWidth / 5) : 0;
+	const int centerWidth = qMax(240, splitterWidth - navigationWidth - inspectorWidth - 2 * handleWidth);
+	settingsWorkspaceSplitter->setSizes({navigationWidth, centerWidth, inspectorWidth});
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspaceSections()
+{
+	if (!ui->settingsPages || !settingsWorkspaceSectionList || !settingsWorkspaceSectionSelector)
+		return;
+
+	QWidget *page = ui->settingsPages->currentWidget();
+	if (!page)
+		return;
+
+	const QPointer<QGroupBox> previousSection = settingsWorkspaceSelectedSection;
+	settingsWorkspaceSections.clear();
+	settingsWorkspaceSectionList->clear();
+	settingsWorkspaceSectionSelector->clear();
+
+	const auto groupBoxes = page->findChildren<QGroupBox *>();
+	for (QGroupBox *group : groupBoxes) {
+		if (!group || group->title().trimmed().isEmpty())
+			continue;
+
+		bool nestedInGroup = false;
+		bool hiddenInInactivePage = group->isHidden();
+		for (QWidget *ancestor = group->parentWidget(); ancestor && ancestor != page;
+		     ancestor = ancestor->parentWidget()) {
+			if (qobject_cast<QGroupBox *>(ancestor))
+				nestedInGroup = true;
+			if (ancestor->isHidden())
+				hiddenInInactivePage = true;
+		}
+
+		// The section rail represents the page's primary groups, not every
+		// nested group box inside a settings section. Hidden tab-stack pages
+		// are excluded so navigation always targets visible content.
+		if (nestedInGroup || hiddenInInactivePage)
+			continue;
+
+		settingsWorkspaceSections.emplace_back(group);
+		settingsWorkspaceSectionList->addItem(group->title());
+		settingsWorkspaceSectionSelector->addItem(group->title());
+	}
+
+	int selectedRow = -1;
+	for (size_t i = 0; i < settingsWorkspaceSections.size(); ++i) {
+		if (settingsWorkspaceSections[i] == previousSection) {
+			selectedRow = static_cast<int>(i);
+			break;
+		}
+	}
+
+	if (selectedRow < 0 && !settingsWorkspaceSections.empty())
+		selectedRow = 0;
+
+	if (selectedRow >= 0) {
+		settingsWorkspaceSelectedSection = settingsWorkspaceSections[static_cast<size_t>(selectedRow)];
+		settingsWorkspaceSectionList->setCurrentRow(selectedRow);
+		settingsWorkspaceSectionSelector->setCurrentIndex(selectedRow);
+	} else {
+		settingsWorkspaceSelectedSection.clear();
+	}
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspacePage()
+{
+	if (!ui->settingsPages || !ui->listWidget)
+		return;
+
+	const int pageIndex = ui->settingsPages->currentIndex();
+	if (pageIndex < 0)
+		return;
+
+	if (ui->listWidget->currentRow() != pageIndex)
+		ui->listWidget->setCurrentRow(pageIndex);
+
+	if (settingsWorkspacePageSelector && settingsWorkspacePageSelector->currentIndex() != pageIndex)
+		settingsWorkspacePageSelector->setCurrentIndex(pageIndex);
+
+	static const char *const pageDescriptions[] = {
+		"Basic.Settings.Workspace.Page.General",
+		"Basic.Settings.Workspace.Page.Appearance",
+		"Basic.Settings.Workspace.Page.Stream",
+		"Basic.Settings.Workspace.Page.Output",
+		"Basic.Settings.Workspace.Page.Audio",
+		"Basic.Settings.Workspace.Page.Video",
+		"Basic.Settings.Workspace.Page.Hotkeys",
+		"Basic.Settings.Workspace.Page.Accessibility",
+		"Basic.Settings.Workspace.Page.Advanced",
+	};
+
+	if (settingsWorkspacePageTitle) {
+		const auto *item = ui->listWidget->item(pageIndex);
+		settingsWorkspacePageTitle->setText(item ? item->text() : QString());
+	}
+
+	if (settingsWorkspacePageDescription) {
+		const size_t descriptionCount = sizeof(pageDescriptions) / sizeof(pageDescriptions[0]);
+		settingsWorkspacePageDescription->setText(
+			static_cast<size_t>(pageIndex) < descriptionCount ? QTStr(pageDescriptions[pageIndex]) : QString());
+	}
+
+	UpdateSettingsWorkspaceSections();
+	UpdateSettingsWorkspaceLayout();
+
+	QWidget *page = ui->settingsPages->currentWidget();
+	QWidget *focused = QApplication::focusWidget();
+	if (page && focused && page->isAncestorOf(focused))
+		UpdateSettingsWorkspaceInspector(focused);
+	else
+		UpdateSettingsWorkspaceInspector(settingsWorkspaceSelectedSection);
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
+{
+	if (!ui->settingsPages || !settingsWorkspaceInspectorTitle || !settingsWorkspaceInspectorDescription ||
+	    !settingsWorkspaceInspectorSummary)
+		return;
+
+	QWidget *page = ui->settingsPages->currentWidget();
+	if (!page)
+		return;
+
+	QWidget *target = focusedWidget;
+	if (!target || !page->isAncestorOf(target)) {
+		QWidget *focused = QApplication::focusWidget();
+		target = focused && page->isAncestorOf(focused) ? focused : settingsWorkspaceSelectedSection.data();
+	}
+	if (!target)
+		target = settingsWorkspaceSelectedSection.data();
+
+	QGroupBox *section = nullptr;
+	for (QWidget *ancestor = target; ancestor && ancestor != page; ancestor = ancestor->parentWidget()) {
+		auto *group = qobject_cast<QGroupBox *>(ancestor);
+		if (!group)
+			continue;
+
+		for (const QPointer<QGroupBox> &candidate : settingsWorkspaceSections) {
+			if (candidate == group) {
+				section = group;
+				break;
+			}
+		}
+		if (section)
+			break;
+	}
+
+	if (section) {
+		settingsWorkspaceSelectedSection = section;
+		for (size_t i = 0; i < settingsWorkspaceSections.size(); ++i) {
+			if (settingsWorkspaceSections[i] != section)
+				continue;
+
+			const int row = static_cast<int>(i);
+			if (settingsWorkspaceSectionList && settingsWorkspaceSectionList->currentRow() != row)
+				settingsWorkspaceSectionList->setCurrentRow(row);
+			if (settingsWorkspaceSectionSelector && settingsWorkspaceSectionSelector->currentIndex() != row)
+				settingsWorkspaceSectionSelector->setCurrentIndex(row);
+			break;
+		}
+	}
+
+	QString title;
+	if (auto *group = qobject_cast<QGroupBox *>(target))
+		title = group->title();
+	else if (auto *button = qobject_cast<QAbstractButton *>(target))
+		title = button->text();
+	else if (auto *label = qobject_cast<QLabel *>(target))
+		title = label->text();
+	else
+		title = target->accessibleName();
+
+	if (title.trimmed().isEmpty()) {
+		for (QLabel *label : page->findChildren<QLabel *>()) {
+			if (label->buddy() == target) {
+				title = label->text();
+				break;
+			}
+		}
+	}
+	if (title.trimmed().isEmpty() && section)
+		title = section->title();
+	if (title.trimmed().isEmpty())
+		title = QTStr("Basic.Settings.Workspace.Inspector");
+
+	QString description = target->whatsThis().trimmed();
+	if (description.isEmpty())
+		description = target->toolTip().trimmed();
+	if (description.isEmpty() && section) {
+		description = section->whatsThis().trimmed();
+		if (description.isEmpty())
+			description = section->toolTip().trimmed();
+	}
+	if (description.isEmpty())
+		description = QTStr("Basic.Settings.Workspace.Inspector.FocusPrompt");
+
+	QString summary;
+	if (auto *combo = qobject_cast<QComboBox *>(target)) {
+		summary = combo->currentText().trimmed();
+	} else if (auto *button = qobject_cast<QAbstractButton *>(target)) {
+		if (button->isCheckable())
+			summary = QTStr(button->isChecked() ? "Basic.Settings.Workspace.State.On"
+							    : "Basic.Settings.Workspace.State.Off");
+	} else if (auto *spin = qobject_cast<QAbstractSpinBox *>(target)) {
+		summary = spin->text().trimmed();
+	} else if (auto *slider = qobject_cast<QAbstractSlider *>(target)) {
+		summary = QString::number(slider->value());
+	}
+
+	if (summary.isEmpty())
+		summary = QTStr("Basic.Settings.Workspace.Inspector.NoSummary");
+
+	settingsWorkspaceInspectorTitle->setText(title);
+	settingsWorkspaceInspectorDescription->setText(description);
+	settingsWorkspaceInspectorSummary->setText(summary);
+}
+
+void OBSBasicSettings::NavigateToSettingsSection(int row)
+{
+	if (row < 0 || static_cast<size_t>(row) >= settingsWorkspaceSections.size())
+		return;
+
+	QGroupBox *section = settingsWorkspaceSections[static_cast<size_t>(row)];
+	if (!section)
+		return;
+
+	settingsWorkspaceSelectedSection = section;
+	if (settingsWorkspaceSectionSelector && settingsWorkspaceSectionSelector->currentIndex() != row)
+		settingsWorkspaceSectionSelector->setCurrentIndex(row);
+
+	QScrollArea *scrollArea = nullptr;
+	for (QWidget *ancestor = section->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+		scrollArea = qobject_cast<QScrollArea *>(ancestor);
+		if (scrollArea)
+			break;
+	}
+
+	if (scrollArea)
+		scrollArea->ensureWidgetVisible(section, 0, 12);
+
+	UpdateSettingsWorkspaceInspector(section);
+}
+
 void OBSBasicSettings::InitializeOutputRecordingWorkspace()
 {
 	// Reorganise the standard recording page into a resizable workspace.
