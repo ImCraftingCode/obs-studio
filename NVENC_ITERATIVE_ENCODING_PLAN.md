@@ -13,18 +13,18 @@
 
 - The current branch also carries a presentation and usability pass for `Settings > Output`, focused on the Simple and Advanced recording experiences. This is part of the same branch/PR and sits on top of the current NVENC iterative-encoding changes; it is not a separate branch or PR.
 - The shared frontend work applies to every available recording encoder backend. Simple Output now separates Streaming and Recording into tabs; Recording contains its quality, path, format, audio-track and Replay Buffer controls. Existing settings widget names and configuration keys are preserved.
-- Advanced Recording groups the existing controls into File and Container, and Tracks and Encoders sections. Existing callbacks and settings storage remain attached to the same controls.
+- Advanced Recording retains the existing control widgets and configuration bindings. Standard recording mode now presents them in a responsive workspace: a left section rail, scrollable central settings area, and a contextual right inspector. The File and Container, Tracks and Encoders, and Encoder Settings sections are selected independently rather than stacked vertically.
 - Both modes now include contextual descriptions. The recording guidance changes with the selected quality, recording type and encoder; an activity notice appears under the same `obs_video_active()` condition that locks output configuration.
 - The dynamic encoder-properties area includes general guidance. NVENC additionally explains why its B-frame-reference control is unavailable (zero B-frames, no selected-device capability, or UHQ-owned frame structure). This is an initial state-explanation pass, not yet a complete reason catalogue for every disabled property in every backend.
 - The intent is a consistent, readable Output settings experience without pretending NVENC, AMD AMF, Intel QSV, software encoders and Apple encoders expose identical options. Backend-specific encoder properties and compatibility validation remain owned by their respective implementations.
 
 ## Current repository snapshot
 
-- Snapshot HEAD when this artifact was last reconciled: `7db92ac73ccdbd37eb759cd5a9f0f998058355eb`.
+- Snapshot HEAD before the responsive workspace follow-up: `b8e37a87439eea2121ed3624252c281fbd5bd3d0`.
 - PR #3 is open, draft, and based on `work/nvenc-sdk-13.1`.
 - No local checkout or local build environment is available in this execution session. Repository edits use complete GitHub file contents, Git objects and expected-HEAD updates.
 - The SDK base and PR #2 head both resolve to `07b4d6cef4b0c43d7c6a7ffbf01970d0a036315c`; `master` resolves to `8057a2e642bd3700d3ace9dce987e12d3c99b0b8`. These are recorded read-only reference SHAs; recheck before final reporting.
-- The latest checked compare had 230 commits ahead, 0 behind, and 24 changed files. Refresh before each write and before final report.
+- The last checked compare before the responsive workspace follow-up had 234 commits ahead, 0 behind, and 24 changed files. Refresh before final report.
 - The PR head has no associated Actions runs and no combined commit status checks. Absence is not a CI pass.
 
 ## Required behavior
@@ -80,7 +80,10 @@
 - [x] Finish output-ring reservation. Submissions and restore additional outputs call `nvenc_iterative_ring_claim` on a per-slot `iterative_ring_in_use` flag; the slot is released only after unlock in the drain path. The counter check remains as a secondary guard.
 - [x] Finish lifecycle error-path review for every allocation, map, lock/unlock, restore, lookahead and EOS failure. Candidate submit, restore, and drain paths release slots, unmap recon, free candidate maps and output buffers on failure; destruction drains and clears state slots.
 - [x] Add hardware-free tests for remaining scheduler transitions, packet ownership, output-ring reservation and failure cleanup. Added ring-claim, restore-bound, deferred under/overflow, and overlay ready-output tests.
-- [x] Add the first shared Output-page recording UX pass: Simple Streaming/Recording tabs; Advanced Recording File and Container / Tracks and Encoders sections; mode/encoder/quality guidance; active-output notice; preserve existing settings widgets/configuration paths.
+- [x] Add the first shared Output-page recording UX pass: Simple Streaming/Recording tabs; mode/encoder/quality guidance; active-output notice; preserve existing settings widgets/configuration paths.
+- [x] Add the first responsive workspace prototype for Advanced > Recording > Standard: resizable section navigation, independently scrollable centre content, section-aware context inspector, compact section selector at narrow widths, and responsive inspector collapse. Existing control widgets are moved rather than recreated; the dialog action area remains in its existing fixed position.
+- [ ] Extend the workspace pattern to Simple mode, Advanced Streaming/Audio/Replay Buffer and Advanced Recording FFmpeg mode.
+- [ ] Improve the inspector from section-level context to focused-control context where property descriptions/tooltips are available.
 - [x] Add an NVENC B-frame-reference availability explanation for the common zero-B-frame, unsupported-device and UHQ-owned states.
 - [ ] Continue the broader disabled-state reason review across other encoder property views (AMD AMF, Intel QSV, software and other available backends) without introducing false hardware restrictions.
 - [x] Review the complete PR diff for omissions, stale code paths and unrelated changes; remove superseded paths. No remaining iterative TODOs or single-packet scratch; legacy option migration is intentional and separate.
@@ -91,6 +94,8 @@
 - Source was inspected through GitHub file/commit APIs; no local checkout/build environment was available.
 - SDK 13.1 Programming Guide sections 8.18, 8.19 and 8.22, the SDK 13.1 Read Me's AppEncQual description, and the vendored `nvEncodeAPI.h` have been checked for state-buffer limits, PTD frame association, AV1 non-displayable/overlay behavior, external lookahead, temporal filtering, UHQ and rate-control semantics.
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
+
+- The responsive workspace is currently limited to Advanced Recording with the Standard recording type. Simple mode retains its tabbed presentation, and the FFmpeg recording type retains its previous page layout. The right inspector currently summarizes the selected section; focused-control detail is a follow-up.
 - No local compilation, static analysis, formatter or unit test has run in this session. No PR Actions runs or combined statuses were returned for the current checked PR head. Do not report these as passed.
 - No GPU/gameplay hardware tests have been run; those remain for the repository owner after source work is complete.
 - The updated `OBSBasicSettings.ui` was checked for balanced XML element nesting and balanced `<item>` elements after the Simple tabs and Advanced Recording sections were added. It has not been run through Qt `uic`/Designer or compiled; this is a structural check, not a build result.
