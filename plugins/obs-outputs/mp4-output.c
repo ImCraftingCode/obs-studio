@@ -1247,8 +1247,13 @@ static void *mp4_record_worker_thread(void *data)
 		pthread_mutex_lock(&out->record_queue_mutex);
 		if (out->record_shutdown_pending) {
 			out->record_shutdown_pending = false;
-			request_shutdown = !out->capture_shutdown_started && !out->record_capture_drained &&
-					   !out->destroying && !out->start_failed;
+			/*
+			 * Always pass the pending code through begin_shutdown. A late
+			 * encoder error must upgrade a stop that has already started or
+			 * even completed its capture drain; begin_shutdown handles that
+			 * without initiating a second drain.
+			 */
+			request_shutdown = !out->destroying && !out->start_failed && !out->record_worker_done;
 			stop_code = out->record_stop_code;
 		}
 		if (out->record_queue_count) {
