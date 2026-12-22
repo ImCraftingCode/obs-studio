@@ -150,6 +150,7 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 #ifdef NVENC_12_1_OR_LATER
 	if (config)
 		external_lookahead = config->rcParams.enableExtLookahead;
+	const int requested_split_mode = (int)enc->props.split_encode;
 	const int split_mode = (int)params->splitEncodeMode;
 	const char *split_mode_name = nvenc_split_encode_mode_name(split_mode);
 #else
@@ -159,7 +160,8 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 
 	info("session %s configuration: session=%p codec=%s requested_nvenc_device=%d "
 	     "selected_nvenc_device=%d cuda_device=%d initializeParamsVersion=0x%08X "
-	     "preset=%s requestedTune=%s iterative_enabled=%s splitEncodeMode=%d (%s) "
+	     "preset=%s requestedTune=%s iterative_enabled=%s requestedSplitEncodeMode=%d "
+	     "splitEncodeMode=%d (%s) "
 	     "stateAdvanceCap=%d reconSurfaceCap=%d stateBufferCount=%u maxIterations=%u bframes=%d "
 	     "frameIntervalP=%d enablePTD=%u enableOutputInVidmem=%u enableReconFrameOutput=%u "
 	     "numStateBuffers=%u enableEncodeAsync=%u enableSubFrameWrite=%u enableWeightedPrediction=%u "
@@ -168,7 +170,7 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 	     operation, enc->session, get_codec_name(enc->codec), requested_device, nvenc_device_index,
 	     cuda_device_index, params->version, enc->props.preset ? enc->props.preset : "(null)",
 	     enc->props.tune ? enc->props.tune : "(null)", enc->iterative_enabled ? "true" : "false",
-	     split_mode, split_mode_name, state_advance_cap, recon_surface_cap,
+	     requested_split_mode, split_mode, split_mode_name, state_advance_cap, recon_surface_cap,
 	     enc->iterative_state_buffer_count, enc->iterative_max_iterations, enc->props.bf,
 	     frame_interval_p, params->enablePTD, params->enableOutputInVidmem, params->enableReconFrameOutput,
 	     params->numStateBuffers, params->enableEncodeAsync, params->enableSubFrameWrite,
@@ -279,10 +281,12 @@ static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_
 	params->encodeConfig = &enc->config;
 	params->tuningInfo = nv_tuning;
 #ifdef NVENC_12_1_OR_LATER
+	const uint32_t implicit_split_min_height = enc->codec == CODEC_AV1 ? 2048U : 2112U;
 	params->splitEncodeMode = enc->codec == CODEC_H264
 				  ? NV_ENC_SPLIT_AUTO_MODE
 				  : nvenc_effective_split_encode_mode(
-					  enc->iterative_enabled, (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode);
+					  enc->iterative_enabled, height, implicit_split_min_height,
+					  (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode);
 #endif
 }
 
@@ -805,11 +809,16 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 static bool validate_codec_options(struct nvenc_data *enc)
 {
 #ifdef NVENC_12_1_OR_LATER
-	if (enc->iterative_enabled && enc->codec != CODEC_H264 &&
-	    enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE) {
-		warn("Disabling split encoding: iterative search uses NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE, "
-		     "which is not supported with split encoding.");
-		enc->params.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+	if (enc->iterative_enabled && enc->codec != CODEC_H264) {
+		const uint32_t implicit_split_min_height = enc->codec == CODEC_AV1 ? 2048U : 2112U;
+		const NV_ENC_SPLIT_ENCODE_MODE effective_mode = nvenc_effective_split_encode_mode(
+			true, enc->cy, implicit_split_min_height,
+			(NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode);
+		if (enc->params.splitEncodeMode != effective_mode) {
+			warn("Correcting split encoding mode for iterative search: requested=%d effective=%d.",
+			     (int)enc->props.split_encode, (int)effective_mode);
+			enc->params.splitEncodeMode = effective_mode;
+		}
 	}
 #endif
 
