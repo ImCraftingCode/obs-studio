@@ -1141,6 +1141,13 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 		os_atomic_set_bool(&out->manual_split, false);
 		if (!success)
 			return false;
+
+		/*
+		 * The boundary packet was transferred into split_buffer above.
+		 * It has now been submitted with the rest of that buffer; do not
+		 * read or submit the cleared worker item a second time.
+		 */
+		return serializer_get_pos(&out->serializer) != -1;
 	}
 
 	/* The triggering packet may be the first packet in a video-only segment. */
