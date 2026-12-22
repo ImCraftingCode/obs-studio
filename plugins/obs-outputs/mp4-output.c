@@ -97,6 +97,8 @@ struct mp4_output {
 	size_t record_queue_bytes;
 	size_t record_queue_in_flight_count;
 	size_t record_queue_in_flight_bytes;
+	size_t record_mux_pending_count;
+	size_t record_mux_pending_bytes;
 	bool record_queue_accepting;
 	bool record_stop_requested;
 	bool record_discard_pending;
@@ -150,8 +152,10 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (out->record_queue_accepting) {
-		size_t outstanding_count = out->record_queue_count + out->record_queue_in_flight_count;
-		size_t outstanding_bytes = out->record_queue_bytes + out->record_queue_in_flight_bytes;
+		size_t outstanding_count = out->record_queue_count + out->record_queue_in_flight_count +
+					   out->record_mux_pending_count;
+		size_t outstanding_bytes = out->record_queue_bytes + out->record_queue_in_flight_bytes +
+					   out->record_mux_pending_bytes;
 		if (outstanding_count >= MP4_RECORD_QUEUE_CAPACITY ||
 		    outstanding_bytes > MP4_RECORD_QUEUE_MAX_BYTES ||
 		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - outstanding_bytes) {
@@ -175,8 +179,9 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 
 	if (log_overflow) {
 		blog(LOG_WARNING,
-		     "[%s output: '%s'] Recording packet queue reached its bounded limit "
-		     "(%zu outstanding items / %zu MiB). The recording will be finalised at the last accepted packet.",
+		     "[%s output: '%s'] Recording packet backlog reached its bounded limit "
+		     "(%zu queued/in-flight/muxed packets, %zu MiB of retained packet data). "
+		     "The recording will be finalised at the last accepted packet.",
 		     out->muxer_flavor == FLAVOR_MOV ? "mov" : "mp4", obs_output_get_name(out->output),
 		     (size_t)MP4_RECORD_QUEUE_CAPACITY,
 		     (size_t)(MP4_RECORD_QUEUE_MAX_BYTES / (1024ULL * 1024ULL)));
@@ -677,6 +682,8 @@ static bool mp4_output_start(void *data)
 	out->record_queue_bytes = 0;
 	out->record_queue_in_flight_count = 0;
 	out->record_queue_in_flight_bytes = 0;
+	out->record_mux_pending_count = 0;
+	out->record_mux_pending_bytes = 0;
 	out->record_queue_accepting = true;
 	out->record_stop_requested = false;
 	out->record_discard_pending = false;
@@ -827,6 +834,11 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 	mp4_mux_destroy(out->muxer);
 	out->muxer = NULL;
 
+	pthread_mutex_lock(&out->record_queue_mutex);
+	out->record_mux_pending_count = 0;
+	out->record_mux_pending_bytes = 0;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+
 	/* Keep chapter requests at/after the new segment boundary. */
 	if (start_item->has_chapter_tick)
 		mp4_prune_chapters_before(out, start_item->chapter_cts);
@@ -852,6 +864,11 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 		warn("Unable to initialise the next MP4/MOV muxer.");
 		return false;
 	}
+
+	pthread_mutex_lock(&out->record_queue_mutex);
+	out->record_mux_pending_count = 0;
+	out->record_mux_pending_bytes = 0;
+	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	calldata_t cd = {0};
 	signal_handler_t *sh = obs_output_get_signal_handler(out->output);
@@ -881,7 +898,16 @@ static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *
 	pthread_mutex_unlock(&out->mutex);
 
 	out->cur_size += pkt->size;
-	return mp4_mux_submit_packet(out->muxer, pkt);
+	if (!mp4_mux_submit_packet(out->muxer, pkt))
+		return false;
+
+	size_t pending_bytes = mp4_mux_get_pending_packet_bytes(out->muxer);
+	size_t pending_count = mp4_mux_get_pending_packet_count(out->muxer);
+	pthread_mutex_lock(&out->record_queue_mutex);
+	out->record_mux_pending_bytes = pending_bytes;
+	out->record_mux_pending_count = pending_count;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+	return true;
 }
 
 static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_item *item)
@@ -988,6 +1014,11 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		mux_success = mux_success && finalise_success;
 		mp4_mux_destroy(out->muxer);
 		out->muxer = NULL;
+
+		pthread_mutex_lock(&out->record_queue_mutex);
+		out->record_mux_pending_count = 0;
+		out->record_mux_pending_bytes = 0;
+		pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 
 	if (out->enable_bpm) {
