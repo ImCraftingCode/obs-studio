@@ -37,6 +37,8 @@
  * Standard identifier is included if not referring to ISO/IEC 14496-12.
  */
 
+static inline void track_insert_packet(struct mp4_track *track, struct encoder_packet *pkt);
+
 #define do_log(level, format, ...)                                                          \
 	blog(level, "[%s muxer: '%s'] " format, mux->flavor == FLAVOR_MOV ? "mov" : "mp4", \
 	     obs_output_get_name(mux->output), ##__VA_ARGS__)
@@ -2611,6 +2613,12 @@ static void write_packets(struct mp4_mux *mux, struct mp4_track *track)
 		struct encoder_packet pkt;
 		deque_pop_front(&track->packets, &pkt, sizeof(struct encoder_packet));
 		s_write(s, pkt.data, pkt.size);
+		if (pkt.size <= track->pending_packet_bytes)
+			track->pending_packet_bytes -= pkt.size;
+		else
+			track->pending_packet_bytes = 0;
+		if (track->pending_packet_count)
+			track->pending_packet_count--;
 		obs_encoder_packet_release(&pkt);
 	}
 
@@ -2665,7 +2673,7 @@ static void mp4_flush_fragment(struct mp4_mux *mux)
 		uint64_t duration = get_longest_track_duration(mux);
 		struct encoder_packet pkt;
 		mp4_create_chapter_pkt(&pkt, (int64_t)duration * 1000, "Dummy");
-		deque_push_back(&mux->chapter_track->packets, &pkt, sizeof(struct encoder_packet));
+		track_insert_packet(mux->chapter_track, &pkt);
 
 		process_packets(mux, mux->chapter_track, &mdat_size);
 	}
@@ -2717,6 +2725,12 @@ static inline void track_insert_packet(struct mp4_track *track, struct encoder_p
 	if (pts_usec > track->last_pts_usec)
 		track->last_pts_usec = pts_usec;
 
+	if (pkt->size <= SIZE_MAX - track->pending_packet_bytes)
+		track->pending_packet_bytes += pkt->size;
+	else
+		track->pending_packet_bytes = SIZE_MAX;
+	if (track->pending_packet_count < SIZE_MAX)
+		track->pending_packet_count++;
 	deque_push_back(&track->packets, pkt, sizeof(struct encoder_packet));
 }
 
@@ -2833,6 +2847,8 @@ static inline void free_track(struct mp4_track *track)
 	obs_encoder_release(track->encoder);
 
 	free_packets(&track->packets);
+	track->pending_packet_bytes = 0;
+	track->pending_packet_count = 0;
 	deque_free(&track->packets);
 
 	da_free(track->sample_sizes);
@@ -2962,6 +2978,50 @@ bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name
 	track_insert_packet(mux->chapter_track, &pkt);
 
 	return true;
+}
+
+size_t mp4_mux_get_pending_packet_bytes(const struct mp4_mux *mux)
+{
+	if (!mux)
+		return 0;
+
+	size_t total = 0;
+	for (size_t i = 0; i < mux->tracks.num; i++) {
+		size_t value = mux->tracks.array[i].pending_packet_bytes;
+		if (value > SIZE_MAX - total)
+			return SIZE_MAX;
+		total += value;
+	}
+
+	if (mux->chapter_track) {
+		size_t value = mux->chapter_track->pending_packet_bytes;
+		if (value > SIZE_MAX - total)
+			return SIZE_MAX;
+		total += value;
+	}
+	return total;
+}
+
+size_t mp4_mux_get_pending_packet_count(const struct mp4_mux *mux)
+{
+	if (!mux)
+		return 0;
+
+	size_t total = 0;
+	for (size_t i = 0; i < mux->tracks.num; i++) {
+		size_t value = mux->tracks.array[i].pending_packet_count;
+		if (value > SIZE_MAX - total)
+			return SIZE_MAX;
+		total += value;
+	}
+
+	if (mux->chapter_track) {
+		size_t value = mux->chapter_track->pending_packet_count;
+		if (value > SIZE_MAX - total)
+			return SIZE_MAX;
+		total += value;
+	}
+	return total;
 }
 
 bool mp4_mux_finalise(struct mp4_mux *mux)
