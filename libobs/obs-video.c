@@ -471,13 +471,19 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		 * retry on a later video frame. */
 		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
 		if (sync_result != 0) {
-			if (!tf.sync_error_logged) {
-				blog(LOG_WARNING,
-				    "Failed to acquire shared encoder texture (error %d); skipping this frame and retrying later.",
-				    sync_result);
-				tf.sync_error_logged = true;
+			if (sync_result == WAIT_TIMEOUT) {
+				if (!tf.sync_error_logged) {
+					blog(LOG_WARNING,
+					     "Timed out acquiring shared encoder texture; skipping this frame and retrying later.");
+					tf.sync_error_logged = true;
+				}
+				deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			} else {
+				blog(LOG_ERROR,
+				     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
+				     sync_result);
+				deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 			}
-			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
 			return false;
 		}
 #endif
@@ -517,14 +523,11 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	const uint64_t next_lock_key = tf.lock_key + 1;
 	const int sync_result = gs_texture_release_sync(tf.tex, next_lock_key);
 	if (sync_result != 0) {
-		if (!tf.sync_error_logged) {
-			blog(LOG_WARNING,
-			     "Failed to release shared encoder texture (error %d); skipping this frame and retrying later.",
-			     sync_result);
-			tf.sync_error_logged = true;
-		}
-		tf.released = false;
-		deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+		blog(LOG_ERROR,
+		     "Failed to release shared encoder texture (error %d); retiring the texture.",
+		     sync_result);
+		/* Ownership is uncertain after a failed release. Never recycle it. */
+		deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 		return false;
 	}
 	tf.lock_key = next_lock_key;

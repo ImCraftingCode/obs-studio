@@ -314,5 +314,6 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 
 	free_deque(video->gpu_encoder_queue);
 	free_deque(video->gpu_encoder_avail_queue);
+	free_deque(video->gpu_encoder_retired_queue);
 #undef free_deque
 }
