@@ -2632,7 +2632,7 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 			[this, updateFocusedControl, guardedSpin](double) {
 				updateFocusedControl(guardedSpin.data());
 			});
-		}
+	}
 	for (auto *slider : ui->settingsPages->findChildren<QAbstractSlider *>()) {
 		const QPointer<QWidget> guardedSlider = slider;
 		connect(slider, &QAbstractSlider::valueChanged, this,

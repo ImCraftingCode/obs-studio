@@ -336,10 +336,10 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 		m_co3.Header.BufferSz = sizeof(m_co3);
 		m_co3.WinBRCSize = pParams->nFpsNum / pParams->nFpsDen;
 
-		if (codec == QSV_CODEC_AVC || codec == QSV_CODEC_HEVC) {
-			m_co3.WinBRCMaxAvgKbps = mfxU16(1.3 * pParams->nTargetBitRate);
-		} else if (codec == QSV_CODEC_AV1) {
-			m_co3.WinBRCMaxAvgKbps = mfxU16(1.2 * pParams->nTargetBitRate);
+		if (codec == QSV_CODEC_AVC || codec == QSV_CODEC_HEVC || codec == QSV_CODEC_AV1) {
+			const double max_avg_factor = codec == QSV_CODEC_AV1 ? 1.2 : 1.3;
+			const mfxU32 max_avg_kbps = static_cast<mfxU32>(max_avg_factor * pParams->nTargetBitRate);
+			m_co3.WinBRCMaxAvgKbps = static_cast<mfxU16>(max_avg_kbps > 65535 ? 65535 : max_avg_kbps);
 		}
 		extendedBuffers.push_back((mfxExtBuffer *)&m_co3);
 	}
