@@ -710,9 +710,10 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_bframe_reference_mode_valid(0, NV_ENC_BFRAME_REF_MODE_DISABLED) ||
 	    nvenc_bframe_reference_mode_valid(0, NV_ENC_BFRAME_REF_MODE_EACH) ||
 	    !nvenc_bframe_reference_mode_valid(1, NV_ENC_BFRAME_REF_MODE_EACH) ||
-	    !nvenc_temporal_filter_bframes_valid(false, 4) ||
-	    nvenc_temporal_filter_bframes_valid(false, 3) ||
-	    !nvenc_temporal_filter_bframes_valid(true, 0) ||
+	    !nvenc_temporal_filter_bframes_valid(false, 4, false) ||
+	    nvenc_temporal_filter_bframes_valid(false, 4, true) ||
+	    nvenc_temporal_filter_bframes_valid(false, 3, false) ||
+	    !nvenc_temporal_filter_bframes_valid(true, 0, true) ||
 	    !nvenc_av1_hierarchical_multipass_valid(NV_ENC_MULTI_PASS_DISABLED) ||
 	    nvenc_av1_hierarchical_multipass_valid(NV_ENC_TWO_PASS_QUARTER_RESOLUTION) ||
 	    nvenc_av1_hierarchical_multipass_valid(NV_ENC_TWO_PASS_FULL_RESOLUTION) ||
