@@ -258,7 +258,7 @@ bool d3d11_init_textures(struct nvenc_data *enc);
 void d3d11_free_textures(struct nvenc_data *enc);
 
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-		  struct encoder_packet *packet, bool *received_packet);
+		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 #endif
 
 /** CUDA **/
@@ -278,7 +278,7 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 /** CUDA OpenGL **/
 void cuda_opengl_free(struct nvenc_data *enc);
 bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			struct encoder_packet *packet, bool *received_packet);
+			struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 #endif
 
 /* ------------------------------------------------------------------------- */

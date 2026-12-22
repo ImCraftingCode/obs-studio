@@ -171,7 +171,8 @@ static mfxU16 qsv_bitrate_kbps(obs_data_t *settings, const char *new_key, const 
 {
 	int64_t bitrate = legacy_bitrate_kbps(settings, new_key, legacy_key);
 	if (bitrate > 65535) {
-		warn("Requested bitrate of %lld Kbps exceeds the QSV 16-bit limit; clamping to 65535 Kbps",
+		blog(LOG_WARNING,
+		     "[qsv encoder] Requested bitrate of %lld Kbps exceeds the QSV 16-bit limit; clamping to 65535 Kbps",
 		     (long long)bitrate);
 		bitrate = 65535;
 	}

@@ -282,17 +282,20 @@ static bool fake_encode(void *data, struct encoder_frame *frame, struct encoder_
 }
 
 static bool fake_encode_tex2(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
-			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet)
+			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			     bool *texture_returned)
 {
 	UNUSED_PARAMETER(data);
 	UNUSED_PARAMETER(texture);
 	UNUSED_PARAMETER(pts);
-	UNUSED_PARAMETER(lock_key);
-	UNUSED_PARAMETER(next_key);
 	UNUSED_PARAMETER(packet);
-	UNUSED_PARAMETER(received_packet);
 
-	return true;
+	/* Compatibility encoders reroute during create and must never encode here.
+	 * Do not claim ownership of a texture whose keyed mutex was not acquired. */
+	*next_key = lock_key;
+	*received_packet = false;
+	*texture_returned = false;
+	return false;
 }
 
 struct obs_encoder_info compat_h264_nvenc_info = {
