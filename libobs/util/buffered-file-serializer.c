@@ -94,10 +94,9 @@ static void io_set_error(struct io_buffer *io)
 }
 
 /* Must be called with data_mutex held. */
-static struct io_block *io_acquire_block(struct io_buffer *io, bool *allocation_failed)
+static struct io_block *io_acquire_block(struct io_buffer *io)
 {
 	struct io_block *block = io->free_blocks;
-	*allocation_failed = false;
 
 	if (block) {
 		io->free_blocks = block->next;
@@ -106,10 +105,8 @@ static struct io_block *io_acquire_block(struct io_buffer *io, bool *allocation_
 			return NULL;
 
 		block = bmalloc(io->block_allocation_size);
-		if (!block) {
-			*allocation_failed = true;
+		if (!block)
 			return NULL;
-		}
 
 		io->allocated_size += io->block_allocation_size;
 	}
@@ -332,18 +329,13 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 		}
 
 		if (!block) {
-			bool allocation_failed = false;
-			block = io_acquire_block(io, &allocation_failed);
+			block = io_acquire_block(io);
 			if (!block) {
-				if (allocation_failed) {
-					blog(LOG_ERROR, "Unable to allocate a %zu-byte output block for '%s'",
-					     io->block_allocation_size, out->filename.array);
-					pthread_mutex_unlock(&io->data_mutex);
-					io_set_error(io);
-					break;
-				}
-
-				/* No block is available within the configured memory limit. */
+				/*
+				 * Either the memory budget is in use or an allocation failed.
+				 * In both cases, wait for a block already owned by the writer
+				 * to be recycled instead of growing memory or failing recording.
+				 */
 				os_event_reset(io->buffer_space_available_event);
 				pthread_mutex_unlock(&io->data_mutex);
 				os_event_wait(io->buffer_space_available_event);
