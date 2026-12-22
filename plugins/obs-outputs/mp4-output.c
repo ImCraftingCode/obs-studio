@@ -274,6 +274,21 @@ static void parse_custom_options(struct mp4_output *out, const char *opts_str)
 	out->flags = flags;
 }
 
+static const char *storage_profile_name(enum buffered_file_storage_profile profile)
+{
+	switch (profile) {
+	case BUFFERED_FILE_STORAGE_HDD:
+		return "HDD";
+	case BUFFERED_FILE_STORAGE_SATA_SSD:
+		return "SATA SSD";
+	case BUFFERED_FILE_STORAGE_NVME:
+		return "NVMe SSD";
+	case BUFFERED_FILE_STORAGE_BALANCED:
+	default:
+		return "Balanced";
+	}
+}
+
 static void generate_filename(struct mp4_output *out, struct dstr *dst, bool overwrite);
 
 static bool mp4_output_start(void *data)
@@ -312,6 +327,7 @@ static bool mp4_output_start(void *data)
 	if (storage_profile < BUFFERED_FILE_STORAGE_BALANCED || storage_profile > BUFFERED_FILE_STORAGE_NVME)
 		storage_profile = BUFFERED_FILE_STORAGE_BALANCED;
 	out->storage_profile = (enum buffered_file_storage_profile)storage_profile;
+	info("Using %s recording storage profile", storage_profile_name(out->storage_profile));
 
 	obs_data_release(settings);
 
