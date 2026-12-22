@@ -353,7 +353,6 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 	UNUSED_PARAMETER(p);
 
 	const bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
-	const bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
 	bool enabled = obs_data_get_bool(settings, "iterative_encoding");
 
 	if (enabled && lossless) {
@@ -373,28 +372,8 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 	if (p)
 		obs_property_set_enabled(p, enabled);
 
-	static const char *const constrained_properties[] = {
-		"bf",
-		"bframe_ref_mode",
-		"multipass",
-	};
-
-	for (size_t i = 0; i < sizeof(constrained_properties) / sizeof(constrained_properties[0]); i++) {
-		p = obs_properties_get(ppts, constrained_properties[i]);
-		if (p)
-			obs_property_set_enabled(p, !uhq && !lossless);
-	}
-
-#ifdef NVENC_12_1_OR_LATER
-	/* Split encoding cannot be used with iterative state-freeze submissions.
-	 * Persist Disabled so old profiles containing Auto/Forced do not request
-	 * driver-selected split encoding when iterative search is enabled. */
-	if (enabled)
-		obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
-	p = obs_properties_get(ppts, "split_encode");
-	if (p)
-		obs_property_set_enabled(p, !uhq && !lossless && !enabled);
-#endif
+/* Per-device compatibility is applied once by apply_device_caps_to_properties()
+ * after this callback. It owns B-frame, reference, multipass and split rules. */
 
 	aq_mode_modified(ppts, NULL, settings);
 	lookahead_modified(ppts, NULL, settings);
