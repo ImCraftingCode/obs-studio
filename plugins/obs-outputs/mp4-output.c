@@ -759,10 +759,6 @@ static bool mp4_output_start(void *data)
 	out->muxer = mp4_mux_create(out->output, &out->serializer, out->flags, out->muxer_flavor);
 	if (!out->muxer) {
 		(void)buffered_file_serializer_finish(&out->serializer);
-		if (out->enable_bpm) {
-			obs_output_remove_packet_callback(out->output, bpm_inject, NULL);
-			bpm_destroy(out->output);
-		}
 		warn("Unable to initialise the MP4/MOV muxer.");
 		return false;
 	}
@@ -794,10 +790,6 @@ static bool mp4_output_start(void *data)
 		mp4_mux_destroy(out->muxer);
 		out->muxer = NULL;
 		(void)buffered_file_serializer_finish(&out->serializer);
-		if (out->enable_bpm) {
-			obs_output_remove_packet_callback(out->output, bpm_inject, NULL);
-			bpm_destroy(out->output);
-		}
 		warn("Unable to start the recording worker: %d", thread_ret);
 		return false;
 	}
