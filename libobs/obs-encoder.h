@@ -120,6 +120,10 @@ struct encoder_packet {
 	/* System DTS in microseconds */
 	int64_t sys_dts_usec;
 
+	/* Original video composition timestamp from the video clock, in nanoseconds. */
+	uint64_t frame_cts_ns;
+	bool frame_cts_valid;
+
 	/**
 	 * Packet priority
 	 *
