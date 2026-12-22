@@ -2265,6 +2265,47 @@ void OBSBasicSettings::LoadOutputSettings()
 	}
 
 	loading = false;
+	UpdateOutputGuidance();
+}
+
+void OBSBasicSettings::UpdateOutputGuidance()
+{
+	const bool simple = ui->outputMode->currentIndex() == 0;
+	ui->outputModeGuidance->setText(QTStr(simple ? "Basic.Settings.Output.Mode.Simple.Description"
+								       : "Basic.Settings.Output.Mode.Adv.Description"));
+	ui->outputActivityNotice->setVisible(obs_video_active());
+
+	if (simple) {
+		const QString quality = ui->simpleOutRecQuality->currentData().toString();
+		const QString encoder = ui->simpleOutRecEncoder->currentText();
+		QString guidance;
+		if (quality == "Stream") {
+			guidance = QTStr("Basic.Settings.Output.Simple.RecordingGuidance.Stream");
+		} else if (quality == "Small") {
+			guidance = QTStr("Basic.Settings.Output.Simple.RecordingGuidance.Small").arg(encoder);
+		} else if (quality == "Lossless") {
+			guidance = QTStr("Basic.Settings.Output.Simple.RecordingGuidance.Lossless");
+		} else {
+			guidance = QTStr("Basic.Settings.Output.Simple.RecordingGuidance.HQ").arg(encoder);
+		}
+		ui->simpleRecordingGuidance->setText(guidance);
+		return;
+	}
+
+	if (ui->advOutRecType->currentIndex() == 1) {
+		ui->advancedRecordingGuidance->setText(
+			QTStr("Basic.Settings.Output.Adv.RecordingGuidance.FFmpeg"));
+	} else if (ui->advOutRecEncoder->currentIndex() == 0) {
+		ui->advancedRecordingGuidance->setText(
+			QTStr("Basic.Settings.Output.Adv.RecordingGuidance.StreamEncoder"));
+	} else if (ui->advOutRecEncoder->currentIndex() < 0) {
+		ui->advancedRecordingGuidance->setText(
+			QTStr("Basic.Settings.Output.Adv.RecordingGuidance.SelectEncoder"));
+	} else {
+		ui->advancedRecordingGuidance->setText(
+			QTStr("Basic.Settings.Output.Adv.RecordingGuidance.Encoder")
+				.arg(ui->advOutRecEncoder->currentText()));
+	}
 }
 
 void OBSBasicSettings::SetAdvOutputFFmpegEnablement(FFmpegCodecType encoderType, bool enabled, bool enableEncoder)
@@ -4309,6 +4350,7 @@ void OBSBasicSettings::OutputsChanged()
 		EnableApplyButton(true);
 
 		UpdateMultitrackVideo();
+		UpdateOutputGuidance();
 	}
 }
 
