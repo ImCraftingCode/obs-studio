@@ -11,12 +11,12 @@
 
 ## Shared OBS Output settings UI scope
 
-- The current branch also carries a presentation and usability pass for `Settings > Output`, focused on the Simple and Advanced recording experiences. This is part of the same branch/PR and sits on top of the current NVENC iterative-encoding changes; it is not a separate branch or PR.
-- The shared frontend work applies to every available recording encoder backend. Simple Output now separates Streaming and Recording into tabs; Recording contains its quality, path, format, audio-track and Replay Buffer controls. Existing settings widget names and configuration keys are preserved.
-- Advanced Recording retains the existing control widgets and configuration bindings. Standard recording mode now presents them in a responsive workspace: a left section rail, scrollable central settings area, and a contextual right inspector. The File and Container, Tracks and Encoders, and Encoder Settings sections are selected independently rather than stacked vertically.
-- Both modes now include contextual descriptions. The recording guidance changes with the selected quality, recording type and encoder; an activity notice appears under the same `obs_video_active()` condition that locks output configuration.
-- The dynamic encoder-properties area includes general guidance. NVENC additionally explains why its B-frame-reference control is unavailable (zero B-frames, no selected-device capability, or UHQ-owned frame structure). This is an initial state-explanation pass, not yet a complete reason catalogue for every disabled property in every backend.
-- The intent is a consistent, readable Output settings experience without pretending NVENC, AMD AMF, Intel QSV, software encoders and Apple encoders expose identical options. Backend-specific encoder properties and compatibility validation remain owned by their respective implementations.
+- The current branch now carries a shared responsive Settings workspace across all nine Settings categories, in addition to the Output-specific work below. This work remains on the same branch/PR and on top of the existing NVENC iterative-encoding changes.
+- The shared Settings shell preserves OBS's existing category list and `QStackedWidget` pages, placing them inside a consistent responsive workspace with a page header, section navigation, central content and contextual inspector. The original settings widgets, object names, callbacks and configuration bindings remain in place.
+- The section rail is generated from the currently visible top-level `QGroupBox` sections in each Settings page. Selecting an item scrolls the existing page to that section. Pages with fewer than two such sections do not waste space on a redundant rail. The right inspector follows the focused control using its tooltip/What's This text when available, and summarizes safe current values for combo boxes, checkboxes and numeric controls; it does not expose line-edit text such as stream keys.
+- The shared layout adapts with the available width: category navigation becomes a selector below 1080 px, section navigation becomes a selector below 760 px, and the inspector collapses below 980 px of workspace width. The Settings dialog opens at a screen-aware size (88% of available screen dimensions, capped at 1500×1000) with screen-clamped minimum dimensions, then persists the user's chosen width and height in the OBS user config.
+- Advanced > Recording > Standard retains its specialised File and Container, Tracks and Encoders, and Encoder Settings navigation, but now feeds the shared right-hand inspector instead of displaying a duplicate nested inspector. Simple Output keeps its Streaming/Recording tabs and participates in the same outer Settings shell.
+- This is a Settings-window redesign, not yet a redesign of the main OBS canvas, docks, scene/source panels or mixer. It standardises the shell without pretending NVENC, AMD AMF, Intel QSV, software encoders and Apple encoders expose identical options. Backend-specific encoder properties and compatibility validation remain owned by their respective implementations.
 
 ## Current repository snapshot
 
@@ -81,6 +81,10 @@
 - [x] Finish lifecycle error-path review for every allocation, map, lock/unlock, restore, lookahead and EOS failure. Candidate submit, restore, and drain paths release slots, unmap recon, free candidate maps and output buffers on failure; destruction drains and clears state slots.
 - [x] Add hardware-free tests for remaining scheduler transitions, packet ownership, output-ring reservation and failure cleanup. Added ring-claim, restore-bound, deferred under/overflow, and overlay ready-output tests.
 - [x] Add the first shared Output-page recording UX pass: Simple Streaming/Recording tabs; mode/encoder/quality guidance; active-output notice; preserve existing settings widgets/configuration paths.
+- [x] Apply one responsive Settings shell to General, Appearance, Stream, Output, Audio, Video, Hotkeys, Accessibility and Advanced, preserving the existing page stack and controls.
+- [x] Add visible top-level section navigation, responsive selectors at narrower widths, a shared contextual inspector and safe value summaries.
+- [x] Increase the first-run Settings dialog size based on available screen dimensions and persist the user's selected width/height in the OBS user config.
+- [ ] Review and improve section-specific and focused-control help text where existing OBS tooltips/What's This content is incomplete; generic fallback copy is intentionally used where no source description exists.
 - [x] Add the first responsive workspace prototype for Advanced > Recording > Standard: resizable section navigation, independently scrollable centre content, section-aware context inspector, compact section selector at narrow widths, and responsive inspector collapse. Existing control widgets are moved rather than recreated; the dialog action area remains in its existing fixed position.
 - [ ] Extend the workspace pattern to Simple mode, Advanced Streaming/Audio/Replay Buffer and Advanced Recording FFmpeg mode.
 - [ ] Improve the inspector from section-level context to focused-control context where property descriptions/tooltips are available.
@@ -96,6 +100,7 @@
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
 
 - The responsive workspace is currently limited to Advanced Recording with the Standard recording type. Simple mode retains its tabbed presentation, and the FFmpeg recording type retains its previous page layout. The right inspector currently summarizes the selected section; focused-control detail is a follow-up.
+- The shared Settings shell and size persistence were added after the previous snapshot. Source-level brace and symbol-presence checks were performed, but Qt `uic`, compilation and runtime validation have not been run for this UI redesign.
 - No local compilation, static analysis, formatter or unit test has run in this session. No PR Actions runs or combined statuses were returned for the current checked PR head. Do not report these as passed.
 - No GPU/gameplay hardware tests have been run; those remain for the repository owner after source work is complete.
 - The updated `OBSBasicSettings.ui` was checked for balanced XML element nesting and balanced `<item>` elements after the Simple tabs and Advanced Recording sections were added. It has not been run through Qt `uic`/Designer or compiled; this is a structural check, not a build result.
