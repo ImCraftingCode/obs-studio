@@ -1009,14 +1009,24 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 						return true;
 					}
 
-					/* Wait for every configured audio track to cross the same boundary. */
-					if (!out->split_audio_seen[packet->track_idx]) {
-						out->split_audio_seen[packet->track_idx] = true;
-						out->split_audio_seen_count++;
-					}
-					push_back_packet(out, item);
-					if (out->split_audio_seen_count < out->split_audio_required_count)
+					/* Keep earlier audio packets while waiting for every configured track. */
+					if (out->split_audio_seen[packet->track_idx]) {
+						push_back_packet(out, item);
 						return true;
+					}
+
+					out->split_audio_seen[packet->track_idx] = true;
+					out->split_audio_seen_count++;
+					if (out->split_audio_seen_count < out->split_audio_required_count) {
+						push_back_packet(out, item);
+						return true;
+					}
+
+					/*
+					 * This is the final track's first packet across the
+					 * boundary. Keep it in the current worker item so it is
+					 * submitted exactly once after the new muxer is opened.
+					 */
 				} else if (packet->type == OBS_ENCODER_VIDEO && packet->track_idx != 0) {
 					push_back_packet(out, item);
 					return true;
