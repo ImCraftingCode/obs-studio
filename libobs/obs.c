@@ -24,6 +24,8 @@
 #include "obs.h"
 #include "obs-internal.h"
 
+static void obs_free_render_textures(struct obs_core_video_mix *video);
+
 struct obs_core *obs = NULL;
 
 static THREAD_LOCAL bool is_ui_thread = false;
@@ -674,12 +676,15 @@ struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi)
 {
 	struct obs_core_video_mix *video = bzalloc(sizeof(struct obs_core_video_mix));
 	if (obs_init_video_mix(ovi, video) != OBS_VIDEO_SUCCESS) {
+		if (video->video) {
+			video_output_close(video->video);
+			video->video = NULL;
+		}
+		obs_free_render_textures(video);
 		if (video->gpu_encoder_lifecycle_mutex_initialized)
 			pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
 		if (video->gpu_encoder_mutex_initialized)
 			pthread_mutex_destroy(&video->gpu_encoder_mutex);
-		if (video->video)
-			video_output_close(video->video);
 		bfree(video);
 		video = NULL;
 	}
@@ -796,7 +801,10 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 #endif
 	}
 
-	gs_texture_destroy(video->render_texture);
+	if (video->render_texture) {
+		gs_texture_destroy(video->render_texture);
+		video->render_texture = NULL;
+	}
 
 	for (size_t c = 0; c < NUM_CHANNELS; c++) {
 		if (video->convert_textures[c]) {
@@ -809,9 +817,11 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 		}
 	}
 
-	gs_texture_destroy(video->output_texture);
+	if (video->output_texture) {
+		gs_texture_destroy(video->output_texture);
+		video->output_texture = NULL;
+	}
 	video->render_texture = NULL;
-	video->output_texture = NULL;
 
 	gs_leave_context();
 }
