@@ -844,6 +844,17 @@ static bool iterative_selection_logic_tests()
 	    nvenc_av1_hierarchical_bframes_valid(32, 31))
 		return false;
 
+	/*
+	 * LOCK_BITSTREAM identifies B picture type but not whether that specific
+	 * picture is referenced. Every enabled mode (EACH, MIDDLE, HIERARCHICAL)
+	 * therefore receives conservative HIGH priority for B pictures.
+	 */
+	if (nvenc_iterative_bframe_mode_may_reference(NV_ENC_BFRAME_REF_MODE_DISABLED) ||
+	    !nvenc_iterative_bframe_mode_may_reference(NV_ENC_BFRAME_REF_MODE_EACH) ||
+	    !nvenc_iterative_bframe_mode_may_reference(NV_ENC_BFRAME_REF_MODE_MIDDLE) ||
+	    !nvenc_iterative_bframe_mode_may_reference(NV_ENC_BFRAME_REF_MODE_HIERARCHICAL))
+		return false;
+
 	/* Documented feature-combination constraints shared by the UI and
 	 * encoder validation. */
 	if (!nvenc_bframe_reference_mode_valid(0, NV_ENC_BFRAME_REF_MODE_DISABLED) ||
