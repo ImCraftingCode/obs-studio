@@ -993,7 +993,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
 	if (bref) {
 		set_property_enabled(props, "bframe_ref_mode",
-				     !uhq && !lossless && effective_bframes > 0);
+				     !uhq && !lossless && effective_bframes > 0 && caps->bref_modes != 0);
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
@@ -1004,6 +1004,29 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) ||
 					   !nvenc_av1_hierarchical_bframes_valid(effective_bframes, caps->bframes));
 #endif
+	}
+
+	/*
+	 * A disabled reference selector is otherwise ambiguous: the reason may be
+	 * zero B-frames, an unsupported hardware capability, or a preset-owned
+	 * reference structure. Keep the explanation adjacent to the control.
+	 */
+	obs_property_t *bref_state = obs_properties_get(props, "bframe_ref_mode_state");
+	if (bref_state) {
+		const char *state_message = NULL;
+		if (!lossless) {
+			if (uhq) {
+				state_message = "BframeRefMode.State.UHQ";
+			} else if (effective_bframes <= 0) {
+				state_message = caps->bframes > 0 ? "BframeRefMode.State.RequiresBFrames"
+									 : "BframeRefMode.State.NoBFrames";
+			} else if (!caps->bref_modes) {
+				state_message = "BframeRefMode.State.Unsupported";
+			}
+		}
+		obs_property_set_visible(bref_state, state_message != NULL);
+		if (state_message)
+			obs_property_set_description(bref_state, obs_module_text(state_message));
 	}
 
 	/* AV1 hierarchical references require single-pass and, when lookahead is
@@ -1382,30 +1405,38 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 
 	/* H.264 supports this, but seems to cause issues with some decoders,
 	 * so restrict it to the custom options field for now. */
-	if (caps->bref_modes && codec != CODEC_H264) {
-		p = obs_properties_add_list(props, "bframe_ref_mode", obs_module_text("BFrameRefMode"),
-					    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	if (codec != CODEC_H264) {
+		if (caps->bref_modes) {
+			p = obs_properties_add_list(props, "bframe_ref_mode", obs_module_text("BFrameRefMode"),
+						    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 
-		obs_property_list_add_int(p, obs_module_text("BframeRefMode.Disabled"),
-					  NV_ENC_BFRAME_REF_MODE_DISABLED);
+			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Disabled"),
+						  NV_ENC_BFRAME_REF_MODE_DISABLED);
 
-		if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH) {
-			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Each"),
-						  NV_ENC_BFRAME_REF_MODE_EACH);
-		}
-		if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE) {
-			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Middle"),
-						  NV_ENC_BFRAME_REF_MODE_MIDDLE);
-		}
+			if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH) {
+				obs_property_list_add_int(p, obs_module_text("BframeRefMode.Each"),
+							  NV_ENC_BFRAME_REF_MODE_EACH);
+			}
+			if (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_MIDDLE) {
+				obs_property_list_add_int(p, obs_module_text("BframeRefMode.Middle"),
+							  NV_ENC_BFRAME_REF_MODE_MIDDLE);
+			}
 #ifdef NVENC_13_1_OR_LATER
-		if (codec == CODEC_AV1 && (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL)) {
-			obs_property_list_add_int(p, obs_module_text("BframeRefMode.Hierarchical"),
-						  NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
-		}
+			if (codec == CODEC_AV1 && (caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL)) {
+				obs_property_list_add_int(p, obs_module_text("BframeRefMode.Hierarchical"),
+							  NV_ENC_BFRAME_REF_MODE_HIERARCHICAL);
+			}
 #endif
-		obs_property_set_long_description(p, obs_module_text("BframeRefMode.ToolTip"));
-		obs_property_set_modified_callback2(p, bframe_ref_mode_modified_device,
-					    (void *)&property_codec_contexts[codec]);
+			obs_property_set_long_description(p, obs_module_text("BframeRefMode.ToolTip"));
+			obs_property_set_modified_callback2(p, bframe_ref_mode_modified_device,
+						    (void *)&property_codec_contexts[codec]);
+		}
+
+		p = obs_properties_add_text(props, "bframe_ref_mode_state", obs_module_text("BframeRefMode.State"),
+				    OBS_TEXT_INFO);
+		obs_property_text_set_info_type(p, OBS_TEXT_INFO_NORMAL);
+		obs_property_text_set_info_word_wrap(p, true);
+		obs_property_set_visible(p, false);
 	}
 
 #ifdef NVENC_12_1_OR_LATER
