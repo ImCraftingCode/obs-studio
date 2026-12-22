@@ -70,7 +70,11 @@ static inline bool nvenc_split_mode_engine_count_valid(int split_mode, int engin
 	case NV_ENC_SPLIT_AUTO_FORCED_MODE:
 	case NV_ENC_SPLIT_TWO_FORCED_MODE:
 	case NV_ENC_SPLIT_THREE_FORCED_MODE:
+#ifdef NVENCAPI_MAJOR_VERSION
+#if NVENCAPI_MAJOR_VERSION >= 13
 	case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+#endif
+#endif
 		return engine_count > 1;
 	default:
 		return false;
