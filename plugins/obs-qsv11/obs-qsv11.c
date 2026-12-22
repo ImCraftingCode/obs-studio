@@ -1261,9 +1261,12 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 }
 
 static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key,
-			       uint64_t *next_key, struct encoder_packet *packet, bool *received_packet)
+			       uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			       bool *texture_returned)
 {
 	struct obs_qsv *obsqsv = data;
+
+	*texture_returned = false;
 
 #ifdef _WIN32
 	if (!tex || tex->handle == GS_INVALID_HANDLE) {
@@ -1292,7 +1295,8 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	if (obs_encoder_has_roi(obsqsv->encoder))
 		obs_qsv_setup_rois(obsqsv);
 
-	ret = qsv_encoder_encode_tex(obsqsv->context, qsvPTS, (void *)tex, lock_key, next_key, &pBS);
+	ret = qsv_encoder_encode_tex(obsqsv->context, qsvPTS, (void *)tex, lock_key, next_key,
+				     texture_returned, &pBS);
 
 	if (ret < 0) {
 		warn("encode failed");

@@ -835,9 +835,10 @@ mfxStatus QSV_Encoder_Internal::Encode(uint64_t ts, uint8_t *pDataY, uint8_t *pD
 }
 
 mfxStatus QSV_Encoder_Internal::Encode_tex(uint64_t ts, void *tex, uint64_t lock_key, uint64_t *next_key,
-					   mfxBitstream **pBS)
+					   bool *texture_returned, mfxBitstream **pBS)
 {
 	mfxStatus sts = MFX_ERR_NONE;
+	*texture_returned = false;
 	*pBS = NULL;
 	int nTaskIdx = GetFreeTaskIndex(m_pTaskPool, m_nTaskPool);
 	int nSurfIdx = GetFreeSurfaceIndex(m_pmfxSurfaces, m_nSurfNum);
@@ -866,7 +867,8 @@ mfxStatus QSV_Encoder_Internal::Encode_tex(uint64_t ts, void *tex, uint64_t lock
 	pSurface->Data.TimeStamp = ts;
 	if (m_bUseTexAlloc) {
 		// mfxU64 isn't consistent with stdint, requiring a cast to be multi-platform.
-		sts = simple_copytex(m_mfxAllocator.pthis, pSurface->Data.MemId, tex, lock_key, (mfxU64 *)next_key);
+		sts = simple_copytex(m_mfxAllocator.pthis, pSurface->Data.MemId, tex, lock_key, (mfxU64 *)next_key,
+				     texture_returned);
 		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 	}
 

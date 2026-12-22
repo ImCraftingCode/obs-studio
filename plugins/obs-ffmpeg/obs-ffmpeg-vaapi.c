@@ -762,10 +762,12 @@ fail:
 }
 
 static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
-			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet)
+			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			     bool *texture_returned)
 {
 	UNUSED_PARAMETER(lock_key);
 	UNUSED_PARAMETER(next_key);
+	*texture_returned = false;
 
 	struct vaapi_encoder *enc = data;
 	struct vaapi_surface surface;
@@ -795,6 +797,7 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
 	gs_flush();
 
 	obs_leave_graphics();
+	*texture_returned = true;
 
 	enc->vframe->pts = pts;
 
