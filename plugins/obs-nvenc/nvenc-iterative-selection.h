@@ -292,9 +292,10 @@ static inline bool nvenc_iterative_candidate_better(const struct nvenc_iterative
 {
 	/* A zero-byte output represents an intentional rate-control skip, not a
 	 * selectable candidate: it cannot satisfy a quality target. */
-	if (!candidate || !candidate->valid || !candidate->bitstream_size)
+	if (!candidate || !candidate->valid || !candidate->bitstream_size ||
+	    !isfinite(candidate->luma_psnr) || !isfinite(target_psnr))
 		return false;
-	if (!current || !current->valid || !current->bitstream_size)
+	if (!current || !current->valid || !current->bitstream_size || !isfinite(current->luma_psnr))
 		return true;
 
 	const bool candidate_meets_target = candidate->luma_psnr >= target_psnr;
@@ -327,7 +328,12 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 						 size_t count, double target_psnr, int32_t qp_min,
 						 int32_t qp_max, int32_t *next_delta)
 {
-	if (!next_delta || qp_min > qp_max)
+	if (!next_delta || (!measurements && count) || qp_min > qp_max || !isfinite(target_psnr))
+		return false;
+
+	/* Codec QP-map ranges are at most 255 steps (AV1: -128..127). */
+	const int64_t qp_span = (int64_t)qp_max - (int64_t)qp_min;
+	if (qp_span > 255)
 		return false;
 
 	bool have_below = false;
@@ -340,6 +346,9 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 	for (size_t i = 0; i < count; i++) {
 		const struct nvenc_iterative_measurement *item = &measurements[i];
 		if (!item->valid || !item->bitstream_size)
+			continue;
+
+		if (!isfinite(item->luma_psnr))
 			continue;
 
 		const double error = fabs(item->luma_psnr - target_psnr);
@@ -393,7 +402,7 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 				return true;
 			}
 		}
-		for (int32_t value = qp_min; value <= qp_max; value++) {
+		for (int64_t value = qp_min; value <= (int64_t)qp_max; value++) {
 			bool used = false;
 			for (size_t i = 0; i < count; i++) {
 				if ((measurements[i].attempted || measurements[i].valid) &&
@@ -455,7 +464,7 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 	 * If the estimate was already sampled or clamped, walk outwards from it
 	 * deterministically and pick the nearest unused legal delta.
 	 */
-	for (int32_t distance = 0; distance <= qp_max - qp_min; distance++) {
+	for (int64_t distance = 0; distance <= qp_span; distance++) {
 		const int64_t candidates[2] = {
 			desired + (int64_t)direction * distance,
 			desired - (int64_t)direction * (distance + 1),
