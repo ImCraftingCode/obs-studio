@@ -202,28 +202,88 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encode
 	return true;
 }
 
+static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, int64_t bitrate, int64_t max_bitrate,
+						 int64_t target_quality)
+{
+	const bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
+	const bool vbr = cqvbr || astrcmpi(enc->props.rate_control, "VBR") == 0;
+	const int64_t max_kbps = (int64_t)(UINT32_MAX / 1000U);
+	const int64_t max_quality = enc->codec == CODEC_AV1 ? 63 : 51;
+
+	if (!cqvbr && (bitrate < 50 || bitrate > max_kbps)) {
+		NV_FAIL(obs_module_text("BitrateInvalid"));
+		return false;
+	}
+	if (vbr && (max_bitrate < 0 || max_bitrate > max_kbps)) {
+		NV_FAIL(obs_module_text("MaxBitrateInvalid"));
+		return false;
+	}
+	if (vbr && !cqvbr && max_bitrate != 0 && max_bitrate < bitrate) {
+		NV_FAIL(obs_module_text("MaxBitrateBelowAverage"));
+		return false;
+	}
+	if (cqvbr && (target_quality < 1 || target_quality > max_quality)) {
+		NV_FAIL(obs_module_text("TargetQualityInvalid"));
+		return false;
+	}
+	return true;
+}
+
+static bool nvenc_validate_rate_control_config(struct nvenc_data *enc)
+{
+	const NV_ENC_RC_PARAMS *rc = &enc->config.rcParams;
+	const bool cqvbr = rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && rc->targetQuality != 0;
+
+	if ((rc->rateControlMode == NV_ENC_PARAMS_RC_CBR ||
+	     (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !cqvbr)) &&
+	    rc->averageBitRate == 0) {
+		NV_FAIL(obs_module_text("BitrateInvalid"));
+		return false;
+	}
+	if (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !cqvbr && rc->maxBitRate != 0 &&
+	    rc->maxBitRate < rc->averageBitRate) {
+		NV_FAIL(obs_module_text("MaxBitrateBelowAverage"));
+		return false;
+	}
+	return true;
+}
+
 static bool nvenc_update(void *data, obs_data_t *settings)
 {
 	struct nvenc_data *enc = data;
 
 	/* Active changes are limited to rate-control bitrate and quality fields. */
 	if (enc->can_change_bitrate) {
-		enc->props.bitrate = obs_data_get_int(settings, "bitrate");
-		enc->props.max_bitrate = obs_data_get_int(settings, "max_bitrate");
+		const int64_t bitrate = obs_data_get_int(settings, "bitrate");
+		const int64_t max_bitrate = obs_data_get_int(settings, "max_bitrate");
+		const int64_t target_quality = obs_data_get_int(settings, "target_quality");
+		const bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
+		const bool vbr = enc->config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR;
 
-		bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
-		bool vbr = (enc->config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR);
+		if (!nvenc_validate_rate_control_settings(enc, bitrate, max_bitrate, target_quality))
+			return false;
 
-		if (cqvbr) {
-			enc->config.rcParams.targetQuality = (uint8_t)obs_data_get_int(settings, "target_quality");
-			enc->config.rcParams.averageBitRate = 0;
-		} else {
-			enc->config.rcParams.targetQuality = 0;
-			enc->config.rcParams.averageBitRate = (uint32_t)enc->props.bitrate * 1000;
+		const struct nvenc_properties old_props = enc->props;
+		const NV_ENC_CONFIG old_config = enc->config;
+		enc->props.bitrate = bitrate;
+		enc->props.max_bitrate = max_bitrate;
+		enc->props.target_quality = target_quality;
+
+		const uint32_t bitrate_bps = cqvbr ? 0U : (uint32_t)bitrate * 1000U;
+		const uint32_t max_bitrate_bps = vbr && max_bitrate > 0 ? (uint32_t)max_bitrate * 1000U : 0U;
+		enc->config.rcParams.targetQuality = cqvbr ? (uint8_t)target_quality : 0;
+		enc->config.rcParams.targetQualityLSB = 0;
+		enc->config.rcParams.averageBitRate = bitrate_bps;
+		enc->config.rcParams.maxBitRate = max_bitrate_bps;
+		enc->config.rcParams.vbvBufferSize = cqvbr ? 0U : bitrate_bps;
+		enc->config.rcParams.vbvInitialDelay = 0;
+
+		/* Preserve advanced custom NVENC rate-control overrides on live updates. */
+		if (!apply_user_args(enc) || !nvenc_validate_rate_control_config(enc)) {
+			enc->props = old_props;
+			enc->config = old_config;
+			return false;
 		}
-
-		enc->config.rcParams.maxBitRate = vbr ? (uint32_t)enc->props.max_bitrate * 1000
-						      : (uint32_t)enc->props.bitrate * 1000;
 
 		if (enc->iterative_enabled) {
 			/*
@@ -233,10 +293,11 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 			 */
 			enc->iterative_reconfigure_pending = true;
 		} else if (!nvenc_apply_reconfigure(enc, false)) {
+			enc->props = old_props;
+			enc->config = old_config;
 			return false;
 		}
 	}
-
 	return true;
 }
 
@@ -398,14 +459,23 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
 
-	int bitrate = (int)enc->props.bitrate;
-	int max_bitrate = (int)enc->props.max_bitrate;
+	uint32_t bitrate = 0;
+	uint32_t max_bitrate = 0;
 	int rc_lookahead = 0;
 
 	bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
 	bool vbr = cqvbr || astrcmpi(enc->props.rate_control, "VBR") == 0;
 	bool lossless = strcmp(enc->props.rate_control, "lossless") == 0;
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
+
+	if (!cqp && !lossless &&
+	    !nvenc_validate_rate_control_settings(enc, enc->props.bitrate, enc->props.max_bitrate,
+						   enc->props.target_quality))
+		return false;
+	if (!cqp && !lossless) {
+		bitrate = (uint32_t)enc->props.bitrate;
+		max_bitrate = vbr ? (uint32_t)enc->props.max_bitrate : 0U;
+	}
 
 	if (enc->iterative_enabled) {
 		const int64_t maximum_iterations = enc->codec == CODEC_AV1 ? 32 : 16;
@@ -698,9 +768,10 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->can_change_bitrate = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
 
 	config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-	config->rcParams.averageBitRate = bitrate * 1000;
-	config->rcParams.maxBitRate = vbr ? max_bitrate * 1000 : bitrate * 1000;
-	config->rcParams.vbvBufferSize = bitrate * 1000;
+	config->rcParams.averageBitRate = bitrate * 1000U;
+	config->rcParams.maxBitRate = vbr && max_bitrate > 0 ? max_bitrate * 1000U : 0U;
+	config->rcParams.vbvBufferSize = bitrate * 1000U;
+	config->rcParams.vbvInitialDelay = 0;
 
 	if (cqp || lossless) {
 		int cqp_val = enc->codec == CODEC_AV1 ? (int)enc->props.cqp * 4 : (int)enc->props.cqp;
@@ -720,6 +791,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.targetQuality = (uint8_t)enc->props.target_quality;
 		config->rcParams.averageBitRate = 0;
 		config->rcParams.vbvBufferSize = 0;
+		config->rcParams.vbvInitialDelay = 0;
 	}
 
 	const int supported_rate_control_modes = nv_get_cap(enc, NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES);
@@ -769,9 +841,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\trate_control: %s\n", enc->props.rate_control);
 
 	if (bitrate && !cqvbr)
-		dstr_catf(&log, "\tbitrate:      %d\n", bitrate);
-	if (vbr)
-		dstr_catf(&log, "\tmax_bitrate:  %d\n", max_bitrate);
+		dstr_catf(&log, "\tbitrate:      %u Kbps\n", bitrate);
+	if (vbr) {
+		if (max_bitrate)
+			dstr_catf(&log, "\tmax_bitrate:  %u Kbps\n", max_bitrate);
+		else
+			dstr_cat(&log, "\tmax_bitrate:  automatic (NVENC default)\n");
+	}
 	if (cqp)
 		dstr_catf(&log, "\tcqp:          %ld\n", enc->props.cqp);
 	if (cqvbr) {
@@ -1070,6 +1146,8 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!nvenc_validate_rate_control_config(enc))
+		return false;
 	if (!validate_codec_options(enc))
 		return false;
 
@@ -1201,6 +1279,8 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!nvenc_validate_rate_control_config(enc))
+		return false;
 	if (!validate_codec_options(enc))
 		return false;
 
@@ -1309,6 +1389,8 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("Opts.Invalid"));
 		return false;
 	}
+	if (!nvenc_validate_rate_control_config(enc))
+		return false;
 	if (!validate_codec_options(enc))
 		return false;
 

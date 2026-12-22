@@ -234,7 +234,7 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 		caps = get_encoder_caps(codec);
 
 	obs_data_set_default_int(settings, "bitrate", 10000);
-	obs_data_set_default_int(settings, "max_bitrate", 10000);
+	obs_data_set_default_int(settings, "max_bitrate", 0);
 	obs_data_set_default_int(settings, "target_quality", 20);
 	obs_data_set_default_int(settings, "keyint_sec", 2);
 	obs_data_set_default_int(settings, "cqp", 20);
