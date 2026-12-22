@@ -126,7 +126,10 @@ struct mp4_output {
 	/* File splitting state is owned by the recording worker. */
 	bool split_file_enabled;
 	bool split_file_ready;
-	bool split_has_audio;
+	bool split_audio_required[MAX_OUTPUT_AUDIO_ENCODERS];
+	bool split_audio_seen[MAX_OUTPUT_AUDIO_ENCODERS];
+	size_t split_audio_required_count;
+	size_t split_audio_seen_count;
 	volatile bool manual_split;
 
 	size_t cur_size;
@@ -651,11 +654,14 @@ static bool mp4_output_start(void *data)
 	out->start_cts_ns = 0;
 	out->start_cts_valid = false;
 	out->split_file_ready = false;
-	out->split_has_audio = false;
+	memset(out->split_audio_required, 0, sizeof(out->split_audio_required));
+	memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
+	out->split_audio_required_count = 0;
+	out->split_audio_seen_count = 0;
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		if (obs_output_get_audio_encoder(out->output, i)) {
-			out->split_has_audio = true;
-			break;
+			out->split_audio_required[i] = true;
+			out->split_audio_required_count++;
 		}
 	}
 	os_atomic_set_bool(&out->manual_split, false);
@@ -973,12 +979,23 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 			int64_t first_pts_usec = packet_pts_usec(&first_item->packet);
 
 			if (pts_usec >= first_pts_usec) {
-				if (out->split_has_audio && packet->type != OBS_ENCODER_AUDIO) {
+				if (out->split_audio_required_count) {
+					if (packet->type != OBS_ENCODER_AUDIO ||
+					    packet->track_idx >= MAX_OUTPUT_AUDIO_ENCODERS ||
+					    !out->split_audio_required[packet->track_idx]) {
+						push_back_packet(out, item);
+						return true;
+					}
+
+					/* Wait for every configured audio track to cross the same boundary. */
+					if (!out->split_audio_seen[packet->track_idx]) {
+						out->split_audio_seen[packet->track_idx] = true;
+						out->split_audio_seen_count++;
+					}
 					push_back_packet(out, item);
-					return true;
-				}
-				if (!out->split_has_audio && packet->type == OBS_ENCODER_VIDEO &&
-				    packet->track_idx != 0) {
+					if (out->split_audio_seen_count < out->split_audio_required_count)
+						return true;
+				} else if (packet->type == OBS_ENCODER_VIDEO && packet->track_idx != 0) {
 					push_back_packet(out, item);
 					return true;
 				}
@@ -1007,6 +1024,8 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 
 		da_free(out->split_buffer);
 		out->split_file_ready = false;
+		memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
+		out->split_audio_seen_count = 0;
 		os_atomic_set_bool(&out->manual_split, false);
 		if (!success)
 			return false;
@@ -1045,6 +1064,8 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		mp4_record_item_release(out, &out->split_buffer.array[i]);
 	da_free(out->split_buffer);
 	out->split_file_ready = false;
+	memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
+	out->split_audio_seen_count = 0;
 
 	if (out->muxer) {
 		bool finalise_success = mp4_mux_finalise(out->muxer);
