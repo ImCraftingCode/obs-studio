@@ -42,21 +42,29 @@
 #include <properties-view.hpp>
 #include <qt-wrappers.hpp>
 
+#include <QAbstractButton>
 #include <QAbstractItemView>
+#include <QAbstractSlider>
+#include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCompleter>
 #include <QFont>
 #include <QFrame>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLayout>
 #include <QListWidget>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScreen>
+#include <QSpinBox>
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <sstream>
@@ -364,6 +372,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	ui->setupUi(this);
 	InitializeOutputRecordingWorkspace();
+	InitializeSettingsWorkspace();
 
 	main->EnableOutputs(false);
 
@@ -955,6 +964,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 void OBSBasicSettings::resizeEvent(QResizeEvent *event)
 {
 	QDialog::resizeEvent(event);
+	UpdateSettingsWorkspaceLayout();
 	UpdateOutputRecordingWorkspaceLayout();
 }
 
@@ -2334,6 +2344,449 @@ void OBSBasicSettings::UpdateOutputGuidance()
 	}
 }
 
+void OBSBasicSettings::InitializeSettingsWorkspace()
+{
+	auto *rootLayout = ui->horizontalLayout;
+	if (!rootLayout || !ui->settingsPages || !ui->listWidget)
+		return;
+
+	rootLayout->removeWidget(ui->settingsPages);
+	ui->listWidget->setFrameShape(QFrame::NoFrame);
+	ui->listWidget->setMinimumWidth(150);
+	ui->listWidget->setMaximumWidth(180);
+	ui->listWidget->setSpacing(3);
+	ui->listWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+
+	auto *workspace = new QWidget(this);
+	workspace->setObjectName(QStringLiteral("settingsWorkspace"));
+	workspace->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	auto *workspaceLayout = new QVBoxLayout(workspace);
+	workspaceLayout->setContentsMargins(8, 0, 0, 0);
+	workspaceLayout->setSpacing(8);
+
+	auto *header = new QWidget(workspace);
+	header->setObjectName(QStringLiteral("settingsWorkspaceHeader"));
+	auto *headerLayout = new QHBoxLayout(header);
+	headerLayout->setContentsMargins(4, 2, 8, 2);
+	headerLayout->setSpacing(10);
+
+	auto *pageSelector = new QComboBox(header);
+	pageSelector->setObjectName(QStringLiteral("settingsWorkspacePageSelector"));
+	for (int i = 0; i < ui->listWidget->count(); ++i)
+		pageSelector->addItem(ui->listWidget->item(i)->text());
+	pageSelector->setCurrentIndex(ui->listWidget->currentRow());
+	pageSelector->setMinimumWidth(150);
+	pageSelector->setMaximumWidth(190);
+	pageSelector->setVisible(false);
+	headerLayout->addWidget(pageSelector);
+
+	auto *sectionSelector = new QComboBox(header);
+	sectionSelector->setObjectName(QStringLiteral("settingsWorkspaceSectionSelector"));
+	sectionSelector->setMinimumWidth(130);
+	sectionSelector->setMaximumWidth(190);
+	sectionSelector->setVisible(false);
+	headerLayout->addWidget(sectionSelector);
+
+	auto *heading = new QWidget(header);
+	auto *headingLayout = new QVBoxLayout(heading);
+	headingLayout->setContentsMargins(0, 0, 0, 0);
+	headingLayout->setSpacing(1);
+
+	auto *pageTitle = new QLabel(heading);
+	pageTitle->setObjectName(QStringLiteral("settingsWorkspacePageTitle"));
+	QFont headingFont = pageTitle->font();
+	headingFont.setBold(true);
+	pageTitle->setFont(headingFont);
+	headingLayout->addWidget(pageTitle);
+
+	auto *pageDescription = new QLabel(heading);
+	pageDescription->setObjectName(QStringLiteral("settingsWorkspacePageDescription"));
+	pageDescription->setWordWrap(true);
+	pageDescription->setProperty("class", "text-muted");
+	headingLayout->addWidget(pageDescription);
+
+	headerLayout->addWidget(heading, 1);
+	workspaceLayout->addWidget(header);
+
+	auto *splitter = new QSplitter(Qt::Horizontal, workspace);
+	splitter->setObjectName(QStringLiteral("settingsWorkspaceSplitter"));
+	splitter->setHandleWidth(1);
+	splitter->setChildrenCollapsible(false);
+	splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+	auto *sectionPanel = new QWidget(splitter);
+	sectionPanel->setObjectName(QStringLiteral("settingsWorkspaceSectionPanel"));
+	sectionPanel->setMinimumWidth(132);
+	sectionPanel->setMaximumWidth(185);
+	auto *sectionLayout = new QVBoxLayout(sectionPanel);
+	sectionLayout->setContentsMargins(4, 8, 8, 8);
+	sectionLayout->setSpacing(6);
+
+	auto *sectionLabel = new QLabel(QTStr("Basic.Settings.Workspace.Sections"), sectionPanel);
+	sectionLabel->setObjectName(QStringLiteral("settingsWorkspaceSectionLabel"));
+	sectionLabel->setProperty("class", "text-muted");
+	sectionLayout->addWidget(sectionLabel);
+
+	auto *sectionList = new QListWidget(sectionPanel);
+	sectionList->setObjectName(QStringLiteral("settingsWorkspaceSectionList"));
+	sectionList->setFrameShape(QFrame::NoFrame);
+	sectionList->setSelectionMode(QAbstractItemView::SingleSelection);
+	sectionList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	sectionList->setSpacing(2);
+	sectionLayout->addWidget(sectionList, 1);
+
+	auto *center = new QWidget(splitter);
+	center->setObjectName(QStringLiteral("settingsWorkspaceCenter"));
+	center->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	auto *centerLayout = new QVBoxLayout(center);
+	centerLayout->setContentsMargins(0, 0, 0, 0);
+	centerLayout->setSpacing(0);
+	ui->settingsPages->setParent(center);
+	ui->settingsPages->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	centerLayout->addWidget(ui->settingsPages, 1);
+
+	auto *inspector = new QFrame(splitter);
+	inspector->setObjectName(QStringLiteral("settingsWorkspaceInspector"));
+	inspector->setFrameShape(QFrame::NoFrame);
+	inspector->setMinimumWidth(170);
+	inspector->setMaximumWidth(245);
+	auto *inspectorLayout = new QVBoxLayout(inspector);
+	inspectorLayout->setContentsMargins(14, 10, 8, 10);
+	inspectorLayout->setSpacing(8);
+
+	auto *inspectorKicker = new QLabel(QTStr("Basic.Settings.Workspace.Inspector"), inspector);
+	inspectorKicker->setObjectName(QStringLiteral("settingsWorkspaceInspectorKicker"));
+	inspectorKicker->setProperty("class", "text-muted");
+	inspectorLayout->addWidget(inspectorKicker);
+
+	auto *inspectorTitle = new QLabel(inspector);
+	inspectorTitle->setObjectName(QStringLiteral("settingsWorkspaceInspectorTitle"));
+	QFont inspectorTitleFont = inspectorTitle->font();
+	inspectorTitleFont.setBold(true);
+	inspectorTitle->setFont(inspectorTitleFont);
+	inspectorTitle->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorTitle);
+
+	auto *separator = new QFrame(inspector);
+	separator->setFrameShape(QFrame::HLine);
+	separator->setFrameShadow(QFrame::Plain);
+	inspectorLayout->addWidget(separator);
+
+	auto *inspectorDescription = new QLabel(inspector);
+	inspectorDescription->setObjectName(QStringLiteral("settingsWorkspaceInspectorDescription"));
+	inspectorDescription->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorDescription);
+
+	auto *summaryLabel = new QLabel(QTStr("Basic.Settings.Workspace.CurrentSettings"), inspector);
+	summaryLabel->setObjectName(QStringLiteral("settingsWorkspaceInspectorSummaryLabel"));
+	summaryLabel->setProperty("class", "text-muted");
+	inspectorLayout->addWidget(summaryLabel);
+
+	auto *inspectorSummary = new QLabel(inspector);
+	inspectorSummary->setObjectName(QStringLiteral("settingsWorkspaceInspectorSummary"));
+	inspectorSummary->setWordWrap(true);
+	inspectorSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	inspectorLayout->addWidget(inspectorSummary);
+	inspectorLayout->addStretch(1);
+
+	settingsWorkspaceSplitter = splitter;
+	settingsWorkspaceSectionPanel = sectionPanel;
+	settingsWorkspaceSectionList = sectionList;
+	settingsWorkspaceSectionSelector = sectionSelector;
+	settingsWorkspacePageSelector = pageSelector;
+	settingsWorkspaceInspector = inspector;
+	settingsWorkspacePageTitle = pageTitle;
+	settingsWorkspacePageDescription = pageDescription;
+	settingsWorkspaceInspectorTitle = inspectorTitle;
+	settingsWorkspaceInspectorDescription = inspectorDescription;
+	settingsWorkspaceInspectorSummary = inspectorSummary;
+
+	splitter->addWidget(sectionPanel);
+	splitter->addWidget(center);
+	splitter->addWidget(inspector);
+	splitter->setStretchFactor(0, 0);
+	splitter->setStretchFactor(1, 1);
+	splitter->setStretchFactor(2, 0);
+	splitter->setCollapsible(0, true);
+	splitter->setCollapsible(1, false);
+	splitter->setCollapsible(2, true);
+	workspaceLayout->addWidget(splitter, 1);
+	rootLayout->addWidget(workspace, 1);
+
+	connect(pageSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int row) {
+		if (ui->listWidget && row >= 0)
+			ui->listWidget->setCurrentRow(row);
+	});
+	connect(ui->listWidget, &QListWidget::currentRowChanged, this, [this](int row) {
+		if (settingsWorkspacePageSelector && settingsWorkspacePageSelector->currentIndex() != row)
+			settingsWorkspacePageSelector->setCurrentIndex(row);
+	});
+	connect(sectionList, &QListWidget::currentRowChanged, this,
+		&OBSBasicSettings::NavigateToSettingsSection);
+	connect(sectionSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int row) {
+		if (settingsWorkspaceSectionList && row >= 0)
+			settingsWorkspaceSectionList->setCurrentRow(row);
+	});
+	connect(ui->settingsPages, &QStackedWidget::currentChanged, this, [this](int) {
+		UpdateSettingsWorkspacePage();
+	});
+
+	for (auto *tabs : ui->settingsPages->findChildren<QTabWidget *>()) {
+		connect(tabs, &QTabWidget::currentChanged, this, [this](int) {
+			QTimer::singleShot(0, this, &OBSBasicSettings::UpdateSettingsWorkspacePage);
+		});
+	}
+	for (auto *stacked : ui->settingsPages->findChildren<QStackedWidget *>()) {
+		connect(stacked, &QStackedWidget::currentChanged, this, [this](int) {
+			QTimer::singleShot(0, this, &OBSBasicSettings::UpdateSettingsWorkspacePage);
+		});
+	}
+	connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *focused) {
+		if (focused && ui->settingsPages->currentWidget() &&
+		    ui->settingsPages->currentWidget()->isAncestorOf(focused)) {
+			UpdateSettingsWorkspaceInspector(focused);
+		}
+	});
+
+	UpdateSettingsWorkspacePage();
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspaceLayout()
+{
+	if (!settingsWorkspaceSplitter || settingsWorkspaceSplitter->width() <= 0)
+		return;
+
+	const int workspaceWidth = settingsWorkspaceSplitter->width();
+	const bool compactCategoryNavigation = width() < 1080;
+	const bool outputOwnNavigation = ui->settingsPages->currentIndex() == OUTPUT &&
+					 outputRecordingSplitter && outputRecordingSplitter->isVisible();
+	const bool hasSections = settingsWorkspaceSections.size() > 1 && !outputOwnNavigation;
+	const bool showSectionRail = hasSections && workspaceWidth >= 760;
+	const bool showInspector = workspaceWidth >= 980;
+
+	ui->listWidget->setVisible(!compactCategoryNavigation);
+	if (settingsWorkspacePageSelector)
+		settingsWorkspacePageSelector->setVisible(compactCategoryNavigation);
+
+	if (settingsWorkspaceSectionPanel)
+		settingsWorkspaceSectionPanel->setVisible(showSectionRail);
+	if (settingsWorkspaceSectionList)
+		settingsWorkspaceSectionList->setVisible(showSectionRail);
+	if (settingsWorkspaceSectionSelector)
+		settingsWorkspaceSectionSelector->setVisible(hasSections && !showSectionRail);
+
+	if (settingsWorkspaceInspector)
+		settingsWorkspaceInspector->setVisible(showInspector);
+
+	const int sectionWidth = showSectionRail ? qBound(138, workspaceWidth / 8, 170) : 0;
+	const int inspectorWidth = showInspector ? qBound(185, workspaceWidth / 5, 225) : 0;
+	const int centerWidth = qMax(300, workspaceWidth - sectionWidth - inspectorWidth -
+						     settingsWorkspaceSplitter->handleWidth() * 2);
+	settingsWorkspaceSplitter->setSizes({sectionWidth, centerWidth, inspectorWidth});
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspacePage()
+{
+	if (!settingsWorkspacePageTitle || !settingsWorkspacePageDescription)
+		return;
+
+	const int pageIndex = ui->settingsPages->currentIndex();
+	if (pageIndex >= 0 && pageIndex < ui->listWidget->count()) {
+		settingsWorkspacePageTitle->setText(ui->listWidget->item(pageIndex)->text());
+		static const char *descriptions[] = {
+			"Basic.Settings.Workspace.Page.General",
+			"Basic.Settings.Workspace.Page.Appearance",
+			"Basic.Settings.Workspace.Page.Stream",
+			"Basic.Settings.Workspace.Page.Output",
+			"Basic.Settings.Workspace.Page.Audio",
+			"Basic.Settings.Workspace.Page.Video",
+			"Basic.Settings.Workspace.Page.Hotkeys",
+			"Basic.Settings.Workspace.Page.Accessibility",
+			"Basic.Settings.Workspace.Page.Advanced",
+		};
+		if (pageIndex >= 0 && pageIndex < int(sizeof(descriptions) / sizeof(descriptions[0])))
+			settingsWorkspacePageDescription->setText(QTStr(descriptions[pageIndex]));
+	}
+
+	UpdateSettingsWorkspaceSections();
+	UpdateSettingsWorkspaceLayout();
+	UpdateSettingsWorkspaceInspector();
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspaceSections()
+{
+	if (!settingsWorkspaceSectionList || !settingsWorkspaceSectionSelector)
+		return;
+
+	QGroupBox *previousSection = settingsWorkspaceSelectedSection;
+	settingsWorkspaceSections.clear();
+	settingsWorkspaceSectionList->blockSignals(true);
+	settingsWorkspaceSectionSelector->blockSignals(true);
+	settingsWorkspaceSectionList->clear();
+	settingsWorkspaceSectionSelector->clear();
+
+	QWidget *page = ui->settingsPages->currentWidget();
+	if (page) {
+		const auto groupBoxes = page->findChildren<QGroupBox *>();
+		for (auto *group : groupBoxes) {
+			if (!group || group->title().trimmed().isEmpty() || !group->isVisibleTo(page))
+				continue;
+
+			bool nestedInGroup = false;
+			for (QWidget *parent = group->parentWidget(); parent && parent != page;
+			     parent = parent->parentWidget()) {
+				if (qobject_cast<QGroupBox *>(parent)) {
+					nestedInGroup = true;
+					break;
+				}
+			}
+			if (nestedInGroup)
+				continue;
+
+			settingsWorkspaceSections.emplace_back(group);
+			settingsWorkspaceSectionList->addItem(group->title());
+			settingsWorkspaceSectionSelector->addItem(group->title());
+			group->setFlat(true);
+		}
+	}
+
+	int selectedRow = -1;
+	for (size_t i = 0; i < settingsWorkspaceSections.size(); ++i) {
+		if (settingsWorkspaceSections[i] == previousSection) {
+			selectedRow = int(i);
+			break;
+		}
+	}
+	if (selectedRow < 0 && !settingsWorkspaceSections.empty())
+		selectedRow = 0;
+
+	settingsWorkspaceSectionList->blockSignals(false);
+	settingsWorkspaceSectionSelector->blockSignals(false);
+	if (selectedRow >= 0) {
+		settingsWorkspaceSectionList->setCurrentRow(selectedRow);
+		settingsWorkspaceSectionSelector->setCurrentIndex(selectedRow);
+		settingsWorkspaceSelectedSection = settingsWorkspaceSections[size_t(selectedRow)];
+	} else {
+		settingsWorkspaceSelectedSection = nullptr;
+	}
+
+	UpdateSettingsWorkspaceLayout();
+}
+
+void OBSBasicSettings::NavigateToSettingsSection(int row)
+{
+	if (row < 0 || size_t(row) >= settingsWorkspaceSections.size())
+		return;
+
+	QGroupBox *section = settingsWorkspaceSections[size_t(row)];
+	if (!section)
+		return;
+
+	settingsWorkspaceSelectedSection = section;
+	if (settingsWorkspaceSectionSelector && settingsWorkspaceSectionSelector->currentIndex() != row)
+		settingsWorkspaceSectionSelector->setCurrentIndex(row);
+
+	for (QWidget *parent = section; parent; parent = parent->parentWidget()) {
+		if (auto *scrollArea = qobject_cast<QScrollArea *>(parent)) {
+			scrollArea->ensureWidgetVisible(section, 12, 12);
+			break;
+		}
+	}
+	UpdateSettingsWorkspaceInspector();
+}
+
+void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
+{
+	if (!settingsWorkspaceInspectorTitle || !settingsWorkspaceInspectorDescription ||
+	    !settingsWorkspaceInspectorSummary)
+		return;
+
+	const int pageIndex = ui->settingsPages->currentIndex();
+	if (pageIndex == OUTPUT && outputRecordingSplitter && outputRecordingSplitter->isVisible() &&
+	    !focusedWidget) {
+		UpdateOutputRecordingWorkspaceDetails();
+		return;
+	}
+
+	QGroupBox *section = settingsWorkspaceSelectedSection;
+	if (focusedWidget) {
+		for (QWidget *parent = focusedWidget; parent; parent = parent->parentWidget()) {
+			if (auto *group = qobject_cast<QGroupBox *>(parent)) {
+				section = group;
+				break;
+			}
+		}
+	}
+
+	QString title = section ? section->title() : settingsWorkspacePageTitle->text();
+	QString description = focusedWidget ? focusedWidget->toolTip() : QString();
+	if (description.isEmpty() && focusedWidget)
+		description = focusedWidget->whatsThis();
+	if (description.isEmpty() && section)
+		description = section->toolTip();
+	if (description.isEmpty() && section)
+		description = section->whatsThis();
+	if (description.isEmpty())
+		description = QTStr("Basic.Settings.Workspace.Inspector.FocusPrompt");
+
+	QStringList summaryLines;
+	if (focusedWidget) {
+		if (section) {
+			for (auto *label : section->findChildren<QLabel *>()) {
+				if (label->buddy() == focusedWidget && !label->text().trimmed().isEmpty()) {
+					title = label->text();
+					break;
+				}
+			}
+		}
+
+		if (auto *combo = qobject_cast<QComboBox *>(focusedWidget)) {
+			if (!combo->currentText().isEmpty())
+				summaryLines << combo->currentText();
+		} else if (auto *button = qobject_cast<QAbstractButton *>(focusedWidget)) {
+			summaryLines << (button->isChecked() ? QTStr("Basic.Settings.Workspace.State.On")
+							     : QTStr("Basic.Settings.Workspace.State.Off"));
+		} else if (auto *spin = qobject_cast<QSpinBox *>(focusedWidget)) {
+			summaryLines << QString::number(spin->value());
+		} else if (auto *slider = qobject_cast<QAbstractSlider *>(focusedWidget)) {
+			summaryLines << QString::number(slider->value());
+		}
+	}
+
+	if (summaryLines.isEmpty() && section) {
+		for (auto *combo : section->findChildren<QComboBox *>()) {
+			if (!combo->isVisibleTo(section) || combo->currentText().isEmpty())
+				continue;
+			QString labelText;
+			for (auto *label : section->findChildren<QLabel *>()) {
+				if (label->buddy() == combo) {
+					labelText = label->text();
+					break;
+				}
+			}
+			if (!labelText.isEmpty())
+				summaryLines << QString("%1: %2").arg(labelText, combo->currentText());
+			if (summaryLines.size() >= 4)
+				break;
+		}
+		for (auto *check : section->findChildren<QCheckBox *>()) {
+			if (!check->isVisibleTo(section) || summaryLines.size() >= 4)
+				continue;
+			if (!check->text().trimmed().isEmpty()) {
+				summaryLines << QString("%1: %2").arg(
+					check->text(), check->isChecked() ? QTStr("Basic.Settings.Workspace.State.On")
+									: QTStr("Basic.Settings.Workspace.State.Off"));
+			}
+		}
+	}
+	if (summaryLines.isEmpty())
+		summaryLines << QTStr("Basic.Settings.Workspace.Inspector.NoSummary");
+
+	settingsWorkspaceInspectorTitle->setText(title);
+	settingsWorkspaceInspectorDescription->setText(description);
+	settingsWorkspaceInspectorSummary->setText(summaryLines.join("\n"));
+}
+
 void OBSBasicSettings::InitializeOutputRecordingWorkspace()
 {
 	// Reorganise the standard recording page into a resizable workspace.
@@ -2508,6 +2961,7 @@ void OBSBasicSettings::InitializeOutputRecordingWorkspace()
 	outputRecordingInspectorTitle = inspectorTitle;
 	outputRecordingInspectorDescription = inspectorDescription;
 	outputRecordingInspectorSummary = inspectorSummary;
+	inspector->setVisible(false);
 
 	splitter->addWidget(sectionList);
 	splitter->addWidget(center);
@@ -2559,7 +3013,7 @@ void OBSBasicSettings::UpdateOutputRecordingWorkspaceLayout()
 
 	const int availableWidth = outputRecordingSplitter->width();
 	const bool compactNavigation = availableWidth < 600;
-	const bool showInspector = availableWidth >= 720;
+	const bool showInspector = false;
 
 	if (outputRecordingWorkspaceInitialized && compactNavigation == outputRecordingCompactNavigation &&
 	    showInspector == outputRecordingInspectorVisible)
@@ -2571,10 +3025,10 @@ void OBSBasicSettings::UpdateOutputRecordingWorkspaceLayout()
 
 	outputRecordingSectionList->setVisible(!compactNavigation);
 	outputRecordingSectionSelector->setVisible(compactNavigation);
-	outputRecordingInspector->setVisible(showInspector);
+	outputRecordingInspector->setVisible(false);
 
 	const int navigationWidth = compactNavigation ? 0 : (availableWidth >= 900 ? 150 : 128);
-	const int inspectorWidth = showInspector ? qBound(170, availableWidth / 4, 220) : 0;
+	const int inspectorWidth = 0;
 	const int centerWidth = qMax(260, availableWidth - navigationWidth - inspectorWidth -
 						       (outputRecordingSplitter->handleWidth() * 2));
 	outputRecordingSplitter->setSizes({navigationWidth, centerWidth, inspectorWidth});
@@ -2626,6 +3080,13 @@ void OBSBasicSettings::UpdateOutputRecordingWorkspaceDetails()
 	outputRecordingInspectorTitle->setText(title);
 	outputRecordingInspectorDescription->setText(description);
 	outputRecordingInspectorSummary->setText(summary);
+
+	if (ui->settingsPages->currentIndex() == OUTPUT && settingsWorkspaceInspectorTitle &&
+	    settingsWorkspaceInspectorDescription && settingsWorkspaceInspectorSummary) {
+		settingsWorkspaceInspectorTitle->setText(title);
+		settingsWorkspaceInspectorDescription->setText(description);
+		settingsWorkspaceInspectorSummary->setText(summary);
+	}
 }
 
 void OBSBasicSettings::SetAdvOutputFFmpegEnablement(FFmpegCodecType encoderType, bool enabled, bool enableEncoder)
@@ -4293,25 +4754,67 @@ bool OBSBasicSettings::QueryAllowedToClose()
 	return true;
 }
 
+void OBSBasicSettings::SaveSettingsDialogGeometry()
+{
+	if (isMaximized() || isFullScreen() || width() <= 0 || height() <= 0)
+		return;
+
+	config_t *userConfig = App()->GetUserConfig();
+	config_set_int(userConfig, "BasicWindow", "SettingsDialogWidth", width());
+	config_set_int(userConfig, "BasicWindow", "SettingsDialogHeight", height());
+	config_save_safe(userConfig, "tmp", nullptr);
+}
+
 void OBSBasicSettings::closeEvent(QCloseEvent *event)
 {
 	if (!AskIfCanCloseSettings()) {
 		event->ignore();
+		return;
 	}
+
+	SaveSettingsDialogGeometry();
 }
 
 void OBSBasicSettings::showEvent(QShowEvent *event)
 {
 	QDialog::showEvent(event);
 
-	/* Reduce the height of the widget area if too tall compared to the screen
-	 * size (e.g., 720p) with potential window decoration (e.g., titlebar). */
-	const int titleBarHeight = QApplication::style()->pixelMetric(QStyle::PM_TitleBarHeight);
-	const int maxHeight = round(screen()->availableGeometry().height() - titleBarHeight);
-	if (size().height() >= maxHeight) {
-		resize(size().width(), maxHeight);
+	if (!settingsDialogGeometryInitialized) {
+		QScreen *targetScreen = screen();
+		if (!targetScreen)
+			targetScreen = QGuiApplication::primaryScreen();
+
+		if (targetScreen) {
+			const QRect available = targetScreen->availableGeometry();
+			const int titleBarHeight = QApplication::style()->pixelMetric(QStyle::PM_TitleBarHeight);
+			const int maximumWidth = qMax(520, available.width() - 32);
+			const int maximumHeight = qMax(420, available.height() - titleBarHeight - 24);
+			const int minimumWidth = qMin(940, maximumWidth);
+			const int minimumHeight = qMin(640, maximumHeight);
+
+			setMinimumSize(minimumWidth, minimumHeight);
+
+			const int defaultWidth = qBound(minimumWidth, qMin(1500, qRound(available.width() * 0.88)),
+							maximumWidth);
+			const int defaultHeight = qBound(minimumHeight, qMin(1000, qRound(available.height() * 0.88)),
+							 maximumHeight);
+
+			int requestedWidth = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogWidth");
+			int requestedHeight = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogHeight");
+			if (requestedWidth <= 0)
+				requestedWidth = defaultWidth;
+			if (requestedHeight <= 0)
+				requestedHeight = defaultHeight;
+
+			resize(qBound(minimumWidth, requestedWidth, maximumWidth),
+			       qBound(minimumHeight, requestedHeight, maximumHeight));
+		}
+
+		settingsDialogGeometryInitialized = true;
 	}
 
+	UpdateSettingsWorkspacePage();
+	UpdateSettingsWorkspaceLayout();
 	UpdateOutputRecordingWorkspaceLayout();
 }
 
