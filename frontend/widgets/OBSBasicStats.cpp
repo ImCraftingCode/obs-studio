@@ -2,11 +2,17 @@
 
 #include <widgets/OBSBasic.hpp>
 
+#include <callback/calldata.h>
+#include <callback/proc.h>
+#include <util/buffered-file-serializer.h>
+
 #include <qt-wrappers.hpp>
 
 #include <QGridLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QGroupBox>
+#include <QProgressBar>
 #include <QScrollArea>
 #include <QVBoxLayout>
 
@@ -46,6 +52,42 @@ static QString MakeMissedFramesText(uint32_t total_lagged, uint32_t total_render
 {
 	return QString("%1 / %2 (%3%)")
 		.arg(QString::number(total_lagged), QString::number(total_rendered), QString::number(num, 'f', 1));
+}
+
+static QString FormatStorageBytes(uint64_t bytes)
+{
+	constexpr uint64_t KiB = 1024ULL;
+	constexpr uint64_t MiB = KiB * 1024ULL;
+	constexpr uint64_t GiB = MiB * 1024ULL;
+	if (bytes >= GiB)
+		return QString("%1 GiB").arg((long double)bytes / (long double)GiB, 0, 'f', 2);
+	if (bytes >= MiB)
+		return QString("%1 MiB").arg((long double)bytes / (long double)MiB, 0, 'f', 2);
+	if (bytes >= KiB)
+		return QString("%1 KiB").arg((long double)bytes / (long double)KiB, 0, 'f', 1);
+	return QString("%1 B").arg((qulonglong)bytes);
+}
+
+static int StorageUsagePercent(uint64_t used, uint64_t capacity)
+{
+	if (!capacity)
+		return 0;
+	return (int)qMin<uint64_t>(100, (used * 100) / capacity);
+}
+
+static QString StorageProfileText(int profile)
+{
+	switch (profile) {
+	case BUFFERED_FILE_STORAGE_HDD:
+		return QTStr("Basic.Stats.Storage.Profile.HDD");
+	case BUFFERED_FILE_STORAGE_SATA_SSD:
+		return QTStr("Basic.Stats.Storage.Profile.SATA");
+	case BUFFERED_FILE_STORAGE_NVME:
+		return QTStr("Basic.Stats.Storage.Profile.NVMe");
+	case BUFFERED_FILE_STORAGE_BALANCED:
+	default:
+		return QTStr("Basic.Stats.Storage.Profile.Balanced");
+	}
 }
 
 OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
@@ -141,7 +183,61 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 
 	/* --------------------------------------------- */
 
+	auto *storageGroup = new QGroupBox(QTStr("Basic.Stats.Storage.Title"), this);
+	auto *storageLayout = new QGridLayout(storageGroup);
+	storageLayout->setColumnStretch(2, 1);
+	int storageRow = 0;
+	auto addStorageLabel = [&](const char *key, QWidget *value) {
+		auto *label = new QLabel(QTStr(key), storageGroup);
+		storageLayout->addWidget(label, storageRow, 0);
+		storageLayout->addWidget(value, storageRow, 1, 1, 2);
+		storageRow++;
+	};
+
+	storageStatus = new QLabel(QTStr("Basic.Stats.Storage.Status.Inactive"), storageGroup);
+	storageStatus->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.Status", storageStatus);
+	storageDestination = new QLabel(storageGroup);
+	storageDestination->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	storageDestination->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.Destination", storageDestination);
+	storageProfile = new QLabel(storageGroup);
+	addStorageLabel("Basic.Stats.Storage.Profile", storageProfile);
+
+	auto *packetQueueRow = new QWidget(storageGroup);
+	auto *packetQueueLayout = new QHBoxLayout(packetQueueRow);
+	packetQueueLayout->setContentsMargins(0, 0, 0, 0);
+	storagePacketQueueProgress = new QProgressBar(packetQueueRow);
+	storagePacketQueueProgress->setRange(0, 100);
+	storagePacketQueueProgress->setTextVisible(false);
+	storagePacketQueueText = new QLabel(packetQueueRow);
+	packetQueueLayout->addWidget(storagePacketQueueProgress, 1);
+	packetQueueLayout->addWidget(storagePacketQueueText);
+	addStorageLabel("Basic.Stats.Storage.PacketQueue", packetQueueRow);
+
+	auto *writerPendingRow = new QWidget(storageGroup);
+	auto *writerPendingLayout = new QHBoxLayout(writerPendingRow);
+	writerPendingLayout->setContentsMargins(0, 0, 0, 0);
+	storageWriterPendingProgress = new QProgressBar(writerPendingRow);
+	storageWriterPendingProgress->setRange(0, 100);
+	storageWriterPendingProgress->setTextVisible(false);
+	storageWriterPendingText = new QLabel(writerPendingRow);
+	writerPendingLayout->addWidget(storageWriterPendingProgress, 1);
+	writerPendingLayout->addWidget(storageWriterPendingText);
+	addStorageLabel("Basic.Stats.Storage.WriterPending", writerPendingRow);
+
+	storageWriterAllocation = new QLabel(storageGroup);
+	addStorageLabel("Basic.Stats.Storage.WriterAllocation", storageWriterAllocation);
+	storageWriterThroughput = new QLabel(storageGroup);
+	addStorageLabel("Basic.Stats.Storage.WriterThroughput", storageWriterThroughput);
+	storageWriterLatency = new QLabel(storageGroup);
+	addStorageLabel("Basic.Stats.Storage.WriterLatency", storageWriterLatency);
+	storageProducerWait = new QLabel(storageGroup);
+	storageProducerWait->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.ProducerWait", storageProducerWait);
+
 	QVBoxLayout *outputContainerLayout = new QVBoxLayout();
+	outputContainerLayout->addWidget(storageGroup);
 	outputContainerLayout->addLayout(outputLayout);
 	outputContainerLayout->addStretch();
 
@@ -277,6 +373,8 @@ void OBSBasicStats::Update()
 
 	OBSOutputAutoRelease strOutput = obs_frontend_get_streaming_output();
 	OBSOutputAutoRelease recOutput = obs_frontend_get_recording_output();
+
+	UpdateStorageStats(recOutput);
 
 	if (!strOutput && !recOutput) {
 		return;
@@ -427,6 +525,196 @@ void OBSBasicStats::Update()
 	}
 }
 
+
+void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
+{
+	auto setUnavailable = [this](const QString &message) {
+		storageStatus->setText(message);
+		storageDestination->setText(QString());
+		storageProfile->setText(QStringLiteral("—"));
+		storagePacketQueueProgress->setValue(0);
+		storagePacketQueueText->setText(QStringLiteral("—"));
+		storageWriterPendingProgress->setValue(0);
+		storageWriterPendingText->setText(QStringLiteral("—"));
+		storageWriterAllocation->setText(QStringLiteral("—"));
+		storageWriterThroughput->setText(QStringLiteral("—"));
+		storageWriterLatency->setText(QStringLiteral("—"));
+		storageProducerWait->setText(QStringLiteral("—"));
+		setClasses(storageStatus, "");
+		storageSampleValid = false;
+		storageOutputName.clear();
+		storageObservedPeakQueueBytes = 0;
+		storageObservedPeakWriterBytes = 0;
+	};
+
+	if (!output || !obs_output_active(output)) {
+		setUnavailable(QTStr("Basic.Stats.Storage.Status.Inactive"));
+		return;
+	}
+
+	calldata_t cd;
+	calldata_init(&cd);
+	proc_handler_t *handler = obs_output_get_proc_handler(output);
+	if (!proc_handler_call(handler, "get_storage_stats", &cd)) {
+		calldata_free(&cd);
+		setUnavailable(QTStr("Basic.Stats.Storage.Status.Unsupported"));
+		return;
+	}
+
+	const bool active = calldata_bool(&cd, "active");
+	const int profile = (int)calldata_int(&cd, "profile");
+	const uint64_t queueBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "packet_queue_bytes"));
+	const uint64_t queueLimit = (uint64_t)qMax(0LL, calldata_int(&cd, "packet_queue_limit_bytes"));
+	const uint64_t queuePackets = (uint64_t)qMax(0LL, calldata_int(&cd, "packet_queue_packets"));
+	const uint64_t queueLimitPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "packet_queue_limit_packets"));
+	const bool queueAccepting = calldata_bool(&cd, "packet_queue_accepting");
+	const bool writerAvailable = calldata_bool(&cd, "writer_available");
+	const uint64_t writerCapacity = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_buffer_capacity_bytes"));
+	const uint64_t writerAllocated = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_allocated_bytes"));
+	const uint64_t writerQueued = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_queued_bytes"));
+	const uint64_t writerInFlight = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_in_flight_bytes"));
+	const uint64_t writerPeak = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_peak_pending_bytes"));
+	const uint64_t bytesWritten = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_bytes_written"));
+	const uint64_t writeTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_time_ns"));
+	const uint64_t writeCount = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_count"));
+	const uint64_t maxWriteTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_max_time_ns"));
+	const uint64_t producerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_producer_wait_ns"));
+	const uint64_t producerWaitCount = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_producer_wait_count"));
+	const uint64_t maxProducerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_max_producer_wait_ns"));
+	const uint64_t currentProducerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_current_producer_wait_ns"));
+	const bool producerWaiting = calldata_bool(&cd, "writer_producer_waiting");
+	const bool writerError = calldata_bool(&cd, "writer_error");
+	calldata_free(&cd);
+
+	if (!active) {
+		setUnavailable(QTStr("Basic.Stats.Storage.Status.Inactive"));
+		return;
+	}
+
+	OBSBasic *main = OBSBasic::Get();
+	const char *path = main ? main->GetCurrentOutputPath() : nullptr;
+	const QString destination = path && *path ? QString::fromUtf8(path)
+						       : QTStr("Basic.Stats.Storage.UnknownDestination");
+	storageDestination->setText(destination);
+	storageDestination->setToolTip(destination);
+	storageProfile->setText(StorageProfileText(profile));
+
+	const uint64_t writerPending = writerQueued + writerInFlight;
+	storagePacketQueueProgress->setValue(StorageUsagePercent(queueBytes, queueLimit));
+	storageWriterPendingProgress->setValue(StorageUsagePercent(writerPending, writerCapacity));
+	storageWriterAllocation->setText(
+		QTStr("Basic.Stats.Storage.AllocationValue")
+			.arg(FormatStorageBytes(writerAllocated), FormatStorageBytes(writerCapacity)));
+
+	if (!writerAvailable) {
+		storagePacketQueueText->setText(
+			QTStr("Basic.Stats.Storage.QueueValue")
+				.arg(FormatStorageBytes(queueBytes), FormatStorageBytes(queueLimit))
+				.arg((qulonglong)queuePackets)
+				.arg((qulonglong)queueLimitPackets));
+		storageWriterPendingText->setText(QTStr("Basic.Stats.Storage.WriterTransition"));
+		storageWriterThroughput->setText(QTStr("Basic.Stats.Storage.WriterTransition"));
+		storageWriterLatency->setText(QTStr("Basic.Stats.Storage.WriterTransition"));
+		storageProducerWait->setText(QTStr("Basic.Stats.Storage.WriterTransition"));
+		storageStatus->setText(QTStr("Basic.Stats.Storage.Status.Transition"));
+		setClasses(storageStatus, "text-warning");
+		return;
+	}
+
+	const uint64_t nowNs = os_gettime_ns();
+	const QString outputName = QString::fromUtf8(obs_output_get_name(output));
+	const bool resetSample = !storageSampleValid || storageOutputName != outputName ||
+		bytesWritten < storageLastBytesWritten || writeTimeNs < storageLastWriteTimeNs ||
+		writeCount < storageLastWriteCount || producerWaitNs < storageLastProducerWaitNs ||
+		producerWaitCount < storageLastProducerWaitCount || nowNs <= storageLastSampleNs;
+
+	uint64_t bytesDelta = 0;
+	uint64_t writeTimeDelta = 0;
+	uint64_t writeCountDelta = 0;
+	uint64_t waitTimeDelta = 0;
+	uint64_t waitCountDelta = 0;
+	long double sampleSeconds = 0.0l;
+
+	if (resetSample) {
+		storageObservedPeakQueueBytes = queueBytes;
+		storageObservedPeakWriterBytes = qMax(writerPeak, writerPending);
+	} else {
+		bytesDelta = bytesWritten - storageLastBytesWritten;
+		writeTimeDelta = writeTimeNs - storageLastWriteTimeNs;
+		writeCountDelta = writeCount - storageLastWriteCount;
+		waitTimeDelta = producerWaitNs - storageLastProducerWaitNs;
+		waitCountDelta = producerWaitCount - storageLastProducerWaitCount;
+		sampleSeconds = (long double)(nowNs - storageLastSampleNs) / 1000000000.0l;
+		storageObservedPeakQueueBytes = qMax(storageObservedPeakQueueBytes, queueBytes);
+		storageObservedPeakWriterBytes = qMax(storageObservedPeakWriterBytes, qMax(writerPeak, writerPending));
+	}
+
+	storageSampleValid = true;
+	storageOutputName = outputName;
+	storageLastSampleNs = nowNs;
+	storageLastBytesWritten = bytesWritten;
+	storageLastWriteTimeNs = writeTimeNs;
+	storageLastWriteCount = writeCount;
+	storageLastProducerWaitNs = producerWaitNs;
+	storageLastProducerWaitCount = producerWaitCount;
+
+	storagePacketQueueText->setText(
+		QTStr("Basic.Stats.Storage.QueueValue")
+			.arg(FormatStorageBytes(queueBytes), FormatStorageBytes(queueLimit))
+			.arg((qulonglong)queuePackets)
+			.arg((qulonglong)queueLimitPackets)
+			.arg(FormatStorageBytes(storageObservedPeakQueueBytes)));
+	storageWriterPendingText->setText(
+		QTStr("Basic.Stats.Storage.WriterValue")
+			.arg(FormatStorageBytes(writerPending), FormatStorageBytes(writerCapacity))
+			.arg(FormatStorageBytes(storageObservedPeakWriterBytes)));
+
+	const long double throughput =
+		sampleSeconds > 0.0l ? (long double)bytesDelta / (1024.0l * 1024.0l) / sampleSeconds : 0.0l;
+	storageWriterThroughput->setText(
+		QTStr("Basic.Stats.Storage.ThroughputValue").arg((double)throughput, 0, 'f', 2));
+
+	const long double averageWriteMs =
+		writeCountDelta ? (long double)writeTimeDelta / (long double)writeCountDelta / 1000000.0l : 0.0l;
+	const long double peakWriteMs = (long double)maxWriteTimeNs / 1000000.0l;
+	storageWriterLatency->setText(
+		QTStr("Basic.Stats.Storage.LatencyValue")
+			.arg((double)averageWriteMs, 0, 'f', 3)
+			.arg((double)peakWriteMs, 0, 'f', 3));
+
+	const long double waitMs = (long double)waitTimeDelta / 1000000.0l;
+	const long double currentWaitMs = (long double)currentProducerWaitNs / 1000000.0l;
+	const long double peakWaitMs = (long double)maxProducerWaitNs / 1000000.0l;
+	storageProducerWait->setText(
+		QTStr("Basic.Stats.Storage.ProducerWaitValue")
+			.arg((double)waitMs, 0, 'f', 2)
+			.arg((qulonglong)waitCountDelta)
+			.arg((double)currentWaitMs, 0, 'f', 2)
+			.arg((double)peakWaitMs, 0, 'f', 2));
+
+	QString status;
+	QString statusClass;
+	if (writerError) {
+		status = QTStr("Basic.Stats.Storage.Status.WriterError");
+		statusClass = "text-danger";
+	} else if (!queueAccepting) {
+		status = QTStr("Basic.Stats.Storage.Status.QueueClosed");
+		statusClass = "text-danger";
+	} else if (producerWaiting || waitTimeDelta >= 10'000'000ULL) {
+		status = QTStr("Basic.Stats.Storage.Status.WriterBackpressure");
+		statusClass = "text-warning";
+	} else if ((queueLimit && queueBytes >= queueLimit / 2) ||
+		   (writerCapacity && writerPending >= writerCapacity * 3 / 4)) {
+		status = QTStr("Basic.Stats.Storage.Status.QueuePressure");
+		statusClass = "text-warning";
+	} else {
+		status = QTStr("Basic.Stats.Storage.Status.NoPressure");
+		statusClass.clear();
+	}
+	storageStatus->setText(status);
+	setClasses(storageStatus, statusClass);
+}
+
 void OBSBasicStats::StartRecTimeLeft()
 {
 	if (recTimeLeft.isActive()) {
@@ -485,6 +773,9 @@ void OBSBasicStats::Reset()
 
 	outputLabels[0].Reset(strOutput);
 	outputLabels[1].Reset(recOutput);
+	storageSampleValid = false;
+	storageObservedPeakQueueBytes = 0;
+	storageObservedPeakWriterBytes = 0;
 	Update();
 }
 

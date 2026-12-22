@@ -10,6 +10,7 @@
 
 class QLabel;
 class QGridLayout;
+class QProgressBar;
 
 class OBSBasicStats : public QFrame {
 	Q_OBJECT
@@ -19,6 +20,18 @@ class OBSBasicStats : public QFrame {
 	QLabel *hddSpace = nullptr;
 	QLabel *recordTimeLeft = nullptr;
 	QLabel *memUsage = nullptr;
+
+	QLabel *storageStatus = nullptr;
+	QLabel *storageDestination = nullptr;
+	QLabel *storageProfile = nullptr;
+	QProgressBar *storagePacketQueueProgress = nullptr;
+	QLabel *storagePacketQueueText = nullptr;
+	QProgressBar *storageWriterPendingProgress = nullptr;
+	QLabel *storageWriterPendingText = nullptr;
+	QLabel *storageWriterAllocation = nullptr;
+	QLabel *storageWriterThroughput = nullptr;
+	QLabel *storageWriterLatency = nullptr;
+	QLabel *storageProducerWait = nullptr;
 
 	QLabel *renderTime = nullptr;
 	QLabel *skippedFrames = nullptr;
@@ -56,6 +69,18 @@ class OBSBasicStats : public QFrame {
 
 	void AddOutputLabels(QString name);
 	void Update();
+	void UpdateStorageStats(obs_output_t *output);
+
+	bool storageSampleValid = false;
+	QString storageOutputName;
+	uint64_t storageLastSampleNs = 0;
+	uint64_t storageLastBytesWritten = 0;
+	uint64_t storageLastWriteTimeNs = 0;
+	uint64_t storageLastWriteCount = 0;
+	uint64_t storageLastProducerWaitNs = 0;
+	uint64_t storageLastProducerWaitCount = 0;
+	uint64_t storageObservedPeakQueueBytes = 0;
+	uint64_t storageObservedPeakWriterBytes = 0;
 
 	virtual void closeEvent(QCloseEvent *event) override;
 
