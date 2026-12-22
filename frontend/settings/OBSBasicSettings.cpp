@@ -787,6 +787,14 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 		&OBSBasicSettings::SimpleRecordingQualityLosslessWarning);
 	connect(ui->simpleOutRecFormat, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::SimpleRecordingEncoderChanged);
+	connect(ui->simpleOutRecFormat, &QComboBox::currentIndexChanged, this, [this](int) {
+		const QString quality = ui->simpleOutRecQuality->currentData().toString();
+		const QString format = ui->simpleOutRecFormat->currentData().toString();
+		const bool showStorageProfile =
+			quality != "Lossless" && (format == "hybrid_mp4" || format == "hybrid_mov");
+		ui->simpleOutStorageProfile->setVisible(showStorageProfile);
+		ui->simpleOutStorageProfileLabel->setVisible(showStorageProfile);
+	});
 	connect(ui->simpleOutStrEncoder, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::SimpleStreamingEncoderChanged);
 	connect(ui->simpleOutStrEncoder, &QComboBox::currentIndexChanged, this,
