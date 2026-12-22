@@ -202,6 +202,14 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encode
 	return true;
 }
 
+static uint32_t nvenc_mbs_to_bps(double bitrate_mbs)
+{
+	/* The UI range is validated before conversion; use a wider intermediate
+	 * so rounding the largest supported value cannot overflow uint32_t. */
+	const uint64_t rounded_bps = (uint64_t)(bitrate_mbs * 1000000.0 + 0.5);
+	return rounded_bps > UINT32_MAX ? UINT32_MAX : (uint32_t)rounded_bps;
+}
+
 static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, double bitrate_mbs, double max_bitrate_mbs,
 						 int64_t target_quality)
 {
@@ -275,9 +283,9 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 		enc->props.max_bitrate_mbs = max_bitrate_mbs;
 		enc->props.target_quality = target_quality;
 
-		const uint32_t bitrate_bps = cqvbr ? 0U : (uint32_t)(bitrate_mbs * 1000000.0 + 0.5);
+		const uint32_t bitrate_bps = cqvbr ? 0U : nvenc_mbs_to_bps(bitrate_mbs);
 		const uint32_t max_bitrate_bps =
-			vbr && max_bitrate_mbs > 0.0 ? (uint32_t)(max_bitrate_mbs * 1000000.0 + 0.5) : 0U;
+			vbr && max_bitrate_mbs > 0.0 ? nvenc_mbs_to_bps(max_bitrate_mbs) : 0U;
 		enc->config.rcParams.targetQuality = cqvbr ? (uint8_t)target_quality : 0;
 		enc->config.rcParams.targetQualityLSB = 0;
 		enc->config.rcParams.averageBitRate = bitrate_bps;
@@ -480,9 +488,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 						   enc->props.target_quality))
 		return false;
 	if (!cqp && !lossless) {
-		bitrate_bps = (uint32_t)(enc->props.bitrate_mbs * 1000000.0 + 0.5);
+		bitrate_bps = nvenc_mbs_to_bps(enc->props.bitrate_mbs);
 		max_bitrate_bps = vbr && enc->props.max_bitrate_mbs > 0.0
-					  ? (uint32_t)(enc->props.max_bitrate_mbs * 1000000.0 + 0.5)
+					  ? nvenc_mbs_to_bps(enc->props.max_bitrate_mbs)
 					  : 0U;
 	}
 
