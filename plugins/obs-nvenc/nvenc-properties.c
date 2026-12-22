@@ -185,11 +185,11 @@ static void remove_migrated_legacy_options(struct nvenc_properties *props, obs_d
 
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 {
-	/* New profiles store decimal MB/s. Migrate legacy Kbps values once so
+	/* New profiles store binary MiB/s. Migrate legacy Kbps values once so
 	 * existing profiles retain the same encoder bitrate. */
 	if (!obs_data_has_user_value(settings, "bitrate_mbs") &&
 	    obs_data_has_user_value(settings, "bitrate")) {
-		obs_data_set_double(settings, "bitrate_mbs", (double)obs_data_get_int(settings, "bitrate") / 8000.0);
+		obs_data_set_double(settings, "bitrate_mbs", (double)obs_data_get_int(settings, "bitrate") / 8388.608);
 	}
 	if (!obs_data_has_user_value(settings, "max_bitrate_mbs") &&
 	    obs_data_has_user_value(settings, "max_bitrate")) {
@@ -244,7 +244,7 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	if (!caps)
 		caps = get_encoder_caps(codec);
 
-	obs_data_set_default_double(settings, "bitrate_mbs", 1.25);
+	obs_data_set_default_double(settings, "bitrate_mbs", 1.1920928955078125);
 	obs_data_set_default_double(settings, "max_bitrate_mbs", 0.0);
 	obs_data_set_default_int(settings, "target_quality", 20);
 	obs_data_set_default_int(settings, "keyint_sec", 2);
@@ -1248,9 +1248,9 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	obs_property_set_long_description(p, obs_module_text("RateControl.ToolTip"));
 	obs_property_set_modified_callback2(p, rate_control_modified_device, (void *)&property_codec_contexts[codec]);
 
-	p = obs_properties_add_float(props, "bitrate_mbs", obs_module_text("Bitrate"), 0.00625,
-				     (double)UINT32_MAX / 1000000.0, 0.001);
-	obs_property_float_set_suffix(p, " MB/s");
+	p = obs_properties_add_float(props, "bitrate_mbs", obs_module_text("Bitrate"), (double)50000.0 / 8388608.0,
+				     (double)UINT32_MAX / 8388608.0, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 	obs_property_set_long_description(p, obs_module_text("Bitrate.ToolTip"));
 
 	p = obs_properties_add_int(props, "target_quality", obs_module_text("TargetQuality"), 1,

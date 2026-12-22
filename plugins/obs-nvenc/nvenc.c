@@ -202,11 +202,11 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encode
 	return true;
 }
 
-static uint32_t nvenc_mbs_to_bps(double bitrate_mbs)
+static uint32_t nvenc_mibs_to_bps(double bitrate_mbs)
 {
 	/* The UI range is validated before conversion; use a wider intermediate
 	 * so rounding the largest supported value cannot overflow uint32_t. */
-	const uint64_t rounded_bps = (uint64_t)(bitrate_mbs * 1000000.0 + 0.5);
+	const uint64_t rounded_bps = (uint64_t)(bitrate_mbs * 8388608.0 + 0.5);
 	return rounded_bps > UINT32_MAX ? UINT32_MAX : (uint32_t)rounded_bps;
 }
 
@@ -215,10 +215,10 @@ static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, double 
 {
 	const bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
 	const bool vbr = cqvbr || astrcmpi(enc->props.rate_control, "VBR") == 0;
-	const double max_mbs = (double)UINT32_MAX / 1000000.0;
+	const double max_mbs = (double)UINT32_MAX / 8388608.0;
 	const int64_t max_quality = enc->codec == CODEC_AV1 ? 63 : 51;
 
-	if (!cqvbr && (!isfinite(bitrate_mbs) || bitrate_mbs < 0.00625 || bitrate_mbs > max_mbs)) {
+	if (!cqvbr && (!isfinite(bitrate_mbs) || bitrate_mbs < (double)50000.0 / 8388608.0 || bitrate_mbs > max_mbs)) {
 		NV_FAIL(obs_module_text("BitrateInvalid"));
 		return false;
 	}
@@ -283,7 +283,7 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 		enc->props.max_bitrate_mbs = max_bitrate_mbs;
 		enc->props.target_quality = target_quality;
 
-		const uint32_t bitrate_bps = cqvbr ? 0U : nvenc_mbs_to_bps(bitrate_mbs);
+		const uint32_t bitrate_bps = cqvbr ? 0U : nvenc_mibs_to_bps(bitrate_mbs);
 		const uint32_t max_bitrate_bps =
 			vbr && max_bitrate_mbs > 0.0 ? nvenc_mbs_to_bps(max_bitrate_mbs) : 0U;
 		enc->config.rcParams.targetQuality = cqvbr ? (uint8_t)target_quality : 0;
@@ -866,7 +866,7 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\trate_control: %s\n", enc->props.rate_control);
 
 	if (bitrate_bps && !cqvbr)
-		dstr_catf(&log, "\tbitrate:      %.3f MB/s\n", enc->props.bitrate_mbs);
+		dstr_catf(&log, "\tbitrate:      %.3f MiB/s\n", enc->props.bitrate_mbs);
 	if (vbr) {
 		if (max_bitrate_bps)
 			dstr_catf(&log, "\tmax_bitrate:  %.3f MB/s\n", enc->props.max_bitrate_mbs);
