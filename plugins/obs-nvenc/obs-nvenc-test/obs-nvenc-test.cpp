@@ -802,6 +802,14 @@ int check_thread()
 
 static bool iterative_selection_logic_tests()
 {
+	const uint32_t profile_capability_mask =
+		NVENC_PROFILE_MAIN | NVENC_PROFILE_HIGH | NVENC_PROFILE_MAIN10;
+	if (!nvenc_profile_mask_supports(profile_capability_mask, NVENC_PROFILE_MAIN) ||
+	    !nvenc_profile_mask_supports(profile_capability_mask, NVENC_PROFILE_HIGH) ||
+	    nvenc_profile_mask_supports(profile_capability_mask, NVENC_PROFILE_BASELINE) ||
+	    nvenc_profile_mask_supports(0, NVENC_PROFILE_MAIN))
+		return false;
+
 	const uint32_t preset_capability_mask = (UINT32_C(1) << 0) | (UINT32_C(1) << 3) | (UINT32_C(1) << 6);
 	if (!nvenc_preset_mask_supports(preset_capability_mask, 0) ||
 	    !nvenc_preset_mask_supports(preset_capability_mask, 3) ||
