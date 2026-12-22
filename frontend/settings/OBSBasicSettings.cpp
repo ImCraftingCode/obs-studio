@@ -2481,11 +2481,265 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 	ui->settingsPages->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 	centerLayout->addWidget(ui->settingsPages, 1);
 
-	outputRecordingSplitter = splitter;	outputRecordingSplitter = splitter;
+	auto *inspector = new QFrame(splitter);
+	inspector->setObjectName(QStringLiteral("settingsWorkspaceInspector"));
+	inspector->setFrameShape(QFrame::NoFrame);
+	inspector->setMinimumWidth(170);
+	inspector->setMaximumWidth(245);
+	auto *inspectorLayout = new QVBoxLayout(inspector);
+	inspectorLayout->setContentsMargins(14, 10, 8, 10);
+	inspectorLayout->setSpacing(8);
+
+	auto *inspectorKicker = new QLabel(QTStr("Basic.Settings.Workspace.Inspector"), inspector);
+	inspectorKicker->setObjectName(QStringLiteral("settingsWorkspaceInspectorKicker"));
+	inspectorKicker->setProperty("class", "text-muted");
+	inspectorLayout->addWidget(inspectorKicker);
+
+	auto *inspectorTitle = new QLabel(inspector);
+	inspectorTitle->setObjectName(QStringLiteral("settingsWorkspaceInspectorTitle"));
+	QFont inspectorTitleFont = inspectorTitle->font();
+	inspectorTitleFont.setBold(true);
+	inspectorTitle->setFont(inspectorTitleFont);
+	inspectorTitle->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorTitle);
+
+	auto *separator = new QFrame(inspector);
+	separator->setFrameShape(QFrame::HLine);
+	separator->setFrameShadow(QFrame::Plain);
+	inspectorLayout->addWidget(separator);
+
+	auto *inspectorDescription = new QLabel(inspector);
+	inspectorDescription->setObjectName(QStringLiteral("settingsWorkspaceInspectorDescription"));
+	inspectorDescription->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorDescription);
+
+	auto *summaryLabel = new QLabel(QTStr("Basic.Settings.Workspace.CurrentSettings"), inspector);
+	summaryLabel->setObjectName(QStringLiteral("settingsWorkspaceInspectorSummaryLabel"));
+	summaryLabel->setProperty("class", "text-muted");
+	inspectorLayout->addWidget(summaryLabel);
+
+	auto *inspectorSummary = new QLabel(inspector);
+	inspectorSummary->setObjectName(QStringLiteral("settingsWorkspaceInspectorSummary"));
+	inspectorSummary->setWordWrap(true);
+	inspectorSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	inspectorLayout->addWidget(inspectorSummary);
+	inspectorLayout->addStretch(1);
+
+	settingsWorkspaceSplitter = splitter;
+	settingsWorkspaceSectionPanel = sectionPanel;
+	settingsWorkspaceSectionList = sectionList;
+	settingsWorkspaceSectionSelector = sectionSelector;
+	settingsWorkspacePageSelector = pageSelector;
+	settingsWorkspaceInspector = inspector;
+	settingsWorkspacePageTitle = pageTitle;
+	settingsWorkspacePageDescription = pageDescription;
+	settingsWorkspaceInspectorTitle = inspectorTitle;
+	settingsWorkspaceInspectorDescription = inspectorDescription;
+	settingsWorkspaceInspectorSummary = inspectorSummary;
+
+	splitter->addWidget(sectionPanel);
+	splitter->addWidget(center);
+	splitter->addWidget(inspector);
+	splitter->setStretchFactor(0, 0);
+	splitter->setStretchFactor(1, 1);
+	splitter->setStretchFactor(2, 0);
+	splitter->setCollapsible(0, true);
+	splitter->setCollapsible(1, false);
+	splitter->setCollapsible(2, true);
+	workspaceLayout->addWidget(splitter, 1);
+	rootLayout->addWidget(workspace, 1);
+
+	connect(pageSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int row) {
+		if (ui->listWidget && row >= 0)
+			ui->listWidget->setCurrentRow(row);
+	});
+	connect(ui->listWidget, &QListWidget::currentRowChanged, this, [this](int row) {
+		if (settingsWorkspacePageSelector && settingsWorkspacePageSelector->currentIndex() != row)
+			settingsWorkspacePageSelector->setCurrentIndex(row);
+	});
+	connect(sectionList, &QListWidget::currentRowChanged, this,
+		&OBSBasicSettings::NavigateToSettingsSection);
+	connect(sectionSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int row) {
+		if (settingsWorkspaceSectionList && row >= 0)
+			settingsWorkspaceSectionList->setCurrentRow(row);
+	});
+	connect(ui->settingsPages, &QStackedWidget::currentChanged, this, [this](int) {
+		UpdateSettingsWorkspacePage();
+	});
+
+	for (auto *tabs : ui->settingsPages->findChildren<QTabWidget *>()) {
+		connect(tabs, &QTabWidget::currentChanged, this, [this](int) {
+			QTimer::singleShot(0, this, &OBSBasicSettings::UpdateSettingsWorkspacePage);
+		});
+	}
+	for (auto *stacked : ui->settingsPages->findChildren<QStackedWidget *>()) {
+		connect(stacked, &QStackedWidget::currentChanged, this, [this](int) {
+			QTimer::singleShot(0, this, &OBSBasicSettings::UpdateSettingsWorkspacePage);
+		});
+	}
+	connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *focused) {
+		if (focused && ui->settingsPages->currentWidget() &&
+		    ui->settingsPages->currentWidget()->isAncestorOf(focused)) {
+			UpdateSettingsWorkspaceInspector(focused);
+		}
+	});
+
+	auto updateFocusedControl = [this](QWidget *control) {
+		QWidget *focused = QApplication::focusWidget();
+		if (focused && control && (control == focused || control->isAncestorOf(focused)))
+			UpdateSettingsWorkspaceInspector(control);
+	};
+	for (auto *combo : ui->settingsPages->findChildren<QComboBox *>()) {
+		connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+			[this, updateFocusedControl, combo](int) { updateFocusedControl(combo); });
+	}
+	for (auto *button : ui->settingsPages->findChildren<QAbstractButton *>()) {
+		connect(button, &QAbstractButton::toggled, this,
+			[this, updateFocusedControl, button](bool) { updateFocusedControl(button); });
+	}
+	for (auto *spin : ui->settingsPages->findChildren<QSpinBox *>()) {
+		connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
+			[this, updateFocusedControl, spin](int) { updateFocusedControl(spin); });
+	}
+	for (auto *slider : ui->settingsPages->findChildren<QAbstractSlider *>()) {
+		connect(slider, &QAbstractSlider::valueChanged, this,
+			[this, updateFocusedControl, slider](int) { updateFocusedControl(slider); });
+	}
+
+	UpdateSettingsWorkspacePage();
+}
+
+void OBSBasicSettings::InitializeOutputRecordingWorkspace()
+{
+	// Reorganise the standard recording page into a resizable workspace.
+	// Existing OBS controls are moved intact, preserving settings hooks and
+	// encoder-specific property views across all recording backends.
+	auto *sectionLayout = qobject_cast<QVBoxLayout *>(ui->advOutRecTopContainer->layout());
+	if (!sectionLayout || !ui->advOutRecFileGroup || !ui->advOutRecEncodingGroup ||
+	    !ui->advOutRecEncoderProps) {
+		return;
+	}
+
+	sectionLayout->removeWidget(ui->advOutRecFileGroup);
+	sectionLayout->removeWidget(ui->advOutRecEncodingGroup);
+
+	QWidget *recordingContent = ui->advOutRecTopContainer->parentWidget();
+	if (recordingContent && recordingContent->layout()) {
+		QLayout *contentLayout = recordingContent->layout();
+		contentLayout->removeWidget(ui->advOutRecEncoderProps);
+
+		// The old layout used a trailing spacer to push encoder settings down.
+		// The workspace fills the available height and scrolls its centre pane.
+		for (int i = contentLayout->count() - 1; i >= 0; --i) {
+			QLayoutItem *item = contentLayout->itemAt(i);
+			if (item && item->spacerItem())
+				delete contentLayout->takeAt(i);
+		}
+	}
+
+	ui->advOutRecTopContainer->setTitle(QString());
+	ui->advOutRecTopContainer->setFlat(true);
+	ui->advOutRecTopContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	ui->advOutRecFileGroup->setFlat(true);
+	ui->advOutRecFileGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncodingGroup->setFlat(true);
+	ui->advOutRecEncodingGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncoderProps->setFlat(true);
+	ui->advOutRecEncoderProps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncoderHelp->setVisible(false);
+
+	sectionLayout->setContentsMargins(0, 0, 0, 0);
+	sectionLayout->setSpacing(0);
+
+	auto *splitter = new QSplitter(Qt::Horizontal, ui->advOutRecTopContainer);
+	splitter->setObjectName(QStringLiteral("advOutRecWorkspaceSplitter"));
+	splitter->setHandleWidth(1);
+	splitter->setChildrenCollapsible(false);
+	splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+	auto *sectionList = new QListWidget(splitter);
+	sectionList->setObjectName(QStringLiteral("advOutRecWorkspaceSections"));
+	sectionList->setFrameShape(QFrame::NoFrame);
+	sectionList->setSelectionMode(QAbstractItemView::SingleSelection);
+	sectionList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	sectionList->setMinimumWidth(112);
+	sectionList->setMaximumWidth(170);
+	sectionList->setSpacing(2);
+
+	auto *center = new QWidget(splitter);
+	center->setObjectName(QStringLiteral("advOutRecWorkspaceCenter"));
+	center->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	auto *centerLayout = new QVBoxLayout(center);
+	centerLayout->setContentsMargins(0, 0, 0, 0);
+	centerLayout->setSpacing(6);
+
+	auto *sectionSelector = new QComboBox(center);
+	sectionSelector->setObjectName(QStringLiteral("advOutRecWorkspaceSectionSelector"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Files"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Tracks"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Encoder"));
+	sectionSelector->setVisible(false);
+	centerLayout->addWidget(sectionSelector);
+
+	auto *sectionPages = new QStackedWidget(center);
+	sectionPages->setObjectName(QStringLiteral("advOutRecWorkspacePages"));
+	centerLayout->addWidget(sectionPages, 1);
+
+	auto createScrollPage = [sectionPages](QWidget *content, const QString &name) {
+		auto *pageContents = new QWidget;
+		pageContents->setObjectName(name + QStringLiteral("Contents"));
+		auto *pageLayout = new QVBoxLayout(pageContents);
+		pageLayout->setContentsMargins(10, 8, 10, 8);
+		pageLayout->setSpacing(8);
+		pageLayout->addWidget(content);
+		pageLayout->addStretch(1);
+
+		auto *scrollArea = new QScrollArea;
+		scrollArea->setObjectName(name);
+		scrollArea->setFrameShape(QFrame::NoFrame);
+		scrollArea->setWidgetResizable(true);
+		scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+		scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+		scrollArea->setWidget(pageContents);
+		sectionPages->addWidget(scrollArea);
+	};
+
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Files"));
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Tracks"));
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Encoder"));
+
+	createScrollPage(ui->advOutRecFileGroup, QStringLiteral("advOutRecWorkspaceFiles"));
+	createScrollPage(ui->advOutRecEncodingGroup, QStringLiteral("advOutRecWorkspaceTracks"));
+
+	auto *encoderContents = new QWidget;
+	encoderContents->setObjectName(QStringLiteral("advOutRecWorkspaceEncoderContents"));
+	auto *encoderLayout = new QVBoxLayout(encoderContents);
+	encoderLayout->setContentsMargins(10, 8, 10, 8);
+	encoderLayout->setSpacing(8);
+	encoderLayout->addWidget(ui->advOutRecEncoderProps);
+
+	auto *encoderEmptyState = new QLabel(
+		QTStr("Basic.Settings.Output.Workspace.EncoderEmptyState"), encoderContents);
+	encoderEmptyState->setObjectName(QStringLiteral("advOutRecWorkspaceEncoderEmptyState"));
+	encoderEmptyState->setWordWrap(true);
+	encoderEmptyState->setProperty("class", "text-muted");
+	encoderLayout->addWidget(encoderEmptyState);
+	encoderLayout->addStretch(1);
+	outputRecordingEncoderEmptyState = encoderEmptyState;
+
+	auto *encoderScrollArea = new QScrollArea;
+	encoderScrollArea->setObjectName(QStringLiteral("advOutRecWorkspaceEncoder"));
+	encoderScrollArea->setFrameShape(QFrame::NoFrame);
+	encoderScrollArea->setWidgetResizable(true);
+	encoderScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	encoderScrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+	encoderScrollArea->setWidget(encoderContents);
+	sectionPages->addWidget(encoderScrollArea);
+
+	outputRecordingSplitter = splitter;
 	outputRecordingSectionList = sectionList;
 	outputRecordingSectionSelector = sectionSelector;
 	outputRecordingSectionPages = sectionPages;
-
 	splitter->addWidget(sectionList);
 	splitter->addWidget(center);
 	splitter->setStretchFactor(0, 0);
