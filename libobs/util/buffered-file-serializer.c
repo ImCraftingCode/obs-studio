@@ -72,6 +72,20 @@ struct io_buffer {
 	size_t block_allocation_size;
 	size_t allocated_size;
 	size_t in_flight_blocks;
+
+	/* Diagnostic counters protected by data_mutex. */
+	size_t queued_bytes;
+	size_t in_flight_bytes;
+	size_t peak_pending_bytes;
+	uint64_t bytes_written;
+	uint64_t write_time_ns;
+	uint64_t write_count;
+	uint64_t max_write_time_ns;
+	uint64_t producer_wait_time_ns;
+	uint64_t producer_wait_count;
+	uint64_t max_producer_wait_ns;
+	uint64_t producer_wait_start_ns;
+	bool producer_waiting;
 };
 
 struct file_output_data {
@@ -132,9 +146,27 @@ static struct io_block *io_acquire_block(struct io_buffer *io, bool *budget_exha
 	return block;
 }
 
-static void io_recycle_block(struct io_buffer *io, struct io_block *block)
+static void io_recycle_block(struct io_buffer *io, struct io_block *block, bool write_attempted,
+				     size_t bytes_written, uint64_t write_time_ns)
 {
 	pthread_mutex_lock(&io->data_mutex);
+
+	if (block->data_length <= io->in_flight_bytes)
+		io->in_flight_bytes -= block->data_length;
+	else
+		io->in_flight_bytes = 0;
+
+	if (write_attempted) {
+		io->write_count++;
+		io->write_time_ns = write_time_ns > UINT64_MAX - io->write_time_ns
+				    ? UINT64_MAX
+				    : io->write_time_ns + write_time_ns;
+		if (write_time_ns > io->max_write_time_ns)
+			io->max_write_time_ns = write_time_ns;
+		io->bytes_written = bytes_written > UINT64_MAX - io->bytes_written
+				    ? UINT64_MAX
+				    : io->bytes_written + bytes_written;
+	}
 
 	block->data_length = 0;
 	block->ready = false;
@@ -195,11 +227,19 @@ static void *io_thread(void *opaque)
 			if (io->write_tail == block)
 				io->write_tail = NULL;
 			block->next = NULL;
+			if (block->data_length <= io->queued_bytes)
+				io->queued_bytes -= block->data_length;
+			else
+				io->queued_bytes = 0;
+			io->in_flight_bytes += block->data_length;
 			io->in_flight_blocks++;
 
 			pthread_mutex_unlock(&io->data_mutex);
 
 			bool write_ok = true;
+			bool write_attempted = false;
+			size_t bytes_written = 0;
+			uint64_t write_time_ns = 0;
 
 			if (block->seek_offset != current_position) {
 				int seek_error = 0;
@@ -222,8 +262,11 @@ static void *io_thread(void *opaque)
 			}
 
 			if (write_ok) {
+				const uint64_t write_start_ns = os_gettime_ns();
 				errno = 0;
-				size_t bytes_written = fwrite(block->data, 1, block->data_length, io->output_file);
+				write_attempted = true;
+				bytes_written = fwrite(block->data, 1, block->data_length, io->output_file);
+				write_time_ns = os_gettime_ns() - write_start_ns;
 				if (bytes_written != block->data_length) {
 					int write_error = errno ? errno : EIO;
 					blog(LOG_ERROR, "Error writing to '%s': %s (%zu != %zu)",
@@ -235,7 +278,7 @@ static void *io_thread(void *opaque)
 				}
 			}
 
-			io_recycle_block(io, block);
+			io_recycle_block(io, block, write_attempted, bytes_written, write_time_ns);
 
 			if (!write_ok)
 				goto cleanup;
@@ -417,8 +460,22 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 				}
 
 				os_event_reset(io->buffer_space_available_event);
+				const uint64_t wait_start_ns = os_gettime_ns();
+				io->producer_waiting = true;
+				io->producer_wait_start_ns = wait_start_ns;
+				io->producer_wait_count++;
 				pthread_mutex_unlock(&io->data_mutex);
 				os_event_wait(io->buffer_space_available_event);
+
+				const uint64_t wait_time_ns = os_gettime_ns() - wait_start_ns;
+				pthread_mutex_lock(&io->data_mutex);
+				io->producer_waiting = false;
+				io->producer_wait_time_ns = wait_time_ns > UINT64_MAX - io->producer_wait_time_ns
+							    ? UINT64_MAX
+							    : io->producer_wait_time_ns + wait_time_ns;
+				if (wait_time_ns > io->max_producer_wait_ns)
+					io->max_producer_wait_ns = wait_time_ns;
+				pthread_mutex_unlock(&io->data_mutex);
 				continue;
 			}
 		}
@@ -442,6 +499,10 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 
 		memcpy(block->data + block->data_length, src, copy_size);
 		block->data_length += copy_size;
+		io->queued_bytes += copy_size;
+		const size_t pending_bytes = io->queued_bytes + io->in_flight_bytes;
+		if (pending_bytes > io->peak_pending_bytes)
+			io->peak_pending_bytes = pending_bytes;
 		io->next_pos += copy_size;
 		if (io->next_pos > io->end_pos)
 			io->end_pos = io->next_pos;
@@ -477,6 +538,38 @@ static int64_t file_output_get_pos(void *opaque)
 	pthread_mutex_unlock(&io->data_mutex);
 
 	return position;
+}
+
+bool buffered_file_serializer_get_stats(const struct serializer *s,
+					struct buffered_file_serializer_stats *stats)
+{
+	if (!s || !s->data || !stats)
+		return false;
+
+	const struct file_output_data *out = s->data;
+	struct io_buffer *io = (struct io_buffer *)&out->io;
+	const uint64_t now_ns = os_gettime_ns();
+
+	pthread_mutex_lock(&io->data_mutex);
+	stats->buffer_capacity_bytes = io->buffer_size;
+	stats->allocated_bytes = io->allocated_size;
+	stats->queued_bytes = io->queued_bytes;
+	stats->in_flight_bytes = io->in_flight_bytes;
+	stats->peak_pending_bytes = io->peak_pending_bytes;
+	stats->bytes_written = io->bytes_written;
+	stats->write_time_ns = io->write_time_ns;
+	stats->write_count = io->write_count;
+	stats->max_write_time_ns = io->max_write_time_ns;
+	stats->producer_wait_time_ns = io->producer_wait_time_ns;
+	stats->producer_wait_count = io->producer_wait_count;
+	stats->max_producer_wait_ns = io->max_producer_wait_ns;
+	stats->producer_waiting = io->producer_waiting;
+	stats->current_producer_wait_ns =
+		io->producer_waiting && now_ns >= io->producer_wait_start_ns ? now_ns - io->producer_wait_start_ns : 0;
+	stats->output_error = os_atomic_load_bool(&io->output_error);
+	pthread_mutex_unlock(&io->data_mutex);
+
+	return true;
 }
 
 bool buffered_file_serializer_init_defaults(struct serializer *s, const char *path)
