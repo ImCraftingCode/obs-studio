@@ -315,6 +315,9 @@ static void read_codec_caps(config_t *config, const char *section, struct encode
 	caps->temporal_aq = config_get_bool(config, section, "temporal_aq");
 	caps->iterative_encoding = config_get_bool(config, section, "iterative_encoding");
 	caps->recon_output = config_get_bool(config, section, "recon_output");
+	caps->uhq_preset_mask = (uint32_t)config_get_int(config, section, "uhq_preset_mask");
+	caps->uhq_hierarchical_preset_mask =
+		(uint32_t)config_get_int(config, section, "uhq_hierarchical_preset_mask");
 	caps->ten_bit = config_get_bool(config, section, "10bit");
 	caps->four_four_four = config_get_bool(config, section, "yuv_444");
 	caps->four_two_two = config_get_bool(config, section, "yuv_422");
