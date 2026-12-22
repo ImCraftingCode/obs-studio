@@ -535,6 +535,24 @@ static void set_property_enabled(obs_properties_t *props, const char *property_n
 		obs_property_set_enabled(property, enabled);
 }
 
+static unsigned int nvenc_preset_index(const char *preset)
+{
+	if (astrcmpi(preset, "p1") == 0)
+		return 0;
+	if (astrcmpi(preset, "p2") == 0)
+		return 1;
+	if (astrcmpi(preset, "p3") == 0)
+		return 2;
+	if (astrcmpi(preset, "p4") == 0)
+		return 3;
+	if (astrcmpi(preset, "p6") == 0)
+		return 5;
+	if (astrcmpi(preset, "p7") == 0)
+		return 6;
+	/* P5 is the default used for unrecognized/legacy preset values. */
+	return 4;
+}
+
 static bool nvenc_rate_control_supported_for_caps(const struct encoder_caps *caps, const char *rate_control)
 {
 	if (astrcmpi(rate_control, "CBR") == 0)
