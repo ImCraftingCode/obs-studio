@@ -147,10 +147,10 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 	const unsigned int lookahead_depth = config ? config->rcParams.lookaheadDepth : 0;
 	const int lookahead_level = config ? (int)config->rcParams.lookaheadLevel : -1;
 	unsigned int external_lookahead = 0;
+	const int requested_split_mode = (int)enc->props.split_encode;
 #ifdef NVENC_12_1_OR_LATER
 	if (config)
 		external_lookahead = config->rcParams.enableExtLookahead;
-	const int requested_split_mode = (int)enc->props.split_encode;
 	const int split_mode = (int)params->splitEncodeMode;
 	const char *split_mode_name = nvenc_split_encode_mode_name(split_mode);
 #else
