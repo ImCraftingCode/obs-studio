@@ -301,6 +301,7 @@ static void read_codec_caps(config_t *config, const char *section, struct encode
 		return;
 
 	caps->rate_control_modes = (int)config_get_int(config, section, "rate_control_modes");
+	caps->profile_mask = (uint32_t)config_get_int(config, section, "profile_mask");
 	caps->bframes = (int)config_get_int(config, section, "bframes");
 	caps->bref_modes = (int)config_get_int(config, section, "bref");
 	caps->engines = (int)config_get_int(config, section, "engines");
