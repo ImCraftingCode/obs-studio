@@ -40,6 +40,7 @@
 #define MP4_RECORD_QUEUE_CAPACITY 8192
 #define MP4_RECORD_QUEUE_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
 #define MP4_MAX_PENDING_CHAPTERS 1024
+#define MP4_MAX_CHAPTER_NAME_LENGTH 512
 
 struct chapter {
 	uint64_t ts;
@@ -144,6 +145,11 @@ static inline bool active(struct mp4_output *out)
 	return os_atomic_load_bool(&out->active);
 }
 
+static inline size_t size_add_saturating(size_t left, size_t right)
+{
+	return right > SIZE_MAX - left ? SIZE_MAX : left + right;
+}
+
 static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out,
 							  const struct mp4_record_item *item)
 {
@@ -152,10 +158,12 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (out->record_queue_accepting) {
-		size_t outstanding_count = out->record_queue_count + out->record_queue_in_flight_count +
-					   out->record_mux_pending_count;
-		size_t outstanding_bytes = out->record_queue_bytes + out->record_queue_in_flight_bytes +
-					   out->record_mux_pending_bytes;
+		size_t outstanding_count = size_add_saturating(
+			size_add_saturating(out->record_queue_count, out->record_queue_in_flight_count),
+			out->record_mux_pending_count);
+		size_t outstanding_bytes = size_add_saturating(
+			size_add_saturating(out->record_queue_bytes, out->record_queue_in_flight_bytes),
+			out->record_mux_pending_bytes);
 		if (outstanding_count >= MP4_RECORD_QUEUE_CAPACITY ||
 		    outstanding_bytes > MP4_RECORD_QUEUE_MAX_BYTES ||
 		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - outstanding_bytes) {
@@ -429,13 +437,39 @@ static void mp4_output_destroy(void *data)
 static void mp4_add_chapter_proc(void *data, calldata_t *cd)
 {
 	struct mp4_output *out = data;
+	const char *chapter_name = calldata_string(cd, "chapter_name");
+	size_t chapter_name_len = 0;
+
+	while (chapter_name && chapter_name[chapter_name_len] &&
+	       chapter_name_len <= MP4_MAX_CHAPTER_NAME_LENGTH)
+		chapter_name_len++;
+
+	if (chapter_name_len > MP4_MAX_CHAPTER_NAME_LENGTH) {
+		warn("Chapter name exceeds the %u-byte limit; the new chapter was not added.",
+		     MP4_MAX_CHAPTER_NAME_LENGTH);
+		return;
+	}
+
 	struct dstr name = {0};
-	dstr_copy(&name, calldata_string(cd, "chapter_name"));
+	dstr_copy(&name, chapter_name ? chapter_name : "");
+
+	/*
+	 * Lock in the same order as queue admission: queue state first, then
+	 * chapter metadata. This prevents a chapter request racing deactivate
+	 * and leaving stale metadata for the next recording.
+	 */
+	pthread_mutex_lock(&out->record_queue_mutex);
+	if (!out->record_queue_accepting || !active(out) || stopping(out)) {
+		pthread_mutex_unlock(&out->record_queue_mutex);
+		dstr_free(&name);
+		return;
+	}
 
 	pthread_mutex_lock(&out->mutex);
 	if (out->chapters.size / sizeof(struct chapter) >= MP4_MAX_PENDING_CHAPTERS) {
 		pthread_mutex_unlock(&out->mutex);
-		bfree(name.array);
+		pthread_mutex_unlock(&out->record_queue_mutex);
+		dstr_free(&name);
 		warn("Chapter queue is full (%u pending chapters); the new chapter was not added.",
 		     MP4_MAX_PENDING_CHAPTERS);
 		return;
@@ -450,6 +484,7 @@ static void mp4_add_chapter_proc(void *data, calldata_t *cd)
 	deque_push_back(&out->chapters, &chap, sizeof(struct chapter));
 	out->chapter_ctr++;
 	pthread_mutex_unlock(&out->mutex);
+	pthread_mutex_unlock(&out->record_queue_mutex);
 }
 
 static void split_file_proc(void *data, calldata_t *cd)
