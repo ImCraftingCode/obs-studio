@@ -17,7 +17,9 @@
 
 #include "mp4-mux.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <obs-module.h>
@@ -569,6 +571,22 @@ static inline void apply_flag(int *flags, const char *value, int flag_value)
 		*flags &= ~flag_value;
 }
 
+static bool parse_mib_size(const char *value, size_t *size)
+{
+	if (!value || !*value || !size)
+		return false;
+
+	errno = 0;
+	char *end = NULL;
+	unsigned long long mib = strtoull(value, &end, 10);
+	if (errno == ERANGE || end == value || *end != '\0' ||
+	    mib > (unsigned long long)(SIZE_MAX / (1024ULL * 1024ULL)))
+		return false;
+
+	*size = (size_t)(mib * 1024ULL * 1024ULL);
+	return true;
+}
+
 static void parse_custom_options(struct mp4_output *out, const char *opts_str)
 {
 	int flags = MP4_USE_NEGATIVE_CTS;
@@ -590,9 +608,13 @@ static void parse_custom_options(struct mp4_output *out, const char *opts_str)
 		} else if (strcmp(opt.name, "use_negative_cts") == 0) {
 			apply_flag(&flags, opt.value, MP4_USE_NEGATIVE_CTS);
 		} else if (strcmp(opt.name, "buffer_size") == 0) {
-			out->buffer_size = strtoull(opt.value, 0, 10) * 1048576ULL;
+			if (!parse_mib_size(opt.value, &out->buffer_size))
+				blog(LOG_WARNING, "Invalid muxer buffer_size '%s'; using the default.",
+				     opt.value ? opt.value : "");
 		} else if (strcmp(opt.name, "chunk_size") == 0) {
-			out->chunk_size = strtoull(opt.value, 0, 10) * 1048576ULL;
+			if (!parse_mib_size(opt.value, &out->chunk_size))
+				blog(LOG_WARNING, "Invalid muxer chunk_size '%s'; using the default.",
+				     opt.value ? opt.value : "");
 		} else if (strcmp(opt.name, "bpm") == 0) {
 			out->enable_bpm = !!atoi(opt.value);
 		} else {
