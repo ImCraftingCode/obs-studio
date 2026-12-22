@@ -78,14 +78,19 @@ struct file_output_data {
 
 static void io_set_error(struct io_buffer *io)
 {
+	/*
+	 * Serialize event signalling with the producer's event-reset path. This
+	 * prevents an error signal from being lost between the producer checking
+	 * output_error and resetting the buffer-space event.
+	 */
+	pthread_mutex_lock(&io->data_mutex);
 	os_atomic_set_bool(&io->output_error, true);
 
-	/* Wake a producer blocked on a full buffer and make shutdown/error
-	 * handling independent of whether the worker is waiting for new data. */
 	if (io->buffer_space_available_event)
 		os_event_signal(io->buffer_space_available_event);
 	if (io->new_data_available_event)
 		os_event_signal(io->new_data_available_event);
+	pthread_mutex_unlock(&io->data_mutex);
 }
 
 /* Must be called with data_mutex held. */
@@ -333,8 +338,8 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 				if (allocation_failed) {
 					blog(LOG_ERROR, "Unable to allocate a %zu-byte output block for '%s'",
 					     io->block_allocation_size, out->filename.array);
-					io_set_error(io);
 					pthread_mutex_unlock(&io->data_mutex);
+					io_set_error(io);
 					break;
 				}
 
