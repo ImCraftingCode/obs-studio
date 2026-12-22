@@ -252,18 +252,8 @@ void render_display(struct obs_display *display)
 	uint32_t background_color;
 	uint32_t frame_rate;
 
-	/* -------------------------------------------- */
-
 	pthread_mutex_lock(&display->draw_info_mutex);
-
-	cx = display->next_cx;
-	cy = display->next_cy;
-	update_color_space = display->update_color_space;
-	background_color = display->background_color;
 	frame_rate = display->frame_rate;
-
-	display->update_color_space = false;
-
 	pthread_mutex_unlock(&display->draw_info_mutex);
 
 	/* -------------------------------------------- */
@@ -277,6 +267,19 @@ void render_display(struct obs_display *display)
 		if (display->last_render_time_ns && now - display->last_render_time_ns < min_interval)
 			return;
 	}
+
+	/* -------------------------------------------- */
+
+	pthread_mutex_lock(&display->draw_info_mutex);
+
+	cx = display->next_cx;
+	cy = display->next_cy;
+	update_color_space = display->update_color_space;
+	background_color = display->background_color;
+
+	display->update_color_space = false;
+
+	pthread_mutex_unlock(&display->draw_info_mutex);
 
 	if (render_display_begin(display, cx, cy, update_color_space, background_color)) {
 		display->last_render_time_ns = os_gettime_ns();
