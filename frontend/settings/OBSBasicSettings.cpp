@@ -28,6 +28,7 @@
 #include <docks/YouTubeAppDock.hpp>
 #endif
 #include <util/windows/device-enum.h>
+#include <util/buffered-file-serializer.h>
 #include <utility/audio-encoders.hpp>
 #include <utility/BaseLexer.hpp>
 #include <utility/FFmpegCodec.hpp>
@@ -450,6 +451,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->simpleOutputPath,     EDIT_CHANGED,   OUTPUTS_CHANGED);
 	HookWidget(ui->simpleNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutRecFormat,   COMBO_CHANGED,  OUTPUTS_CHANGED);
+	HookWidget(ui->simpleOutStorageProfile, COMBO_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutputVBitrate, SCROLL_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutStrEncoder,  COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->simpleOutStrAEncoder, COMBO_CHANGED,  OUTPUTS_CHANGED);
@@ -490,6 +492,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->advOutRecPath,        EDIT_CHANGED,   OUTPUTS_CHANGED);
 	HookWidget(ui->advOutNoSpace,        CHECK_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecFormat,      COMBO_CHANGED,  OUTPUTS_CHANGED);
+	HookWidget(ui->advOutRecStorageProfile, COMBO_CHANGED, OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecEncoder,     COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecAEncoder,    COMBO_CHANGED,  OUTPUTS_CHANGED);
 	HookWidget(ui->advOutRecRescale,     CBEDIT_CHANGED, OUTPUTS_CHANGED);
@@ -912,6 +915,8 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	connect(ui->advOutRecTrack4, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecTrack5, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecTrack6, &QCheckBox::clicked, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
+	connect(ui->simpleOutRecFormat, &QComboBox::currentIndexChanged, this,
+		&OBSBasicSettings::SimpleRecordingQualityChanged);
 	connect(ui->advOutRecFormat, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 	connect(ui->advOutRecEncoder, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::AdvOutRecCheckWarnings);
 
@@ -1144,6 +1149,17 @@ void OBSBasicSettings::LoadFormats()
 	ui->advOutRecFormat->addItem(FORMAT_STR("fMOV"), "fragmented_mov");
 	ui->advOutRecFormat->addItem(FORMAT_STR("TS"), "mpegts");
 	ui->advOutRecFormat->addItem(FORMAT_STR("HLS"), "hls");
+
+	auto addStorageProfiles = [](QComboBox *combo) {
+		combo->addItem(QTStr("Basic.Settings.Output.StorageProfile.Balanced"),
+			       BUFFERED_FILE_STORAGE_BALANCED);
+		combo->addItem(QTStr("Basic.Settings.Output.StorageProfile.HDD"), BUFFERED_FILE_STORAGE_HDD);
+		combo->addItem(QTStr("Basic.Settings.Output.StorageProfile.SATA"),
+			       BUFFERED_FILE_STORAGE_SATA_SSD);
+		combo->addItem(QTStr("Basic.Settings.Output.StorageProfile.NVMe"), BUFFERED_FILE_STORAGE_NVME);
+	};
+	addStorageProfiles(ui->simpleOutStorageProfile);
+	addStorageProfiles(ui->advOutRecStorageProfile);
 
 #undef FORMAT_STR
 }
@@ -1823,6 +1839,11 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 
 	int idx = ui->simpleOutRecFormat->findData(format);
 	ui->simpleOutRecFormat->setCurrentIndex(idx);
+	idx = ui->simpleOutStorageProfile->findData(
+		config_get_int(main->Config(), "SimpleOutput", "RecStorageProfile"));
+	if (idx == -1)
+		idx = ui->simpleOutStorageProfile->findData(BUFFERED_FILE_STORAGE_BALANCED);
+	ui->simpleOutStorageProfile->setCurrentIndex(idx);
 
 	PopulateSimpleBitrates(ui->simpleOutputABitrate, isOpus);
 
@@ -2046,6 +2067,11 @@ void OBSBasicSettings::LoadAdvOutputRecordingSettings()
 
 	idx = ui->advOutRecFormat->findData(format);
 	ui->advOutRecFormat->setCurrentIndex(idx);
+	idx = ui->advOutRecStorageProfile->findData(
+		config_get_int(main->Config(), "AdvOut", "RecStorageProfile"));
+	if (idx == -1)
+		idx = ui->advOutRecStorageProfile->findData(BUFFERED_FILE_STORAGE_BALANCED);
+	ui->advOutRecStorageProfile->setCurrentIndex(idx);
 
 	ui->advOutRecTrack1->setChecked(tracks & (1 << 0));
 	ui->advOutRecTrack2->setChecked(tracks & (1 << 1));
@@ -4368,6 +4394,8 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveEdit(ui->simpleOutputPath, "SimpleOutput", "FilePath");
 	SaveCheckBox(ui->simpleNoSpace, "SimpleOutput", "FileNameWithoutSpace");
 	SaveComboData(ui->simpleOutRecFormat, "SimpleOutput", "RecFormat2");
+	config_set_int(main->Config(), "SimpleOutput", "RecStorageProfile",
+		       ui->simpleOutStorageProfile->currentData().toInt());
 	SaveCheckBox(ui->simpleOutAdvanced, "SimpleOutput", "UseAdvanced");
 	SaveComboData(ui->simpleOutPreset, "SimpleOutput", presetType);
 	SaveEdit(ui->simpleOutCustom, "SimpleOutput", "x264Settings");
@@ -4396,6 +4424,8 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveEdit(ui->advOutRecPath, "AdvOut", "RecFilePath");
 	SaveCheckBox(ui->advOutNoSpace, "AdvOut", "RecFileNameWithoutSpace");
 	SaveComboData(ui->advOutRecFormat, "AdvOut", "RecFormat2");
+	config_set_int(main->Config(), "AdvOut", "RecStorageProfile",
+		       ui->advOutRecStorageProfile->currentData().toInt());
 	SaveComboData(ui->advOutRecEncoder, "AdvOut", "RecEncoder");
 	SaveComboData(ui->advOutRecAEncoder, "AdvOut", "RecAudioEncoder");
 	SaveCombo(ui->advOutRecRescale, "AdvOut", "RecRescaleRes");
@@ -5630,6 +5660,9 @@ void OBSBasicSettings::AdvOutRecCheckCodecs()
 {
 	QString recFormat = ui->advOutRecFormat->currentData().toString();
 	QString recFormatName = ui->advOutRecFormat->currentText();
+	const bool showStorageProfile = recFormat == "hybrid_mp4" || recFormat == "hybrid_mov";
+	ui->advOutRecStorageProfile->setVisible(showStorageProfile);
+	ui->advOutRecStorageProfileLabel->setVisible(showStorageProfile);
 
 	/* Set tooltip if available */
 	QString tooltip = QTStr(QT_TO_UTF8(("Basic.Settings.Output.Format.TT." + recFormat)));
@@ -5901,6 +5934,11 @@ void OBSBasicSettings::SimpleRecordingQualityChanged()
 	ui->simpleOutRecAEncoderLabel->setVisible(showEncoder);
 	ui->simpleOutRecFormat->setVisible(!losslessQuality);
 	ui->simpleOutRecFormatLabel->setVisible(!losslessQuality);
+	const QString simpleFormat = ui->simpleOutRecFormat->currentData().toString();
+	const bool showStorageProfile = !losslessQuality &&
+					(simpleFormat == "hybrid_mp4" || simpleFormat == "hybrid_mov");
+	ui->simpleOutStorageProfile->setVisible(showStorageProfile);
+	ui->simpleOutStorageProfileLabel->setVisible(showStorageProfile);
 
 	UpdateMultitrackVideo();
 	SimpleRecordingEncoderChanged();
