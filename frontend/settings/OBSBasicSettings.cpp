@@ -70,6 +70,7 @@
 #include <QStandardItemModel>
 #include <QStringList>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <sstream>
@@ -2600,20 +2601,32 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 			UpdateSettingsWorkspaceInspector(control);
 	};
 	for (auto *combo : ui->settingsPages->findChildren<QComboBox *>()) {
+		const QPointer<QWidget> guardedCombo = combo;
 		connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
-			[this, updateFocusedControl, combo](int) { updateFocusedControl(combo); });
+			[this, updateFocusedControl, guardedCombo](int) {
+				updateFocusedControl(guardedCombo.data());
+			});
 	}
 	for (auto *button : ui->settingsPages->findChildren<QAbstractButton *>()) {
+		const QPointer<QWidget> guardedButton = button;
 		connect(button, &QAbstractButton::toggled, this,
-			[this, updateFocusedControl, button](bool) { updateFocusedControl(button); });
+			[this, updateFocusedControl, guardedButton](bool) {
+				updateFocusedControl(guardedButton.data());
+			});
 	}
 	for (auto *spin : ui->settingsPages->findChildren<QSpinBox *>()) {
+		const QPointer<QWidget> guardedSpin = spin;
 		connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
-			[this, updateFocusedControl, spin](int) { updateFocusedControl(spin); });
+			[this, updateFocusedControl, guardedSpin](int) {
+				updateFocusedControl(guardedSpin.data());
+			});
 	}
 	for (auto *slider : ui->settingsPages->findChildren<QAbstractSlider *>()) {
+		const QPointer<QWidget> guardedSlider = slider;
 		connect(slider, &QAbstractSlider::valueChanged, this,
-			[this, updateFocusedControl, slider](int) { updateFocusedControl(slider); });
+			[this, updateFocusedControl, guardedSlider](int) {
+				updateFocusedControl(guardedSlider.data());
+			});
 	}
 
 	UpdateSettingsWorkspacePage();
@@ -2792,12 +2805,17 @@ void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
 		return;
 
 	QWidget *target = focusedWidget;
-	if (!target || !page->isAncestorOf(target)) {
-		QWidget *focused = QApplication::focusWidget();
-		target = focused && page->isAncestorOf(focused) ? focused : settingsWorkspaceSelectedSection.data();
-	}
-	if (!target)
+	if (!target || !page->isAncestorOf(target))
 		target = settingsWorkspaceSelectedSection.data();
+
+	if (!target) {
+		settingsWorkspaceInspectorTitle->setText(QTStr("Basic.Settings.Workspace.Inspector"));
+		settingsWorkspaceInspectorDescription->setText(
+			QTStr("Basic.Settings.Workspace.Inspector.FocusPrompt"));
+		settingsWorkspaceInspectorSummary->setText(
+			QTStr("Basic.Settings.Workspace.Inspector.NoSummary"));
+		return;
+	}
 
 	QGroupBox *section = nullptr;
 	for (QWidget *ancestor = target; ancestor && ancestor != page; ancestor = ancestor->parentWidget()) {
