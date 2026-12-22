@@ -18,6 +18,7 @@
 #include "mp4-mux.h"
 
 #include <inttypes.h>
+#include <string.h>
 
 #include <obs-module.h>
 #include <util/platform.h>
@@ -91,6 +92,7 @@ struct mp4_output {
 	/* Protects chapter metadata and the total-byte counter. */
 	pthread_mutex_t mutex;
 
+	/* This is an additional 32 MiB packet backlog; serializer blocks have their own separate budget. */
 	/* Encoder callbacks only enqueue packet references; the worker owns the muxer. */
 	pthread_mutex_t record_queue_mutex;
 	os_event_t *record_queue_event;
@@ -405,6 +407,9 @@ static inline void apply_flag(int *flags, const char *value, int flag_value)
 static void parse_custom_options(struct mp4_output *out, const char *opts_str)
 {
 	int flags = MP4_USE_NEGATIVE_CTS;
+	out->buffer_size = 0;
+	out->chunk_size = 0;
+	out->enable_bpm = false;
 
 	struct obs_options opts = obs_parse_options(opts_str);
 
@@ -849,6 +854,9 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	bool destroying = out->destroying;
+	/* Include a late encoder error callback that may follow a forced stop request. */
+	if (out->record_stop_code)
+		stop_code = out->record_stop_code;
 	out->record_worker_done = true;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 
