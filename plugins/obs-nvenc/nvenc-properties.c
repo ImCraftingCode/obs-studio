@@ -788,7 +788,11 @@ static bool bframe_ref_mode_modified(obs_properties_t *props, obs_property_t *pr
 {
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
-	UNUSED_PARAMETER(settings);
+
+	/* The current UI mode supersedes a migrated legacy frameIntervalP value.
+	 * Otherwise the hidden legacy override could disagree with the displayed
+	 * B-frame count and make the visible hierarchical constraints misleading. */
+	obs_data_set_int(settings, "frame_interval_p_override", -1);
 	return true;
 }
 

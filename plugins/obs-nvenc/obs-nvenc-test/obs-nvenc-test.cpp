@@ -711,7 +711,7 @@ static bool iterative_selection_logic_tests()
 	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_TWO_FORCED_MODE) ||
 	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_THREE_FORCED_MODE))
 		return false;
-#ifdef NVENC_13_0_OR_LATER
+#if NVENCAPI_MAJOR_VERSION >= 13
 	if (nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE))
 		return false;
 #endif
