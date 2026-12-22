@@ -2535,8 +2535,22 @@ static void process_packets(struct mp4_mux *mux, struct mp4_track *track, uint64
 	for (size_t i = 0; i < count - end_offset; i++) {
 		struct encoder_packet *pkt = get_pkt_at(&track->packets, i);
 
-		if (!final_flush && packet_pts_usec(pkt) >= mux->next_frag_pts)
-			break;
+		if (!final_flush) {
+			/*
+			 * Audio packets are in presentation/decode order, so PTS identifies
+			 * the fragment boundary directly. Video packets are retained in
+			 * decode order, where PTS can move backwards around B-frames. End
+			 * the video fragment at the next random-access sample instead of
+			 * stopping at the first packet whose PTS crosses the boundary.
+			 * This keeps the keyframe and any following reordered pictures in
+			 * the same fragment while preserving decode order.
+			 */
+			bool at_fragment_boundary = track->type == TRACK_VIDEO
+						    ? (pkt->keyframe && packet_pts_usec(pkt) >= mux->next_frag_pts)
+						    : packet_pts_usec(pkt) >= mux->next_frag_pts;
+			if (at_fragment_boundary)
+				break;
+		}
 
 		uint32_t duration;
 		if (i < count - 1) {
