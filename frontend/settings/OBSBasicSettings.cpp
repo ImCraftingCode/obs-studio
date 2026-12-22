@@ -620,10 +620,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 #undef ADD_HOTKEY_FOCUS_TYPE
 
-	ui->simpleOutputVBitrate->setSingleStep(50);
-	ui->simpleOutputVBitrate->setSuffix(" Kbps");
-	ui->advOutFFVBitrate->setSingleStep(50);
-	ui->advOutFFVBitrate->setSuffix(" Kbps");
+	ui->simpleOutputVBitrate->setDecimals(3);
+	ui->simpleOutputVBitrate->setSingleStep(0.01);
+	ui->simpleOutputVBitrate->setSuffix(" MiB/s");
+	ui->advOutFFVBitrate->setDecimals(3);
+	ui->advOutFFVBitrate->setSingleStep(0.01);
+	ui->advOutFFVBitrate->setSuffix(" MiB/s");
 	ui->advOutFFABitrate->setSuffix(" Kbps");
 
 #if !defined(_WIN32) && !defined(ENABLE_SPARKLE_UPDATER)
@@ -718,7 +720,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 
 	connect(ui->streamDelaySec, &QSpinBox::valueChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(ui->outputMode, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
-	connect(ui->simpleOutputVBitrate, &QSpinBox::valueChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
+	connect(ui->simpleOutputVBitrate, &QDoubleSpinBox::valueChanged, this, &OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(ui->simpleOutputABitrate, &QComboBox::currentIndexChanged, this,
 		&OBSBasicSettings::UpdateStreamDelayEstimate);
 	connect(ui->advOutTrack1Bitrate, &QComboBox::currentIndexChanged, this,
@@ -1846,7 +1848,7 @@ void OBSBasicSettings::LoadSimpleOutputSettings()
 
 	ui->simpleOutputPath->setText(path);
 	ui->simpleNoSpace->setChecked(noSpace);
-	ui->simpleOutputVBitrate->setValue(videoBitrate);
+	ui->simpleOutputVBitrate->setValue((double)videoBitrate / 8388.608);
 
 	int idx = ui->simpleOutRecFormat->findData(format);
 	ui->simpleOutRecFormat->setCurrentIndex(idx);
@@ -2215,7 +2217,7 @@ void OBSBasicSettings::LoadAdvOutputFFmpegSettings()
 	ui->advOutFFURL->setText(QT_UTF8(url));
 	SelectFormat(ui->advOutFFFormat, format, mimeType);
 	ui->advOutFFMCfg->setText(muxCustom);
-	ui->advOutFFVBitrate->setValue(videoBitrate);
+	ui->advOutFFVBitrate->setValue((double)videoBitrate / 8388.608);
 	ui->advOutFFVGOPSize->setValue(gopSize);
 	ui->advOutFFUseRescale->setChecked(rescale);
 	ui->advOutFFIgnoreCompat->setChecked(codecCompat);
@@ -4424,7 +4426,7 @@ void OBSBasicSettings::SaveOutputSettings()
 		presetType = "Preset";
 	}
 
-	SaveSpinBox(ui->simpleOutputVBitrate, "SimpleOutput", "VBitrate");
+	config_set_int(main->Config(), "SimpleOutput", "VBitrate", qRound64(ui->simpleOutputVBitrate->value() * 8388.608));
 	SaveComboData(ui->simpleOutStrEncoder, "SimpleOutput", "StreamEncoder");
 	SaveComboData(ui->simpleOutStrAEncoder, "SimpleOutput", "StreamAudioEncoder");
 	SaveCombo(ui->simpleOutputABitrate, "SimpleOutput", "ABitrate");
@@ -4485,7 +4487,7 @@ void OBSBasicSettings::SaveOutputSettings()
 	SaveEdit(ui->advOutFFURL, "AdvOut", "FFURL");
 	SaveFormat(ui->advOutFFFormat);
 	SaveEdit(ui->advOutFFMCfg, "AdvOut", "FFMCustom");
-	SaveSpinBox(ui->advOutFFVBitrate, "AdvOut", "FFVBitrate");
+	config_set_int(main->Config(), "AdvOut", "FFVBitrate", qRound64(ui->advOutFFVBitrate->value() * 8388.608));
 	SaveSpinBox(ui->advOutFFVGOPSize, "AdvOut", "FFVGOPSize");
 	SaveCheckBox(ui->advOutFFUseRescale, "AdvOut", "FFRescale");
 	SaveCheckBox(ui->advOutFFIgnoreCompat, "AdvOut", "FFIgnoreCompat");
@@ -5800,7 +5802,7 @@ static inline QString MakeMemorySizeString(int bitrate, int seconds)
 void OBSBasicSettings::UpdateSimpleOutStreamDelayEstimate()
 {
 	int seconds = ui->streamDelaySec->value();
-	int vBitrate = ui->simpleOutputVBitrate->value();
+	int vBitrate = qRound64(ui->simpleOutputVBitrate->value() * 8388.608);
 	int aBitrate = ui->simpleOutputABitrate->currentText().toInt();
 
 	QString msg = MakeMemorySizeString(vBitrate + aBitrate, seconds);
@@ -6138,7 +6140,7 @@ void OBSBasicSettings::SimpleReplayBufferChanged()
 		}
 	}
 
-	int vbitrate = ui->simpleOutputVBitrate->value();
+	int vbitrate = qRound64(ui->simpleOutputVBitrate->value() * 8388.608);
 	int seconds = ui->simpleRBSecMax->value();
 
 	// Set maximum to 75% of installed memory
@@ -6363,7 +6365,7 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 	if (enforceBitrate && service) {
 		OBSDataAutoRelease videoSettings = obs_data_create();
 		OBSDataAutoRelease audioSettings = obs_data_create();
-		int oldVBitrate = ui->simpleOutputVBitrate->value();
+		int oldVBitrate = qRound64(ui->simpleOutputVBitrate->value() * 8388.608);
 		int oldABitrate = ui->simpleOutputABitrate->currentText().toInt();
 		obs_data_set_int(videoSettings, "bitrate", oldVBitrate);
 		obs_data_set_int(audioSettings, "bitrate", oldABitrate);

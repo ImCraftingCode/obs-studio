@@ -2553,15 +2553,18 @@
                         </widget>
                        </item>
                        <item row="0" column="1">
-                        <widget class="OBS::SpinBox" name="simpleOutputVBitrate">
+                        <widget class="QDoubleSpinBox" name="simpleOutputVBitrate">
+                         <property name="decimals"><number>3</number></property>
+                         <property name="singleStep"><double>0.01</double></property>
+                         <property name="suffix"><string notr="true"> MiB/s</string></property>
                          <property name="minimum">
-                          <number>200</number>
+                          <double>0.024</double>
                          </property>
                          <property name="maximum">
-                          <number>1000000</number>
+                          <double>119.209</double>
                          </property>
                          <property name="value">
-                          <number>2000</number>
+                          <double>0.238</double>
                          </property>
                         </widget>
                        </item>
@@ -4671,15 +4674,18 @@
                                 </widget>
                                </item>
                                <item row="7" column="1">
-                                <widget class="OBS::SpinBox" name="advOutFFVBitrate">
+                                <widget class="QDoubleSpinBox" name="advOutFFVBitrate">
+                                 <property name="decimals"><number>3</number></property>
+                                 <property name="singleStep"><double>0.01</double></property>
+                                 <property name="suffix"><string notr="true"> MiB/s</string></property>
                                  <property name="minimum">
-                                  <number>0</number>
+                                  <double>0.000</double>
                                  </property>
                                  <property name="maximum">
-                                  <number>1000000000</number>
+                                  <double>119209.290</double>
                                  </property>
                                  <property name="value">
-                                  <number>2500</number>
+                                  <double>0.298</double>
                                  </property>
                                 </widget>
                                </item>
