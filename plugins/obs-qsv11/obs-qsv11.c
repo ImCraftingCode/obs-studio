@@ -391,10 +391,10 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 
 	obs_property_set_modified_callback(prop, rate_control_modified);
 
-	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
+	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388.608, 65535.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(prop, " MiB/s");
 
-	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
+	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388.608, 65535.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(prop, " MiB/s");
 
 	if (ver >= 2) {

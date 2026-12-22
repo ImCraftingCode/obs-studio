@@ -192,7 +192,7 @@ static obs_properties_t *obs_x264_props(void *unused)
 
 	obs_property_set_modified_callback(list, rate_control_modified);
 
-	p = obs_properties_add_float(props, "bitrate_mibs", TEXT_BITRATE, 50000.0 / 8388608.0, 10000000.0 / 8388.608, 0.001);
+	p = obs_properties_add_float(props, "bitrate_mibs", TEXT_BITRATE, 50000.0 / 8388.608, 10000000.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_bool(props, "use_bufsize", TEXT_CUSTOM_BUF);

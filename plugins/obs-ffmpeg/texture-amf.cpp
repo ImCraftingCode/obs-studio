@@ -1268,7 +1268,7 @@ static obs_properties_t *amf_properties_internal(amf_codec_type codec)
 
 	obs_property_set_modified_callback(p, rate_control_modified);
 
-	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 100000.0 / 8388.608, 0.001);
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388.608, 100000.0 / 8388.608, 0.001);
 	obs_property_float_set_suffix(p, " MiB/s");
 
 	obs_properties_add_int(props, "cqp", obs_module_text("NVENC.CQLevel"), 0,
