@@ -85,7 +85,13 @@ static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint
 	CU_CHECK(cu->cuMemcpy2D(&m))
 
 unmap:
-	cu->cuGraphicsUnmapResources(2, mapped_tex, 0);
+	{
+		CUresult unmap_result = cu->cuGraphicsUnmapResources(2, mapped_tex, 0);
+		if (unmap_result != CUDA_SUCCESS) {
+			error("cuGraphicsUnmapResources failed (CUDA error %d)", (int)unmap_result);
+			return false;
+		}
+	}
 
 	return success;
 }

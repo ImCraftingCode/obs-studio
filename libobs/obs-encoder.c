@@ -430,6 +430,11 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 	if (encoder->encoder_group) {
 		struct obs_encoder_group *group = encoder->encoder_group;
 		pthread_mutex_lock(&group->mutex);
+		const bool reconfigure_pending =
+			group->reconfigure_request != 0 &&
+			(group->encoders_updated_next_pts != group->num_encoders_started ||
+			 group->encoders_reconfigured != group->num_encoders_started ||
+			 group->reconfigure_again);
 		if (--group->num_encoders_started == 0) {
 			group->start_timestamp = 0;
 			group->frame_rate_divisors_lcm = 1;
@@ -449,8 +454,10 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 					group->frame_rate_divisors_lcm =
 						lcm(group->frame_rate_divisors_lcm, member->frame_rate_divisor);
 			}
-			group->next_pts = 0;
-			encoder_group_new_reconfigure_request(group);
+			if (reconfigure_pending) {
+				group->next_pts = 0;
+				encoder_group_new_reconfigure_request(group);
+			}
 		}
 		pthread_mutex_unlock(&group->mutex);
 	}
@@ -1415,9 +1422,16 @@ static void full_stop_internal(struct obs_encoder *encoder, bool check_generatio
 	}
 	pthread_mutex_unlock(&encoder->outputs_mutex);
 
-	/* Do not hold init_mutex while asking outputs to stop. Serialize only the
-	 * actual disconnection, and reject a stale failure from an earlier run. */
-	pthread_mutex_lock(&encoder->init_mutex);
+	/* Do not hold init_mutex while asking outputs to stop. The legacy raw
+	 * encoder failure path deliberately does not acquire it because output
+	 * shutdown can take video callback locks in the opposite order. Only the
+	 * deferred GPU failure path serializes against start/stop here. */
+	if (check_generation) {
+		if (os_atomic_load_long(&encoder->connection_generation) != generation)
+			return;
+		pthread_mutex_lock(&encoder->init_mutex);
+	}
+
 	if ((!check_generation ||
 	     os_atomic_load_long(&encoder->connection_generation) == generation) &&
 	    encoder_active(encoder)) {
@@ -1427,7 +1441,9 @@ static void full_stop_internal(struct obs_encoder *encoder, bool check_generatio
 
 		remove_connection(encoder, false);
 	}
-	pthread_mutex_unlock(&encoder->init_mutex);
+
+	if (check_generation)
+		pthread_mutex_unlock(&encoder->init_mutex);
 }
 
 void full_stop(struct obs_encoder *encoder)
