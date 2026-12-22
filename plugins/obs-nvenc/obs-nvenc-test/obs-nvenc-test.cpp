@@ -729,6 +729,17 @@ static bool iterative_selection_logic_tests()
 	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_TWO_FORCED_MODE) ||
 	    nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_THREE_FORCED_MODE))
 		return false;
+	if (!nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_AUTO_MODE, 0) ||
+	    !nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_DISABLE_MODE, 0) ||
+	    nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_TWO_FORCED_MODE, 1) ||
+	    !nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_THREE_FORCED_MODE, 2))
+		return false;
+#ifdef NVENC_13_0_OR_LATER
+	if (!nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 2) ||
+	    !nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 3) ||
+	    nvenc_split_mode_engine_count_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE, 1))
+		return false;
+#endif
 #if NVENCAPI_MAJOR_VERSION >= 13
 	if (nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE))
 		return false;
