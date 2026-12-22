@@ -16,6 +16,7 @@
 ******************************************************************************/
 
 #include "mp4-mux-internal.h"
+#include "mp4-record-budget.h"
 
 #include "rtmp-hevc.h"
 #include "rtmp-av1.h"
@@ -27,6 +28,7 @@
 #include <util/platform.h>
 #include <util/array-serializer.h>
 
+#include <stdint.h>
 #include <time.h>
 
 /*
@@ -2910,7 +2912,7 @@ void mp4_mux_destroy(struct mp4_mux *mux)
 	bfree(mux);
 }
 
-bool mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *pkt)
+enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *pkt)
 {
 	struct mp4_track *track = NULL;
 	struct encoder_packet parsed_packet;
@@ -2921,44 +2923,55 @@ bool mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *pkt)
 		struct mp4_track *tmp = &mux->tracks.array[i];
 
 		fragment_ready = fragment_ready && tmp->last_pts_usec >= mux->next_frag_pts;
-
 		if (tmp->encoder == pkt->encoder)
 			track = tmp;
 	}
 
 	if (!track) {
-		warn("Could not find track for packet of type %s with "
-		     "track id %zu!",
+		warn("Could not find track for packet of type %s with track id %zu!",
 		     type == OBS_ENCODER_VIDEO ? "video" : "audio", pkt->track_idx);
-		return false;
+		return MP4_MUX_SUBMIT_ERROR;
 	}
 
-	/* If all tracks have caught up to the keyframe we want to fragment on,
-	 * flush the current fragment to disk. */
 	if (fragment_ready)
 		mp4_flush_fragment(mux);
 
 	if (type == OBS_ENCODER_AUDIO) {
 		obs_encoder_packet_ref(&parsed_packet, pkt);
 	} else {
-		if (track->codec == CODEC_H264)
+		switch (track->codec) {
+		case CODEC_H264:
 			obs_parse_avc_packet(&parsed_packet, pkt);
-		else if (track->codec == CODEC_HEVC)
+			break;
+		case CODEC_HEVC:
 			obs_parse_hevc_packet(&parsed_packet, pkt);
-		else if (track->codec == CODEC_AV1)
+			break;
+		case CODEC_AV1:
 			obs_parse_av1_packet(&parsed_packet, pkt);
-		else if (track->codec == CODEC_PRORES)
+			break;
+		case CODEC_PRORES:
 			obs_encoder_packet_ref(&parsed_packet, pkt);
-
-		/* Set fragmentation PTS if packet is keyframe and PTS > 0 */
-		if (parsed_packet.keyframe && parsed_packet.pts > 0) {
-			mux->next_frag_pts = packet_pts_usec(&parsed_packet);
+			break;
+		default:
+			warn("Unsupported codec while submitting packet to the MP4/MOV muxer.");
+			return MP4_MUX_SUBMIT_ERROR;
 		}
 	}
 
-	track_insert_packet(track, &parsed_packet);
+	size_t retained_bytes = mp4_mux_get_pending_packet_bytes(mux);
+	size_t packet_bytes = parsed_packet.size > SIZE_MAX - sizeof(parsed_packet)
+				      ? SIZE_MAX
+				      : parsed_packet.size + sizeof(parsed_packet);
+	if (!mp4_record_fragment_can_accept(retained_bytes, packet_bytes)) {
+		obs_encoder_packet_release(&parsed_packet);
+		return MP4_MUX_SUBMIT_FRAGMENT_LIMIT;
+	}
 
-	return true;
+	if (type == OBS_ENCODER_VIDEO && parsed_packet.keyframe && parsed_packet.pts > 0)
+		mux->next_frag_pts = packet_pts_usec(&parsed_packet);
+
+	track_insert_packet(track, &parsed_packet);
+	return MP4_MUX_SUBMIT_SUCCESS;
 }
 
 bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name)

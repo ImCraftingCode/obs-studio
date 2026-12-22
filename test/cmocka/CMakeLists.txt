@@ -28,3 +28,9 @@ target_include_directories(test_os_path PRIVATE ${CMOCKA_INCLUDE_DIR})
 target_link_libraries(test_os_path PRIVATE OBS::libobs ${CMOCKA_LIBRARIES})
 
 add_test(test_os_path ${CMAKE_CURRENT_BINARY_DIR}/test_os_path)
+
+# Hybrid MP4 recording admission-budget tests
+add_executable(test_mp4_record_budget test_mp4_record_budget.c)
+target_include_directories(test_mp4_record_budget PRIVATE ${CMOCKA_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/plugins/obs-outputs)
+target_link_libraries(test_mp4_record_budget PRIVATE ${CMOCKA_LIBRARIES})
+add_test(test_mp4_record_budget ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_record_budget)

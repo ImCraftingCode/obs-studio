@@ -24,8 +24,13 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageStatus = nullptr;
 	QLabel *storageDestination = nullptr;
 	QLabel *storageProfile = nullptr;
-	QProgressBar *storagePacketQueueProgress = nullptr;
-	QLabel *storagePacketQueueText = nullptr;
+	QProgressBar *storageWorkerQueueProgress = nullptr;
+	QLabel *storageWorkerQueueText = nullptr;
+	QLabel *storageWorkerInFlightText = nullptr;
+	QProgressBar *storageMuxerPendingProgress = nullptr;
+	QLabel *storageMuxerPendingText = nullptr;
+	QProgressBar *storageRetainedProgress = nullptr;
+	QLabel *storageRetainedText = nullptr;
 	QProgressBar *storageWriterPendingProgress = nullptr;
 	QLabel *storageWriterPendingText = nullptr;
 	QLabel *storageWriterAllocation = nullptr;
@@ -79,7 +84,6 @@ class OBSBasicStats : public QFrame {
 	uint64_t storageLastWriteCount = 0;
 	uint64_t storageLastProducerWaitNs = 0;
 	uint64_t storageLastProducerWaitCount = 0;
-	uint64_t storageObservedPeakQueueBytes = 0;
 	uint64_t storageObservedPeakWriterBytes = 0;
 
 	virtual void closeEvent(QCloseEvent *event) override;

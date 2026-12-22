@@ -46,6 +46,7 @@ target_sources(
     mp4-mux-internal.h
     mp4-mux.c
     mp4-mux.h
+    mp4-record-budget.h
     mp4-output.c
     net-if.c
     net-if.h
