@@ -968,12 +968,14 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (multipass)
 		set_property_enabled(props, "multipass", !lossless && !hierarchical);
 
-	const bool split_supported = caps->engines > 1 && !has_broken_split_encoding() &&
+	const bool split_driver_healthy = !has_broken_split_encoding();
+	const bool split_supported = split_driver_healthy && caps->engines > 1 &&
 				     is_codec_supported_for_device(CODEC_AV1, device);
 #ifdef NVENC_12_1_OR_LATER
 	int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
 	const bool selected_split_mode_valid =
 		selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE ||
+		(selected_split_mode == NV_ENC_SPLIT_AUTO_MODE && split_driver_healthy) ||
 		(split_supported &&
 		 nvenc_split_mode_engine_count_valid(selected_split_mode, caps->engines));
 	if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
@@ -991,8 +993,11 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 #ifdef NVENC_12_1_OR_LATER
 		/* Hierarchical AV1 permits Auto or Disabled split mode; only forced
 		 * split modes are unavailable. Iterative encoding locks the control. */
-		set_property_enabled(props, "split_encode", split_supported && !iterative);
-		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
+		set_property_enabled(props, "split_encode", !iterative);
+		/* AUTO is valid with one encoder or without split-capable hardware: it
+		 * simply does not activate implicit splitting in those configurations. */
+		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE,
+				   !split_driver_healthy);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE,
 				   !split_supported || hierarchical);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE,
