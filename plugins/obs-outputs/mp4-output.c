@@ -1021,7 +1021,8 @@ static inline bool submit_packet(struct mp4_output *out, struct encoder_packet *
 
 static bool mp4_record_split_mark_track_seen(struct mp4_output *out, const struct encoder_packet *packet)
 {
-	if (packet->type == OBS_ENCODER_VIDEO && packet->track_idx < MAX_OUTPUT_VIDEO_ENCODERS &&
+	if (packet->type == OBS_ENCODER_VIDEO && packet->keyframe &&
+	    packet->track_idx < MAX_OUTPUT_VIDEO_ENCODERS &&
 	    out->split_video_required[packet->track_idx] && !out->split_video_seen[packet->track_idx]) {
 		out->split_video_seen[packet->track_idx] = true;
 		out->split_video_seen_count++;
@@ -1063,15 +1064,19 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 
 	if (out->split_file_enabled) {
 		if (out->split_buffer.num) {
-			int64_t pts_usec = packet_pts_usec(packet);
-			struct mp4_record_item *first_item = out->split_buffer.array;
-			int64_t first_pts_usec = packet_pts_usec(&first_item->packet);
+			/*
+			 * The worker receives encoded packets in decode order. Split
+			 * using DTS, not PTS: B-frames may have an earlier presentation
+			 * timestamp while depending on the keyframe already queued for
+			 * the new segment.
+			 */
+			const int64_t boundary_dts_usec = out->split_buffer.array[0].packet.dts_usec;
 
-			if (pts_usec >= first_pts_usec) {
+			if (packet->dts_usec >= boundary_dts_usec) {
 				/*
-				 * Mark the first packet from each configured track that
-				 * reaches the primary-video split PTS. Earlier packets and
-				 * repeated packets from already-seen tracks stay buffered.
+				 * Mark the first keyframe from each configured video track,
+				 * and the first audio packet, at or beyond the primary-video
+				 * split DTS. Earlier packets remain in the old segment.
 				 */
 				const bool newly_seen = mp4_record_split_mark_track_seen(out, packet);
 				if (!mp4_record_split_boundary_ready(out)) {
@@ -1080,10 +1085,11 @@ static bool mp4_record_process_packet(struct mp4_output *out, struct mp4_record_
 				}
 
 				/*
-				 * The last track's boundary packet remains in the current
+				 * The final track's boundary packet remains in the current
 				 * worker item, so it is submitted once after the new muxer
-				 * opens. If all tracks were already seen, this packet is the
-				 * first packet wholly after the boundary.
+				 * opens. All video tracks therefore begin the new segment
+				 * with a keyframe; earlier decode dependencies stay in the
+				 * previous segment.
 				 */
 				UNUSED_PARAMETER(newly_seen);
 
