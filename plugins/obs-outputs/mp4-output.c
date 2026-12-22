@@ -86,7 +86,11 @@ struct mp4_output {
 	/* Protects chapter metadata and the total-byte counter. */
 	pthread_mutex_t mutex;
 
-	/* This is an additional 32 MiB packet backlog; serializer blocks have their own separate budget. */
+	/*
+	 * The backlog budget includes queued/in-flight/muxer-retained packet
+	 * payloads and per-packet reference metadata. The fixed ring allocation
+	 * and buffered serializer block pool are separate, bounded allocations.
+	 */
 	/* Encoder callbacks only enqueue packet references; the worker owns the muxer. */
 	pthread_mutex_t record_queue_mutex;
 	os_event_t *record_queue_event;
@@ -202,7 +206,7 @@ static enum mp4_record_queue_result mp4_record_queue_packet(struct mp4_output *o
 							    bool has_chapter_tick, uint64_t chapter_cts)
 {
 	struct mp4_record_item item = {0};
-	item.byte_size = packet->size;
+	item.byte_size = packet->size > SIZE_MAX - sizeof(item) ? SIZE_MAX : packet->size + sizeof(item);
 	item.queue_accounted = true;
 	item.has_chapter_tick = has_chapter_tick;
 	item.chapter_cts = chapter_cts;
