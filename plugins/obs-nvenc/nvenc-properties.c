@@ -556,6 +556,31 @@ static void set_property_enabled(obs_properties_t *props, const char *property_n
 		obs_property_set_enabled(property, enabled);
 }
 
+static bool nvenc_rate_control_supported_for_caps(const struct encoder_caps *caps, const char *rate_control)
+{
+	if (astrcmpi(rate_control, "CBR") == 0)
+		return nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CBR);
+	if (astrcmpi(rate_control, "CQP") == 0)
+		return nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP);
+	if (astrcmpi(rate_control, "VBR") == 0 || astrcmpi(rate_control, "CQVBR") == 0)
+		return nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_VBR);
+	if (astrcmpi(rate_control, "lossless") == 0)
+		return caps->lossless &&
+		       nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP);
+	return false;
+}
+
+static const char *nvenc_first_supported_rate_control(const struct encoder_caps *caps)
+{
+	if (nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CBR))
+		return "CBR";
+	if (nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_VBR))
+		return "VBR";
+	if (nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP))
+		return "CQP";
+	return NULL;
+}
+
 static const char *const nvenc_codec_properties[] = {
 	"rate_control", "bitrate", "max_bitrate", "target_quality", "cqp", "keyint_sec",
 	"preset", "tune", "multipass", "profile", "lookahead", "lookahead_depth",
@@ -592,21 +617,20 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		return;
 	}
 
+	/* A saved profile may contain options unsupported by the newly selected
+	 * GPU. Replace only invalid selections; do not alter valid settings. */
+	const char *rate_control = obs_data_get_string(settings, "rate_control");
+	if (!nvenc_rate_control_supported_for_caps(caps, rate_control)) {
+		const char *fallback_rate_control = nvenc_first_supported_rate_control(caps);
+		if (fallback_rate_control)
+			obs_data_set_string(settings, "rate_control", fallback_rate_control);
+	}
 	bool lossless = astrcmpi(obs_data_get_string(settings, "rate_control"), "lossless") == 0;
 	bool uhq = !lossless && astrcmpi(obs_data_get_string(settings, "tune"), "uhq") == 0;
 
-	/* A saved profile may contain options unsupported by the newly selected
-	 * GPU. Replace those stale selections with safe values before exposing the
-	 * properties, rather than leaving an unusable selection in the UI. */
 	if (uhq && !caps->uhq) {
 		obs_data_set_string(settings, "tune", "hq");
 		uhq = false;
-	}
-	if (lossless &&
-	    (!caps->lossless ||
-	     !nvenc_rate_control_mode_supported(caps->rate_control_modes, NV_ENC_PARAMS_RC_CONSTQP))) {
-		obs_data_set_string(settings, "rate_control", "CBR");
-		lossless = false;
 	}
 
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
