@@ -47,6 +47,7 @@
 #include <QAbstractSlider>
 #include <QApplication>
 #include <QCheckBox>
+#include <QGuiApplication>
 #include <QComboBox>
 #include <QCompleter>
 #include <QFont>
@@ -64,6 +65,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QStringList>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
@@ -2548,6 +2550,28 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 		}
 	});
 
+	auto updateFocusedControl = [this](QWidget *control) {
+		QWidget *focused = QApplication::focusWidget();
+		if (focused && control && (control == focused || control->isAncestorOf(focused)))
+			UpdateSettingsWorkspaceInspector(control);
+	};
+	for (auto *combo : ui->settingsPages->findChildren<QComboBox *>()) {
+		connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+			[this, updateFocusedControl, combo](int) { updateFocusedControl(combo); });
+	}
+	for (auto *button : ui->settingsPages->findChildren<QAbstractButton *>()) {
+		connect(button, &QAbstractButton::toggled, this,
+			[this, updateFocusedControl, button](bool) { updateFocusedControl(button); });
+	}
+	for (auto *spin : ui->settingsPages->findChildren<QSpinBox *>()) {
+		connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
+			[this, updateFocusedControl, spin](int) { updateFocusedControl(spin); });
+	}
+	for (auto *slider : ui->settingsPages->findChildren<QAbstractSlider *>()) {
+		connect(slider, &QAbstractSlider::valueChanged, this,
+			[this, updateFocusedControl, slider](int) { updateFocusedControl(slider); });
+	}
+
 	UpdateSettingsWorkspacePage();
 }
 
@@ -4779,39 +4803,41 @@ void OBSBasicSettings::showEvent(QShowEvent *event)
 {
 	QDialog::showEvent(event);
 
-	if (!settingsDialogGeometryInitialized) {
-		QScreen *targetScreen = screen();
-		if (!targetScreen)
-			targetScreen = QGuiApplication::primaryScreen();
+	QScreen *targetScreen = screen();
+	if (!targetScreen)
+		targetScreen = QGuiApplication::primaryScreen();
 
-		if (targetScreen) {
-			const QRect available = targetScreen->availableGeometry();
-			const int titleBarHeight = QApplication::style()->pixelMetric(QStyle::PM_TitleBarHeight);
-			const int maximumWidth = qMax(520, available.width() - 32);
-			const int maximumHeight = qMax(420, available.height() - titleBarHeight - 24);
-			const int minimumWidth = qMin(940, maximumWidth);
-			const int minimumHeight = qMin(640, maximumHeight);
+	if (targetScreen) {
+		const QRect available = targetScreen->availableGeometry();
+		const int titleBarHeight = QApplication::style()->pixelMetric(QStyle::PM_TitleBarHeight);
+		const int maximumWidth = qMax(520, available.width() - 32);
+		const int maximumHeight = qMax(420, available.height() - titleBarHeight - 24);
+		const int minimumWidth = qMin(940, maximumWidth);
+		const int minimumHeight = qMin(640, maximumHeight);
 
-			setMinimumSize(minimumWidth, minimumHeight);
+		setMinimumSize(minimumWidth, minimumHeight);
 
-			const int defaultWidth = qBound(minimumWidth, qMin(1500, qRound(available.width() * 0.88)),
-							maximumWidth);
-			const int defaultHeight = qBound(minimumHeight, qMin(1000, qRound(available.height() * 0.88)),
-							 maximumHeight);
+		const int defaultWidth = qBound(minimumWidth, qMin(1500, qRound(available.width() * 0.88)),
+						maximumWidth);
+		const int defaultHeight = qBound(minimumHeight, qMin(1000, qRound(available.height() * 0.88)),
+						 maximumHeight);
 
-			int requestedWidth = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogWidth");
-			int requestedHeight = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogHeight");
+		int requestedWidth = width();
+		int requestedHeight = height();
+		if (!settingsDialogGeometryInitialized) {
+			requestedWidth = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogWidth");
+			requestedHeight = config_get_int(App()->GetUserConfig(), "BasicWindow", "SettingsDialogHeight");
 			if (requestedWidth <= 0)
 				requestedWidth = defaultWidth;
 			if (requestedHeight <= 0)
 				requestedHeight = defaultHeight;
-
-			resize(qBound(minimumWidth, requestedWidth, maximumWidth),
-			       qBound(minimumHeight, requestedHeight, maximumHeight));
 		}
 
-		settingsDialogGeometryInitialized = true;
+		resize(qBound(minimumWidth, requestedWidth, maximumWidth),
+		       qBound(minimumHeight, requestedHeight, maximumHeight));
 	}
+
+	settingsDialogGeometryInitialized = true;
 
 	UpdateSettingsWorkspacePage();
 	UpdateSettingsWorkspaceLayout();
