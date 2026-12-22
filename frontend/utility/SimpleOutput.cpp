@@ -1,6 +1,7 @@
 #include "SimpleOutput.hpp"
 
 #include <utility/audio-encoders.hpp>
+#include <util/buffered-file-serializer.h>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
 #include <widgets/OBSBasic.hpp>
 
@@ -882,6 +883,17 @@ bool SimpleOutput::ConfigureRecording(bool updateReplayBuffer)
 	if (updateReplayBuffer) {
 		obs_output_update(replayBuffer, settings);
 	} else {
+		/*
+		 * The storage profile is a Hybrid MP4/MOV file-output policy. It is
+		 * deliberately not applied to replay-buffer or FFmpeg outputs.
+		 */
+		if (!ffmpegOutput && (strcmp(format, "hybrid_mp4") == 0 || strcmp(format, "hybrid_mov") == 0)) {
+			int storageProfile = config_get_int(main->Config(), "SimpleOutput", "RecStorageProfile");
+			if (storageProfile < BUFFERED_FILE_STORAGE_BALANCED ||
+			    storageProfile > BUFFERED_FILE_STORAGE_NVME)
+				storageProfile = BUFFERED_FILE_STORAGE_BALANCED;
+			obs_data_set_int(settings, "storage_profile", storageProfile);
+		}
 		obs_output_update(fileOutput, settings);
 	}
 
