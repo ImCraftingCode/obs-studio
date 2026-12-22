@@ -1360,10 +1360,10 @@ static bool iterative_selection_logic_tests()
 	    nvenc_iterative_roi_qp_delta(true, NAN) != 0)
 		return false;
 
-	/* Measurement and search inputs reject NaN/Inf and unsafe integer ranges. */
+	/* Reject non-finite measurements, but allow a finite candidate to replace a non-finite incumbent. */
 	struct nvenc_iterative_measurement non_finite = {NAN, 128, 0, 0, true, true};
 	if (nvenc_iterative_candidate_better(&non_finite, &below[2], target) ||
-	    nvenc_iterative_candidate_better(&below[2], &non_finite, target) ||
+	    !nvenc_iterative_candidate_better(&below[2], &non_finite, target) ||
 	    nvenc_iterative_next_qp_delta(NULL, 1, target, -51, 51, &next_delta) ||
 	    nvenc_iterative_next_qp_delta(&below[0], 1, NAN, -51, 51, &next_delta) ||
 	    nvenc_iterative_next_qp_delta(&below[0], 1, target, INT32_MIN, INT32_MAX, &next_delta))
@@ -1384,13 +1384,10 @@ static bool iterative_selection_logic_tests()
 
 int main(int argc, char **argv)
 {
-	if (!iterative_selection_logic_tests())
-		return 1;
-
-	/* Run the pure iterative state/selection tests without requiring an NVENC
-	 * device, CUDA driver or NVML installation. */
+	/* Run pure logic tests only when explicitly requested by CTest or a developer.
+	 * The production capability probe must run independently of these tests. */
 	if (argc == 2 && string_view(argv[1]) == "--logic-only")
-		return 0;
+		return iterative_selection_logic_tests() ? 0 : 1;
 
 	future<int> f = async(launch::async, check_thread);
 	future_status status = f.wait_for(2.5s);
