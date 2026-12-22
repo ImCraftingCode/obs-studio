@@ -793,13 +793,13 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 			obs_property_int_set_limits(bframes, 0, max(0, caps->bframes), 1);
 		}
 		/* B-frame structure is fixed for the lifetime of an active encoder. */
-		set_property_enabled(props, "bf", !uhq && !lossless && !iterative);
+		set_property_enabled(props, "bf", !uhq && !lossless);
 	}
 
 	obs_property_t *bref = obs_properties_get(props, "bframe_ref_mode");
 	if (bref) {
 		set_property_enabled(props, "bframe_ref_mode",
-				     !uhq && !lossless && !iterative && effective_bframes > 0);
+				     !uhq && !lossless && effective_bframes > 0);
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_EACH,
 					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_EACH));
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_MIDDLE,
@@ -835,23 +835,30 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
 #ifdef NVENC_12_1_OR_LATER
-		if (iterative) {
-			obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
-			set_property_enabled(props, "split_encode", false);
-		} else {
-			set_property_enabled(props, "split_encode", !lossless && !uhq && split_supported);
-			if (hierarchical) {
-				const int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
-				if (!nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
-					obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
-				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE, true);
-				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE, true);
-				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE, true);
+		int selected_split_mode = (int)obs_data_get_int(settings, "split_encode");
+		bool selected_split_mode_valid = selected_split_mode == NV_ENC_SPLIT_DISABLE_MODE;
+		if (selected_split_mode == NV_ENC_SPLIT_AUTO_MODE)
+			selected_split_mode_valid = true;
+		else if (selected_split_mode == NV_ENC_SPLIT_AUTO_FORCED_MODE ||
+			 selected_split_mode == NV_ENC_SPLIT_TWO_FORCED_MODE)
+			selected_split_mode_valid = split_supported;
+		else if (selected_split_mode == NV_ENC_SPLIT_THREE_FORCED_MODE)
+			selected_split_mode_valid = split_supported && caps->engines >= 3;
 #ifdef NVENC_13_0_OR_LATER
-				set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE, true);
+		else if (selected_split_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE)
+			selected_split_mode_valid = split_supported && caps->engines >= 4;
 #endif
-			}
-		}
+		if (!split_supported && selected_split_mode != NV_ENC_SPLIT_DISABLE_MODE)
+			selected_split_mode_valid = false;
+		if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
+			selected_split_mode_valid = false;
+		if (!selected_split_mode_valid)
+			selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
+		if (iterative)
+			selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
+		obs_data_set_int(settings, "split_encode", selected_split_mode);
+		set_property_enabled(props, "split_encode", split_supported && !iterative && !hierarchical);
+
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_MODE, !split_supported);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_AUTO_FORCED_MODE,
 				   !split_supported || hierarchical);
@@ -863,6 +870,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE,
 				   !split_supported || hierarchical || caps->engines < 4);
 #endif
+#else
+		set_property_enabled(props, "split_encode", false);
 #endif
 	}
 }
@@ -958,6 +967,20 @@ static bool bframe_ref_mode_modified_device(void *priv, obs_properties_t *props,
 					    obs_data_t *settings)
 {
 	return nvenc_modified_with_device_caps(priv, props, property, settings, bframe_ref_mode_modified);
+}
+
+static bool split_encode_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	UNUSED_PARAMETER(settings);
+	return true;
+}
+
+static bool split_encode_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
+					 obs_data_t *settings)
+{
+	return nvenc_modified_with_device_caps(priv, props, property, settings, split_encode_modified);
 }
 
 obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *settings)
@@ -1185,6 +1208,8 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 
 		obs_property_list_add_int(p, obs_module_text("SplitEncode.Auto"), NV_ENC_SPLIT_AUTO_MODE);
 		obs_property_list_add_int(p, obs_module_text("SplitEncode.Disabled"), NV_ENC_SPLIT_DISABLE_MODE);
+		obs_property_set_modified_callback2(p, split_encode_modified_device,
+					     (void *)&property_codec_contexts[codec]);
 		obs_property_list_add_int(p, obs_module_text("SplitEncode.Enabled"), NV_ENC_SPLIT_TWO_FORCED_MODE);
 		if (caps->engines > 2) {
 			obs_property_list_add_int(p, obs_module_text("SplitEncode.ThreeWay"),
