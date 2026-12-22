@@ -233,7 +233,7 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 }
 
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-		  struct encoder_packet *packet, bool *received_packet)
+		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned)
 {
 	struct nvenc_data *enc = data;
 	ID3D11DeviceContext *context = enc->context;
@@ -243,6 +243,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	struct nv_texture *nvtex;
 	struct nv_bitstream *bs;
 	HRESULT hr;
+
+	*texture_returned = false;
 
 	if (texture->handle == GS_INVALID_HANDLE) {
 		error("Encode failed: bad texture handle");
@@ -289,10 +291,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
 		      (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
-		/* The key did not advance because ownership was not handed back. */
+		/* The handoff is unconfirmed; the worker must retire this texture. */
 		*next_key = lock_key;
 		return false;
 	}
+
+	*texture_returned = true;
 
 	/* ------------------------------------ */
 	/* map output tex so nvenc can use it   */

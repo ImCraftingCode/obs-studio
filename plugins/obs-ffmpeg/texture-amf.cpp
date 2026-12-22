@@ -821,7 +821,7 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 }
 
 static bool amf_encode_tex(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			   encoder_packet *packet, bool *received_packet)
+			   encoder_packet *packet, bool *received_packet, bool *texture_returned)
 try {
 	amf_texencode *enc = (amf_texencode *)data;
 	ID3D11DeviceContext *context = enc->context;
@@ -830,6 +830,9 @@ try {
 	ComPtr<IDXGIKeyedMutex> km;
 	AMFSurfacePtr amf_surf;
 	AMF_RESULT res;
+	HRESULT hr;
+
+	*texture_returned = false;
 
 	if (handle == GS_INVALID_HANDLE) {
 		*next_key = lock_key;
@@ -849,10 +852,22 @@ try {
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	km->AcquireSync(lock_key, INFINITE);
+	hr = km->AcquireSync(lock_key, 0);
+	if (hr != S_OK) {
+		*next_key = lock_key;
+		throw HRError("AcquireSync for shared encoder texture failed", hr);
+	}
+
 	context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
 	context->Flush();
-	km->ReleaseSync(*next_key);
+
+	hr = km->ReleaseSync(*next_key);
+	if (hr != S_OK) {
+		*next_key = lock_key;
+		throw HRError("ReleaseSync for shared encoder texture failed", hr);
+	}
+
+	*texture_returned = true;
 
 	/* ------------------------------------ */
 	/* map output tex to amf surface        */
@@ -882,6 +897,7 @@ try {
 } catch (const char *err) {
 	amf_texencode *enc = (amf_texencode *)data;
 	error("%s: %s", __FUNCTION__, err);
+	*received_packet = false;
 	return false;
 
 } catch (const amf_error &err) {

@@ -42,6 +42,7 @@ static void *gpu_encode_thread(void *data)
 		uint64_t next_key;
 		size_t lock_count = 0;
 		uint64_t fer_ts = 0;
+		bool texture_reusable = true;
 
 		if (os_atomic_load_bool(&video->gpu_encode_stop))
 			break;
@@ -80,6 +81,7 @@ static void *gpu_encode_thread(void *data)
 			struct encoder_packet pkt = {0};
 			bool received = false;
 			bool success = false;
+			bool texture_returned = false;
 			uint32_t skip = 0;
 
 			obs_encoder_t *encoder = encoders.array[i];
@@ -160,11 +162,11 @@ static void *gpu_encode_thread(void *data)
 				tex.tex[1] = tf.tex_uv;
 				tex.tex[2] = NULL;
 				success = encoder->info.encode_texture2(encoder->context.data, &tex, encoder->cur_pts,
-									lock_key, &next_key, &pkt, &received);
+									lock_key, &next_key, &pkt, &received, &texture_returned);
 			} else {
 				success = encoder->info.encode_texture(encoder->context.data, tf.handle,
 								       encoder->cur_pts, lock_key, &next_key, &pkt,
-								       &received);
+								       &received, &texture_returned);
 			}
 			profile_end(gpu_encode_frame_name);
 
@@ -187,10 +189,21 @@ static void *gpu_encode_thread(void *data)
 				ept->fer = fer_ts;
 			}
 
-			send_off_encoder_packet(encoder, success, received, &pkt);
+			if (!texture_returned) {
+				if (success)
+					blog(LOG_ERROR,
+					     "GPU texture encoder '%s' reported success without returning texture ownership.",
+					     encoder->context.name);
+				send_off_encoder_packet_gpu(encoder, false, false, &pkt);
+				texture_reusable = false;
+				break;
+			}
 
+			send_off_encoder_packet_gpu(encoder, success, received, &pkt);
+
+			/* An encode failure may follow a successful handoff. Only the
+			 * synchronization result controls whether the texture is reusable. */
 			lock_key = next_key;
-
 			encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 		}
 
@@ -200,7 +213,11 @@ static void *gpu_encode_thread(void *data)
 
 		tf.lock_key = next_key;
 
-		if (--tf.count) {
+		if (!texture_reusable) {
+			/* The next keyed-mutex owner is unknown. Drop duplicates that
+			 * refer to this resource and destroy it only after worker join. */
+			deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+		} else if (--tf.count) {
 			tf.timestamp += interval;
 			deque_push_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
 

@@ -363,6 +363,9 @@ struct obs_core_video_mix {
 	bool raw_was_active;
 	bool was_active;
 	pthread_mutex_t gpu_encoder_mutex;
+	pthread_mutex_t gpu_encoder_lifecycle_mutex;
+	bool gpu_encoder_mutex_initialized;
+	bool gpu_encoder_lifecycle_mutex_initialized;
 	struct deque gpu_encoder_queue;
 	struct deque gpu_encoder_avail_queue;
 	struct deque gpu_encoder_retired_queue;
@@ -1406,6 +1409,10 @@ struct obs_encoder {
 	volatile bool paused;
 	bool initialized;
 
+	/* Identifies the active connection lifetime and deduplicates deferred GPU failure stops. */
+	volatile long connection_generation;
+	volatile long gpu_failure_stop_generation;
+
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;
 
@@ -1488,6 +1495,8 @@ extern void stop_gpu_encode(obs_encoder_t *encoder);
 
 extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
+extern void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool received,
+					struct encoder_packet *pkt);
 
 void obs_encoder_destroy(obs_encoder_t *encoder);
 

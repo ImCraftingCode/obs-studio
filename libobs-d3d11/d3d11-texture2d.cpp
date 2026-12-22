@@ -171,7 +171,10 @@ void gs_texture_2d::InitTexture(const uint8_t *const *data)
 						      hr);
 				}
 
-				km->AcquireSync(0, INFINITE);
+				hr = km->AcquireSync(0, INFINITE);
+				if (hr != S_OK) {
+					throw HRError("Failed to acquire newly created keyed-mutex texture", hr);
+				}
 				acquired = true;
 			}
 		}

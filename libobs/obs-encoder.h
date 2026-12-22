@@ -341,11 +341,18 @@ struct obs_encoder_info {
 	 */
 	obs_properties_t *(*get_properties2)(void *data, void *type_data);
 
+	/**
+	 * Encodes a shared texture. texture_returned is set only after the
+	 * encoder has completed the input-texture handoff and the producer may
+	 * safely acquire the next key. It is independent of encode success:
+	 * encoding may fail after the texture has been returned.
+	 */
 	bool (*encode_texture)(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			       struct encoder_packet *packet, bool *received_packet);
+			       struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 
 	bool (*encode_texture2)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
-				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet);
+				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+				bool *texture_returned);
 
 	/** Audio encoder only: Returns padding, in samples, that must be skipped at the start of the stream. */
 	uint32_t (*get_priming_samples)(void *data);

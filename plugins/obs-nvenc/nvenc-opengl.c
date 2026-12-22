@@ -91,13 +91,15 @@ unmap:
 }
 
 bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			struct encoder_packet *packet, bool *received_packet)
+			struct encoder_packet *packet, bool *received_packet, bool *texture_returned)
 {
 	struct nvenc_data *enc = data;
 	struct nv_cuda_surface *surf;
 	struct nv_bitstream *bs;
 	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
 	GLuint input_tex[2];
+
+	*texture_returned = false;
 
 	if (tex == NULL || tex->tex[0] == NULL) {
 		error("Encode failed: bad texture handle");
@@ -123,6 +125,9 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 
 	if (!success)
 		return false;
+
+	/* CUDA has completed the GL resource map/copy/unmap handoff. */
+	*texture_returned = true;
 
 	/* ------------------------------------ */
 	/* map output tex so nvenc can use it   */

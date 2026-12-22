@@ -24,6 +24,8 @@
 
 #define get_weak(encoder) ((obs_weak_encoder_t *)encoder->context.control)
 
+static void encoder_group_new_reconfigure_request(struct obs_encoder_group *group);
+
 static void encoder_set_video(obs_encoder_t *encoder, video_t *video);
 static void obs_encoder_shutdown_internal(struct obs_encoder *encoder);
 
@@ -86,6 +88,7 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	pthread_mutex_init_value(&encoder->outputs_mutex);
 	pthread_mutex_init_value(&encoder->pause.mutex);
 	pthread_mutex_init_value(&encoder->roi_mutex);
+	os_atomic_set_long(&encoder->gpu_failure_stop_generation, -1);
 
 	if (!obs_context_data_init(&encoder->context, OBS_OBJ_TYPE_ENCODER, settings, name, NULL, hotkey_data, false))
 		return false;
@@ -407,6 +410,7 @@ static void add_connection(struct obs_encoder *encoder)
 			add_ready_encoder_group(encoder);
 	}
 
+	os_atomic_inc_long(&encoder->connection_generation);
 	set_encoder_active(encoder, true);
 }
 
@@ -435,6 +439,18 @@ static void remove_connection(struct obs_encoder *encoder, bool shutdown)
 			group->encoders_reconfigured = 0;
 			group->encoders_updated_next_pts = 0;
 			group->reconfigure_again = false;
+		} else {
+			/* Membership changed while the group remains active. Restart the
+			 * alignment barrier for the encoders that are still connected. */
+			group->frame_rate_divisors_lcm = 1;
+			for (size_t i = 0; i < group->encoders.num; i++) {
+				struct obs_encoder *member = group->encoders.array[i];
+				if (member != encoder && encoder_active(member))
+					group->frame_rate_divisors_lcm =
+						lcm(group->frame_rate_divisors_lcm, member->frame_rate_divisor);
+			}
+			group->next_pts = 0;
+			encoder_group_new_reconfigure_request(group);
 		}
 		pthread_mutex_unlock(&group->mutex);
 	}
@@ -581,8 +597,6 @@ obs_properties_t *obs_encoder_properties(const obs_encoder_t *encoder)
 	return NULL;
 }
 
-static void encoder_group_new_reconfigure_request(struct obs_encoder_group *group);
-
 void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 {
 	if (!obs_encoder_valid(encoder, "obs_encoder_update"))
@@ -617,7 +631,7 @@ void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 	struct obs_encoder_group *group = encoder->encoder_group;
 	pthread_mutex_lock(&group->mutex);
 	bool first_reconfigure_request = group->reconfigure_request == 0;
-	bool all_encoders_reconfigured = group->encoders_reconfigured == group->encoders.num;
+	bool all_encoders_reconfigured = group->encoders_reconfigured == group->num_encoders_started;
 	bool current_encoder_reconfigured = encoder->last_handled_reconfigure_request == group->reconfigure_request;
 	if (first_reconfigure_request || all_encoders_reconfigured) {
 		encoder_group_new_reconfigure_request(group);
@@ -1385,26 +1399,92 @@ static inline void send_packet(struct obs_encoder *encoder, struct encoder_callb
 	profile_end(send_packet_name);
 }
 
-void full_stop(struct obs_encoder *encoder)
+static void full_stop_internal(struct obs_encoder *encoder, bool check_generation, long generation)
 {
-	if (encoder) {
-		pthread_mutex_lock(&encoder->outputs_mutex);
-		for (size_t i = 0; i < encoder->outputs.num; i++) {
-			struct obs_output *output = encoder->outputs.array[i];
-			obs_output_force_stop(output);
+	if (!encoder)
+		return;
 
-			pthread_mutex_lock(&output->interleaved_mutex);
-			output->info.encoded_packet(output->context.data, NULL);
-			pthread_mutex_unlock(&output->interleaved_mutex);
-		}
-		pthread_mutex_unlock(&encoder->outputs_mutex);
+	pthread_mutex_lock(&encoder->outputs_mutex);
+	for (size_t i = 0; i < encoder->outputs.num; i++) {
+		struct obs_output *output = encoder->outputs.array[i];
+		obs_output_force_stop(output);
 
+		pthread_mutex_lock(&output->interleaved_mutex);
+		output->info.encoded_packet(output->context.data, NULL);
+		pthread_mutex_unlock(&output->interleaved_mutex);
+	}
+	pthread_mutex_unlock(&encoder->outputs_mutex);
+
+	/* Do not hold init_mutex while asking outputs to stop. Serialize only the
+	 * actual disconnection, and reject a stale failure from an earlier run. */
+	pthread_mutex_lock(&encoder->init_mutex);
+	if ((!check_generation ||
+	     os_atomic_load_long(&encoder->connection_generation) == generation) &&
+	    encoder_active(encoder)) {
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 		da_free(encoder->callbacks);
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
 
 		remove_connection(encoder, false);
 	}
+	pthread_mutex_unlock(&encoder->init_mutex);
+}
+
+void full_stop(struct obs_encoder *encoder)
+{
+	full_stop_internal(encoder, false, 0);
+}
+
+struct gpu_encoder_failure_task {
+	obs_encoder_t *encoder;
+	long generation;
+};
+
+static void gpu_encoder_failure_task(void *param)
+{
+	struct gpu_encoder_failure_task *task = param;
+	obs_encoder_t *encoder = task->encoder;
+
+	full_stop_internal(encoder, true, task->generation);
+
+	/* Do not clear a newer failure queued for a later connection lifetime. */
+	os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, task->generation, -1);
+	obs_encoder_release(encoder);
+	bfree(task);
+}
+
+void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
+{
+	if (success) {
+		send_off_encoder_packet(encoder, true, received, pkt);
+		return;
+	}
+
+	blog(LOG_ERROR, "Error encoding with GPU texture encoder '%s'", encoder->context.name);
+
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (!ref)
+		return;
+
+	struct gpu_encoder_failure_task *task = bzalloc(sizeof(*task));
+	task->encoder = ref;
+	task->generation = os_atomic_load_long(&encoder->connection_generation);
+
+	for (;;) {
+		long pending = os_atomic_load_long(&encoder->gpu_failure_stop_generation);
+		if (pending == task->generation) {
+			obs_encoder_release(ref);
+			bfree(task);
+			return;
+		}
+		if (os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, pending,
+						task->generation))
+			break;
+	}
+
+	/* stop_gpu_encode waits for gpu_encode_inactive. The GPU worker must
+	 * return from this callback before the deferred task can disconnect it. */
+	obs_queue_task(OBS_TASK_DESTROY, gpu_encoder_failure_task, task, false);
 }
 
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
@@ -1600,7 +1680,7 @@ void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder)
 		encoder->last_handled_reconfigure_request = encoder->last_reconfigure_request;
 		encoder->reconfigure_requested = true;
 
-		if (group->encoders_reconfigured == group->encoders.num && group->reconfigure_again)
+		if (group->encoders_reconfigured == group->num_encoders_started && group->reconfigure_again)
 			encoder_group_new_reconfigure_request(group);
 
 	} else if (new_reconfigure_request || encoder->cur_pts == group->next_pts) {
