@@ -423,80 +423,105 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 		}
 
 #if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
-		/* Explicitly check if UHQ tuning is supported since temporal filtering query is true for all codecs. */
-		NV_ENC_PRESET_CONFIG preset_config = {};
-		preset_config.version = NV_ENC_PRESET_CONFIG_VER;
-		preset_config.presetCfg.version = NV_ENC_CONFIG_VER;
+		/* UHQ presets own their B-frame structure and filtering configuration.
+		 * Probe each preset so the UI can enforce preset-specific constraints. */
+		const GUID *const uhq_presets[] = {
+			&NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
+			&NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID,
+			&NV_ENC_PRESET_P7_GUID,
+		};
+		uint32_t uhq_preset_mask = 0;
+		uint32_t uhq_hierarchical_preset_mask = 0;
 
-		NVENCSTATUS res = nv.nvEncGetEncodePresetConfigEx(nvSession.ptr, *guid, NV_ENC_PRESET_P7_GUID,
-								  NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY,
-								  &preset_config);
+		if (codec_name != "h264") {
+			for (size_t preset_index = 0;
+			     preset_index < sizeof(uhq_presets) / sizeof(uhq_presets[0]); preset_index++) {
+				NV_ENC_PRESET_CONFIG preset_config = {};
+				preset_config.version = NV_ENC_PRESET_CONFIG_VER;
+				preset_config.presetCfg.version = NV_ENC_CONFIG_VER;
 
-		bool uhq_supported = res == NV_ENC_SUCCESS && codec_name != "h264";
-		if (uhq_supported) {
-			const NV_ENC_CONFIG &config = preset_config.presetCfg;
-			NV_ENC_BFRAME_REF_MODE bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
-			NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
+				const NVENCSTATUS status = nv.nvEncGetEncodePresetConfigEx(
+					nvSession.ptr, *guid, *uhq_presets[preset_index],
+					NV_ENC_TUNING_INFO_ULTRA_HIGH_QUALITY, &preset_config);
+				if (status != NV_ENC_SUCCESS)
+					continue;
 
-			if (codec_name == "h264") {
-				bframe_ref_mode = config.encodeCodecConfig.h264Config.useBFramesAsRef;
-				temporal_filter_level = config.encodeCodecConfig.h264Config.tfLevel;
-			} else if (codec_name == "hevc") {
-				bframe_ref_mode = config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
-				temporal_filter_level = config.encodeCodecConfig.hevcConfig.tfLevel;
-			} else if (codec_name == "av1") {
-				bframe_ref_mode = config.encodeCodecConfig.av1Config.useBFramesAsRef;
-				temporal_filter_level = config.encodeCodecConfig.av1Config.tfLevel;
-			} else {
-				uhq_supported = false;
-			}
+				const NV_ENC_CONFIG &config = preset_config.presetCfg;
+				NV_ENC_BFRAME_REF_MODE bframe_ref_mode = NV_ENC_BFRAME_REF_MODE_DISABLED;
+				NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level = NV_ENC_TEMPORAL_FILTER_LEVEL_0;
 
-			const int preset_bframes = config.frameIntervalP - 1;
-			bool preset_bframe_ref_valid = false;
-			switch (bframe_ref_mode) {
-			case NV_ENC_BFRAME_REF_MODE_DISABLED:
-				preset_bframe_ref_valid = true;
-				break;
-			case NV_ENC_BFRAME_REF_MODE_EACH:
-			case NV_ENC_BFRAME_REF_MODE_MIDDLE:
-				preset_bframe_ref_valid =
-					(device_info.caps[codec_name]["bref"] & (int)bframe_ref_mode) != 0;
-				break;
-#ifdef NVENC_13_1_OR_LATER
-			case NV_ENC_BFRAME_REF_MODE_HIERARCHICAL:
-				if (codec_name == "av1") {
-					const int frame_interval = config.frameIntervalP;
-					const bool power_of_two_interval =
-						frame_interval >= 2 && frame_interval <= 32 &&
-						(frame_interval & (frame_interval - 1)) == 0;
-					const bool lookahead_compatible = !config.rcParams.enableLookahead ||
-						config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
-					preset_bframe_ref_valid =
-						(device_info.caps[codec_name]["bref"] & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
-						power_of_two_interval && lookahead_compatible &&
-						config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
+				if (codec_name == "hevc") {
+					bframe_ref_mode = config.encodeCodecConfig.hevcConfig.useBFramesAsRef;
+					temporal_filter_level = config.encodeCodecConfig.hevcConfig.tfLevel;
+				} else if (codec_name == "av1") {
+					bframe_ref_mode = config.encodeCodecConfig.av1Config.useBFramesAsRef;
+					temporal_filter_level = config.encodeCodecConfig.av1Config.tfLevel;
+				} else {
+					continue;
 				}
-				break;
+
+				const int preset_bframes = config.frameIntervalP - 1;
+				bool preset_bframe_ref_valid = false;
+				bool hierarchical_reference = false;
+				switch (bframe_ref_mode) {
+				case NV_ENC_BFRAME_REF_MODE_DISABLED:
+					preset_bframe_ref_valid = true;
+					break;
+				case NV_ENC_BFRAME_REF_MODE_EACH:
+				case NV_ENC_BFRAME_REF_MODE_MIDDLE:
+					preset_bframe_ref_valid =
+						(device_info.caps[codec_name]["bref"] & (int)bframe_ref_mode) != 0;
+					break;
+#ifdef NVENC_13_1_OR_LATER
+				case NV_ENC_BFRAME_REF_MODE_HIERARCHICAL:
+					if (codec_name == "av1") {
+						const int frame_interval = config.frameIntervalP;
+						const bool power_of_two_interval =
+							frame_interval >= 2 && frame_interval <= 32 &&
+							(frame_interval & (frame_interval - 1)) == 0;
+						const bool lookahead_compatible = !config.rcParams.enableLookahead ||
+							config.rcParams.lookaheadLevel == NV_ENC_LOOKAHEAD_LEVEL_0;
+						preset_bframe_ref_valid =
+							(device_info.caps[codec_name]["bref"] &
+							 NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) &&
+							power_of_two_interval && lookahead_compatible &&
+							config.rcParams.multiPass == NV_ENC_MULTI_PASS_DISABLED;
+						hierarchical_reference = preset_bframe_ref_valid;
+					}
+					break;
 #endif
-			default:
-				break;
+				default:
+					break;
+				}
+
+				const bool preset_valid =
+					config.frameIntervalP >= 5 &&
+					preset_bframes <= device_info.caps[codec_name]["bframes"] &&
+					config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
+					config.rcParams.lookaheadDepth <= 31 - preset_bframes &&
+					config.rcParams.lookaheadLevel >= NV_ENC_LOOKAHEAD_LEVEL_0 &&
+					config.rcParams.lookaheadLevel <= NV_ENC_LOOKAHEAD_LEVEL_3 &&
+					config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
+					device_info.caps[codec_name]["lookahead"] &&
+					config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
+					!config.rcParams.zeroReorderDelay && preset_bframe_ref_valid &&
+					device_info.caps[codec_name]["temporal_filter"] &&
+					temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
+				if (!preset_valid)
+					continue;
+
+				uhq_preset_mask |= UINT32_C(1) << preset_index;
+				if (hierarchical_reference)
+					uhq_hierarchical_preset_mask |= UINT32_C(1) << preset_index;
 			}
-			uhq_supported = uhq_supported && config.frameIntervalP >= 5 &&
-				       preset_bframes <= device_info.caps[codec_name]["bframes"] &&
-				       config.rcParams.enableLookahead && config.rcParams.lookaheadDepth > 0 &&
-				       config.rcParams.lookaheadDepth <= 31 - preset_bframes &&
-				       config.rcParams.lookaheadLevel >= NV_ENC_LOOKAHEAD_LEVEL_0 &&
-				       config.rcParams.lookaheadLevel <= NV_ENC_LOOKAHEAD_LEVEL_3 &&
-				       config.rcParams.lookaheadLevel <= device_info.caps[codec_name]["lookahead_level"] &&
-				       device_info.caps[codec_name]["lookahead"] &&
-				       config.rcParams.disableIadapt && config.rcParams.disableBadapt &&
-				       !config.rcParams.zeroReorderDelay && preset_bframe_ref_valid &&
-				       device_info.caps[codec_name]["temporal_filter"] &&
-				       temporal_filter_level == NV_ENC_TEMPORAL_FILTER_LEVEL_4;
 		}
 
-		device_info.caps[codec_name]["uhq"] = uhq_supported ? 1 : 0;
+		device_info.caps[codec_name]["uhq"] = uhq_preset_mask != 0 ? 1 : 0;
+		device_info.caps[codec_name]["uhq_preset_mask"] = (int)uhq_preset_mask;
+		device_info.caps[codec_name]["uhq_hierarchical_preset_mask"] = (int)uhq_hierarchical_preset_mask;
 		caps[codec_name]["uhq"] = std::max(device_info.caps[codec_name]["uhq"], caps[codec_name]["uhq"]);
+		caps[codec_name]["uhq_preset_mask"] |= (int)uhq_preset_mask;
+		caps[codec_name]["uhq_hierarchical_preset_mask"] |= (int)uhq_hierarchical_preset_mask;
 #endif
 	}
 
