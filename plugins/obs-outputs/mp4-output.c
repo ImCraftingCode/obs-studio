@@ -100,6 +100,8 @@ struct mp4_output {
 	bool record_queue_accepting;
 	bool record_stop_requested;
 	bool record_discard_pending;
+	bool record_capture_drained;
+	bool capture_shutdown_started;
 	bool record_worker_done;
 	bool record_worker_started;
 	bool destroying;
@@ -154,7 +156,6 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 		    outstanding_bytes > MP4_RECORD_QUEUE_MAX_BYTES ||
 		    item->byte_size > MP4_RECORD_QUEUE_MAX_BYTES - outstanding_bytes) {
 			out->record_queue_accepting = false;
-			out->record_stop_requested = true;
 			out->record_discard_pending = false;
 			if (!out->record_stop_code)
 				out->record_stop_code = OBS_OUTPUT_ERROR;
@@ -228,37 +229,65 @@ static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_it
 	mp4_record_queue_complete(out, item);
 }
 
-static void mp4_record_request_stop(struct mp4_output *out, int code)
+static void mp4_record_on_deactivate(void *data, calldata_t *cd)
 {
-	bool notify_late_error = false;
+	UNUSED_PARAMETER(cd);
+	struct mp4_output *out = data;
 
 	pthread_mutex_lock(&out->record_queue_mutex);
+	out->record_capture_drained = true;
 	out->record_queue_accepting = false;
 	out->record_stop_requested = true;
-	if (code) {
-		out->record_stop_code = code;
-		if (out->record_worker_done && !out->destroying && !out->start_failed && !out->stop_signal_sent) {
-			out->stop_signal_sent = true;
-			notify_late_error = true;
-		}
-	}
 	os_event_signal(out->record_queue_event);
 	pthread_mutex_unlock(&out->record_queue_mutex);
+}
 
-	if (notify_late_error)
+static void mp4_record_begin_shutdown(struct mp4_output *out, int code, bool discard_pending)
+{
+	bool begin_capture_shutdown = false;
+	bool signal_error = false;
+
+	pthread_mutex_lock(&out->record_queue_mutex);
+	if (code) {
+		/* Preserve an encoder failure if it arrives after a generic I/O error. */
+		if (!out->record_stop_code || code == OBS_OUTPUT_ENCODE_ERROR)
+			out->record_stop_code = code;
+		if (!out->stop_signal_sent) {
+			out->stop_signal_sent = true;
+			signal_error = true;
+		}
+	}
+
+	if (discard_pending) {
+		out->record_queue_accepting = false;
+		out->record_discard_pending = true;
+	}
+
+	if (!out->capture_shutdown_started && !out->record_capture_drained) {
+		out->capture_shutdown_started = true;
+		begin_capture_shutdown = true;
+	}
+	pthread_mutex_unlock(&out->record_queue_mutex);
+
+	/*
+	 * OBS keeps data_active set while its encoder drain runs. The worker must
+	 * continue accepting packets until the deactivate signal confirms that
+	 * all video/audio encoders have been flushed and disconnected.
+	 */
+	if (begin_capture_shutdown) {
+		if (code)
+			obs_output_signal_stop(out->output, code);
+		else
+			obs_output_end_data_capture(out->output);
+	} else if (signal_error) {
+		/* Upgrade a normal stop to an error without stopping the drain again. */
 		obs_output_signal_stop(out->output, code);
+	}
 }
 
 static void mp4_record_request_failure(struct mp4_output *out, int code)
 {
-	pthread_mutex_lock(&out->record_queue_mutex);
-	out->record_queue_accepting = false;
-	out->record_stop_requested = true;
-	out->record_discard_pending = true;
-	if (code)
-		out->record_stop_code = code;
-	os_event_signal(out->record_queue_event);
-	pthread_mutex_unlock(&out->record_queue_mutex);
+	mp4_record_begin_shutdown(out, code, true);
 }
 
 static void mp4_record_process_chapter_tick(struct mp4_output *out,
@@ -350,14 +379,18 @@ static void mp4_output_destroy(void *data)
 {
 	struct mp4_output *out = data;
 
+	signal_handler_disconnect(obs_output_get_signal_handler(out->output), "deactivate",
+				  mp4_record_on_deactivate, out);
+
 	if (out->record_worker_started) {
 		pthread_mutex_lock(&out->record_queue_mutex);
 		bool worker_done = out->record_worker_done;
 		out->destroying = true;
 		if (!worker_done) {
+			/* obs_output_destroy has already completed its own output drain. */
 			out->record_queue_accepting = false;
+			out->record_capture_drained = true;
 			out->record_stop_requested = true;
-			out->record_stop_code = OBS_OUTPUT_ERROR;
 			os_event_signal(out->record_queue_event);
 		}
 		pthread_mutex_unlock(&out->record_queue_mutex);
@@ -461,6 +494,7 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 
 	signal_handler_t *sh = obs_output_get_signal_handler(output);
 	signal_handler_add(sh, "void file_changed(string next_file)");
+	signal_handler_connect(sh, "deactivate", mp4_record_on_deactivate, out);
 
 	proc_handler_t *ph = obs_output_get_proc_handler(output);
 	proc_handler_add(ph, "void split_file(out bool split_file_enabled)", split_file_proc, out);
@@ -646,6 +680,8 @@ static bool mp4_output_start(void *data)
 	out->record_queue_accepting = true;
 	out->record_stop_requested = false;
 	out->record_discard_pending = false;
+	out->record_capture_drained = false;
+	out->capture_shutdown_started = false;
 	out->record_worker_done = false;
 	out->start_failed = false;
 	out->stop_signal_sent = false;
@@ -671,9 +707,11 @@ static bool mp4_output_start(void *data)
 	if (!obs_output_begin_data_capture(out->output, 0)) {
 		pthread_mutex_lock(&out->record_queue_mutex);
 		out->start_failed = true;
+		out->record_queue_accepting = false;
+		out->record_capture_drained = true;
+		out->record_stop_requested = true;
+		os_event_signal(out->record_queue_event);
 		pthread_mutex_unlock(&out->record_queue_mutex);
-
-		mp4_record_request_stop(out, OBS_OUTPUT_ERROR);
 		int join_ret = pthread_join(out->record_worker_thread, NULL);
 		if (join_ret != 0) {
 			warn("Unable to join the recording worker after data capture failed to start: %d", join_ret);
@@ -968,37 +1006,22 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	info("File output complete. Finalization took %" PRIu64 " ms.",
 	     (os_gettime_ns() - start_time) / 1000000);
 
+	bool notify_final_error = false;
 	pthread_mutex_lock(&out->record_queue_mutex);
 	bool suppress_stop_signal = out->destroying || out->start_failed;
 	if (out->record_stop_code)
 		stop_code = out->record_stop_code;
-	if (!suppress_stop_signal && stop_code)
+	if (!suppress_stop_signal && stop_code && !out->stop_signal_sent) {
 		out->stop_signal_sent = true;
-	pthread_mutex_unlock(&out->record_queue_mutex);
-
-	/*
-	 * Notify OBS before marking the worker complete. A late encoder NULL
-	 * sentinel can still upgrade a successful drain to an encode error while
-	 * this notification is in progress.
-	 */
-	if (!suppress_stop_signal) {
-		if (stop_code)
-			obs_output_signal_stop(out->output, stop_code);
-		else
-			obs_output_end_data_capture(out->output);
-	}
-
-	int late_stop_code = 0;
-	pthread_mutex_lock(&out->record_queue_mutex);
-	if (!suppress_stop_signal && out->record_stop_code && !out->stop_signal_sent) {
-		late_stop_code = out->record_stop_code;
-		out->stop_signal_sent = true;
+		notify_final_error = true;
 	}
 	out->record_worker_done = true;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 
-	if (late_stop_code)
-		obs_output_signal_stop(out->output, late_stop_code);
+	/* Capture is already deactivated; only report a failure discovered during
+	 * mux finalisation or writer close. */
+	if (notify_final_error)
+		obs_output_signal_stop(out->output, stop_code);
 }
 
 static void *mp4_record_worker_thread(void *data)
@@ -1058,29 +1081,29 @@ static void mp4_output_stop(void *data, uint64_t ts)
 	out->stop_ts = ts / 1000;
 	os_atomic_set_bool(&out->stopping, true);
 
-	if (!ts)
-		mp4_record_request_stop(out, 0);
+	mp4_record_begin_shutdown(out, 0, false);
 }
 
 static void mp4_output_packet(void *data, struct encoder_packet *packet)
 {
 	struct mp4_output *out = data;
 
-	/* A forced stop can be followed by the encoder's NULL error sentinel. */
+	/* A forced encoder failure can append a NULL sentinel while OBS drains. */
 	if (!packet) {
-		mp4_record_request_stop(out, OBS_OUTPUT_ENCODE_ERROR);
+		mp4_record_begin_shutdown(out, OBS_OUTPUT_ENCODE_ERROR, false);
 		return;
 	}
 	if (!active(out))
 		return;
-	if (stopping(out) && packet->sys_dts_usec >= (int64_t)out->stop_ts) {
-		mp4_record_request_stop(out, 0);
+	if (stopping(out) && out->stop_ts && packet->sys_dts_usec >= (int64_t)out->stop_ts)
 		return;
-	}
 
 	bool has_chapter_tick = packet->type == OBS_ENCODER_VIDEO && packet->track_idx == 0 &&
 				packet->frame_cts_valid;
-	(void)mp4_record_queue_packet(out, packet, has_chapter_tick, packet->frame_cts_ns);
+	enum mp4_record_queue_result result =
+		mp4_record_queue_packet(out, packet, has_chapter_tick, packet->frame_cts_ns);
+	if (result == MP4_RECORD_QUEUE_OVERFLOW)
+		mp4_record_begin_shutdown(out, OBS_OUTPUT_ERROR, false);
 }
 
 
