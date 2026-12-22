@@ -1491,6 +1491,7 @@ extern void obs_encoder_add_output(struct obs_encoder *encoder, struct obs_outpu
 extern void obs_encoder_remove_output(struct obs_encoder *encoder, struct obs_output *output);
 
 extern bool start_gpu_encode(obs_encoder_t *encoder);
+extern void activate_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
 
 extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);

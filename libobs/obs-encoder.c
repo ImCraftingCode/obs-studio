@@ -373,6 +373,12 @@ static int lcm(int a, int b)
 
 static bool add_connection(struct obs_encoder *encoder)
 {
+	bool gpu_texture_encoder = false;
+
+	/* A GPU worker may report its first failure immediately after activation.
+	 * Publish the connection generation before it can receive any frames. */
+	os_atomic_inc_long(&encoder->connection_generation);
+
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		struct audio_convert_info audio_info = {0};
 		get_audio_info(encoder, &audio_info);
@@ -385,6 +391,7 @@ static bool add_connection(struct obs_encoder *encoder)
 		if (gpu_encode_available(encoder)) {
 			if (!start_gpu_encode(encoder))
 				return false;
+			gpu_texture_encoder = true;
 		} else {
 			start_raw_video(encoder->media, &info, encoder->frame_rate_divisor, receive_video, encoder);
 		}
@@ -412,8 +419,14 @@ static bool add_connection(struct obs_encoder *encoder)
 			add_ready_encoder_group(encoder);
 	}
 
-	os_atomic_inc_long(&encoder->connection_generation);
 	set_encoder_active(encoder, true);
+
+	/* Registration alone must not enable producer frames. This activation is
+	 * deliberately last, after the connection generation, group membership
+	 * and encoder active state are all visible to the worker. */
+	if (gpu_texture_encoder)
+		activate_gpu_encode(encoder);
+
 	return true;
 }
 

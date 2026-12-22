@@ -3252,13 +3252,21 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	obs_leave_graphics();
 
-	if (success) {
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	return success;
+}
+
+void activate_gpu_encode(obs_encoder_t *encoder)
+{
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	/* start_gpu_encode must have registered this encoder before activation. */
+	if (da_find(video->gpu_encoders, &encoder, 0) != DARRAY_INVALID) {
 		os_atomic_inc_long(&video->gpu_encoder_active);
 		video_output_inc_texture_encoders(video->video);
 	}
-
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-	return success;
 }
 
 void stop_gpu_encode(obs_encoder_t *encoder)
