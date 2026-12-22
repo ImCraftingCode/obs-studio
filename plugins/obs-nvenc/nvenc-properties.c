@@ -777,7 +777,12 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	}
 
 	bool temporal_filter = obs_data_get_bool(settings, "temporal_filter");
-	const bool temporal_filter_bframes_valid = nvenc_temporal_filter_bframes_valid(iterative, effective_bframes);
+	/* The ULL tuning preset selects zero-reorder operation. Iterative mode
+	 * switches temporal filtering to its SDK 12.1+ external-lookahead path. */
+	const bool zero_reorder_delay = !iterative &&
+				       astrcmpi(obs_data_get_string(settings, "tune"), "ull") == 0;
+	const bool temporal_filter_bframes_valid =
+		nvenc_temporal_filter_bframes_valid(iterative, effective_bframes, zero_reorder_delay);
 	const bool temporal_filter_supported = caps->temporal_filter != 0 &&
 					       (!iterative || caps->lookahead) &&
 					       temporal_filter_bframes_valid;
