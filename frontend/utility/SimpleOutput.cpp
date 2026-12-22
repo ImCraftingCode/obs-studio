@@ -1,6 +1,7 @@
 #include "SimpleOutput.hpp"
 
 #include <utility/audio-encoders.hpp>
+#include <utility/EncoderBitrate.hpp>
 #include <util/buffered-file-serializer.h>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
 #include <widgets/OBSBasic.hpp>
@@ -378,7 +379,7 @@ void SimpleOutput::Update()
 	obs_encoder_update(audioArchive, audioSettings);
 
 	if (whipSimulcastEncoders != nullptr) {
-		whipSimulcastEncoders->Update(videoSettings, videoBitrate);
+		whipSimulcastEncoders->Update(videoSettings, (int)obs_frontend::GetVideoBitrateKbps(videoSettings));
 	}
 }
 
