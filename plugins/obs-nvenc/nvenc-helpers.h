@@ -30,6 +30,7 @@
 struct encoder_caps {
 	bool codec_supported;
 	int rate_control_modes;
+	uint32_t profile_mask;
 	int bframes;
 	int bref_modes;
 	int engines;
