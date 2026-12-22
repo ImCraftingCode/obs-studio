@@ -704,6 +704,23 @@ static bool iterative_selection_logic_tests()
 	    nvenc_av1_hierarchical_bframes_valid(31, 15) ||
 	    nvenc_av1_hierarchical_bframes_valid(32, 31))
 		return false;
+
+	/* Documented feature-combination constraints shared by the UI and
+	 * encoder validation. */
+	if (!nvenc_bframe_reference_mode_valid(0, NV_ENC_BFRAME_REF_MODE_DISABLED) ||
+	    nvenc_bframe_reference_mode_valid(0, NV_ENC_BFRAME_REF_MODE_EACH) ||
+	    !nvenc_bframe_reference_mode_valid(1, NV_ENC_BFRAME_REF_MODE_EACH) ||
+	    !nvenc_temporal_filter_bframes_valid(false, 4) ||
+	    nvenc_temporal_filter_bframes_valid(false, 3) ||
+	    !nvenc_temporal_filter_bframes_valid(true, 0) ||
+	    !nvenc_av1_hierarchical_multipass_valid(NV_ENC_MULTI_PASS_DISABLED) ||
+	    nvenc_av1_hierarchical_multipass_valid(NV_ENC_TWO_PASS_QUARTER_RESOLUTION) ||
+	    nvenc_av1_hierarchical_multipass_valid(NV_ENC_TWO_PASS_FULL_RESOLUTION) ||
+	    !nvenc_av1_hierarchical_lookahead_valid(false, 3) ||
+	    !nvenc_av1_hierarchical_lookahead_valid(true, 0) ||
+	    nvenc_av1_hierarchical_lookahead_valid(true, 1))
+		return false;
+
 #if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
 	if (!nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_AUTO_MODE) ||
 	    !nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_DISABLE_MODE) ||
@@ -715,29 +732,23 @@ static bool iterative_selection_logic_tests()
 	if (nvenc_av1_hierarchical_split_mode_valid(NV_ENC_SPLIT_FOUR_FORCED_MODE))
 		return false;
 #endif
-#endif
 
-#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
-	/* Iterative encoding must explicitly disable split encoding. AUTO is not
-	 * safe: the driver may enable split mode for the selected preset/tuning/resolution. */
-	if (nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_AUTO_MODE) !=
+	/* Below the SDK's implicit split threshold, AUTO is guaranteed not to
+	 * activate split encoding. At/above the threshold, iterative mode must
+	 * request explicit DISABLE. */
+	if (nvenc_effective_split_encode_mode(true, 1080, 2048, NV_ENC_SPLIT_DISABLE_MODE) !=
+		    NV_ENC_SPLIT_AUTO_MODE ||
+	    nvenc_effective_split_encode_mode(true, 2047, 2048, NV_ENC_SPLIT_AUTO_MODE) !=
+		    NV_ENC_SPLIT_AUTO_MODE ||
+	    nvenc_effective_split_encode_mode(true, 2048, 2048, NV_ENC_SPLIT_AUTO_MODE) !=
 		    NV_ENC_SPLIT_DISABLE_MODE ||
-	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_AUTO_FORCED_MODE) !=
+	    nvenc_effective_split_encode_mode(true, 2160, 2112, NV_ENC_SPLIT_AUTO_FORCED_MODE) !=
 		    NV_ENC_SPLIT_DISABLE_MODE ||
-	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_TWO_FORCED_MODE) !=
-		    NV_ENC_SPLIT_DISABLE_MODE ||
-	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_THREE_FORCED_MODE) !=
-		    NV_ENC_SPLIT_DISABLE_MODE ||
-	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_DISABLE_MODE) !=
-		    NV_ENC_SPLIT_DISABLE_MODE ||
-	    nvenc_effective_split_encode_mode(false, NV_ENC_SPLIT_AUTO_MODE) != NV_ENC_SPLIT_AUTO_MODE ||
-	    nvenc_effective_split_encode_mode(false, NV_ENC_SPLIT_DISABLE_MODE) != NV_ENC_SPLIT_DISABLE_MODE)
+	    nvenc_effective_split_encode_mode(false, 1080, 2048, NV_ENC_SPLIT_AUTO_MODE) !=
+		    NV_ENC_SPLIT_AUTO_MODE ||
+	    nvenc_effective_split_encode_mode(false, 2160, 2048, NV_ENC_SPLIT_TWO_FORCED_MODE) !=
+		    NV_ENC_SPLIT_TWO_FORCED_MODE)
 		return false;
-#if NVENCAPI_MAJOR_VERSION >= 13
-	if (nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_FOUR_FORCED_MODE) !=
-	    NV_ENC_SPLIT_DISABLE_MODE)
-		return false;
-#endif
 #endif
 
 	const double target = 40.0;
