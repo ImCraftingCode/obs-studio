@@ -40,9 +40,10 @@ static inline bool nvenc_bframe_reference_mode_valid(int bframes, int reference_
 /* Conventional temporal filtering needs a four-B-frame GOP. SDK 12.1+
  * iterative temporal filtering uses external lookahead and does not have this
  * legacy GOP restriction. */
-static inline bool nvenc_temporal_filter_bframes_valid(bool iterative_external_lookahead, int bframes)
+static inline bool nvenc_temporal_filter_bframes_valid(bool iterative_external_lookahead, int bframes,
+							    bool zero_reorder_delay)
 {
-	return iterative_external_lookahead || bframes >= 4;
+	return iterative_external_lookahead || (bframes >= 4 && !zero_reorder_delay);
 }
 
 /* AV1 hierarchical references require single-pass rate control and lookahead
