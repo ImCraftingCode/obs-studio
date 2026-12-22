@@ -986,8 +986,8 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 
 	/* Set options visibility per Rate Control */
 	set_visible(ppts, "qp", rc_mode->qp);
-	set_visible(ppts, "bitrate", rc_mode->bitrate);
-	set_visible(ppts, "maxrate", rc_mode->maxrate);
+	set_visible(ppts, "bitrate_mibs", rc_mode->bitrate);
+	set_visible(ppts, "maxrate_mibs", rc_mode->maxrate);
 
 	return true;
 }
@@ -1160,7 +1160,7 @@ static obs_properties_t *vaapi_properties_internal(enum codec_type codec)
 	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_float(props, "maxrate_mibs", obs_module_text("MaxBitrate"), 0.0, 300000.0 / 8388.608, 0.001);
-	obs_property_int_set_suffix(p, " Kbps");
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	obs_properties_add_int(props, "qp", "QP", 0, 51, 1);
 
