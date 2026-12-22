@@ -743,6 +743,7 @@ static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
 	obsqsv->params.nTargetBitRate = (mfxU16)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	obsqsv->params.nMaxBitRate = (mfxU16)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 
 	if (!qsv_encoder_reconfig(obsqsv->context, &obsqsv->params)) {
 		warn("Failed to reconfigure");
