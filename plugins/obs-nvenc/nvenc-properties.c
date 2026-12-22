@@ -185,8 +185,19 @@ static void remove_migrated_legacy_options(struct nvenc_properties *props, obs_d
 
 void nvenc_properties_read(struct nvenc_properties *props, obs_data_t *settings)
 {
-	props->bitrate = obs_data_get_int(settings, "bitrate");
-	props->max_bitrate = obs_data_get_int(settings, "max_bitrate");
+	/* New profiles store decimal MB/s. Migrate legacy Kbps values once so
+	 * existing profiles retain the same encoder bitrate. */
+	if (!obs_data_has_user_value(settings, "bitrate_mbs") &&
+	    obs_data_has_user_value(settings, "bitrate")) {
+		obs_data_set_double(settings, "bitrate_mbs", (double)obs_data_get_int(settings, "bitrate") / 8000.0);
+	}
+	if (!obs_data_has_user_value(settings, "max_bitrate_mbs") &&
+	    obs_data_has_user_value(settings, "max_bitrate")) {
+		obs_data_set_double(settings, "max_bitrate_mbs",
+				    (double)obs_data_get_int(settings, "max_bitrate") / 8000.0);
+	}
+	props->bitrate_mbs = obs_data_get_double(settings, "bitrate_mbs");
+	props->max_bitrate_mbs = obs_data_get_double(settings, "max_bitrate_mbs");
 	props->keyint_sec = obs_data_get_int(settings, "keyint_sec");
 	props->cqp = obs_data_get_int(settings, "cqp");
 	props->device = obs_data_get_int(settings, "device");
@@ -233,8 +244,8 @@ static void nvenc_defaults_base(enum codec_type codec, obs_data_t *settings)
 	if (!caps)
 		caps = get_encoder_caps(codec);
 
-	obs_data_set_default_int(settings, "bitrate", 10000);
-	obs_data_set_default_int(settings, "max_bitrate", 0);
+	obs_data_set_default_double(settings, "bitrate_mbs", 1.25);
+	obs_data_set_default_double(settings, "max_bitrate_mbs", 0.0);
 	obs_data_set_default_int(settings, "target_quality", 20);
 	obs_data_set_default_int(settings, "keyint_sec", 2);
 	obs_data_set_default_int(settings, "cqp", 20);
@@ -1237,16 +1248,18 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 	obs_property_set_long_description(p, obs_module_text("RateControl.ToolTip"));
 	obs_property_set_modified_callback2(p, rate_control_modified_device, (void *)&property_codec_contexts[codec]);
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, UINT32_MAX / 1000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mbs", obs_module_text("Bitrate"), 0.00625,
+				     (double)UINT32_MAX / 1000000.0, 0.001);
+	obs_property_float_set_suffix(p, " MB/s");
 	obs_property_set_long_description(p, obs_module_text("Bitrate.ToolTip"));
 
 	p = obs_properties_add_int(props, "target_quality", obs_module_text("TargetQuality"), 1,
 				   codec == CODEC_AV1 ? 63 : 51, 1);
 	obs_property_set_long_description(p, obs_module_text("TargetQuality.ToolTip"));
 
-	p = obs_properties_add_int(props, "max_bitrate", obs_module_text("MaxBitrate"), 0, UINT32_MAX / 1000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "max_bitrate_mbs", obs_module_text("MaxBitrate"), 0.0,
+				     (double)UINT32_MAX / 1000000.0, 0.001);
+	obs_property_float_set_suffix(p, " MB/s");
 	obs_property_set_long_description(p, obs_module_text("MaxBitrate.ToolTip"));
 
 	/* AV1 uses 0-255 instead of 0-51 for QP, and most implementations just

@@ -202,23 +202,23 @@ static bool nvenc_apply_reconfigure(struct nvenc_data *enc, bool preserve_encode
 	return true;
 }
 
-static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, int64_t bitrate, int64_t max_bitrate,
+static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, double bitrate_mbs, double max_bitrate_mbs,
 						 int64_t target_quality)
 {
 	const bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
 	const bool vbr = cqvbr || astrcmpi(enc->props.rate_control, "VBR") == 0;
-	const int64_t max_kbps = (int64_t)(UINT32_MAX / 1000U);
+	const double max_mbs = (double)UINT32_MAX / 1000000.0;
 	const int64_t max_quality = enc->codec == CODEC_AV1 ? 63 : 51;
 
-	if (!cqvbr && (bitrate < 50 || bitrate > max_kbps)) {
+	if (!cqvbr && (!isfinite(bitrate_mbs) || bitrate_mbs < 0.00625 || bitrate_mbs > max_mbs)) {
 		NV_FAIL(obs_module_text("BitrateInvalid"));
 		return false;
 	}
-	if (vbr && (max_bitrate < 0 || max_bitrate > max_kbps)) {
+	if (vbr && (!isfinite(max_bitrate_mbs) || max_bitrate_mbs < 0.0 || max_bitrate_mbs > max_mbs)) {
 		NV_FAIL(obs_module_text("MaxBitrateInvalid"));
 		return false;
 	}
-	if (vbr && !cqvbr && max_bitrate != 0 && max_bitrate < bitrate) {
+	if (vbr && !cqvbr && max_bitrate_mbs != 0.0 && max_bitrate_mbs < bitrate_mbs) {
 		NV_FAIL(obs_module_text("MaxBitrateBelowAverage"));
 		return false;
 	}
@@ -260,23 +260,24 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 
 	/* Active changes are limited to rate-control bitrate and quality fields. */
 	if (enc->can_change_bitrate) {
-		const int64_t bitrate = obs_data_get_int(settings, "bitrate");
-		const int64_t max_bitrate = obs_data_get_int(settings, "max_bitrate");
+		const double bitrate_mbs = obs_data_get_double(settings, "bitrate_mbs");
+		const double max_bitrate_mbs = obs_data_get_double(settings, "max_bitrate_mbs");
 		const int64_t target_quality = obs_data_get_int(settings, "target_quality");
 		const bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
 		const bool vbr = enc->config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR;
 
-		if (!nvenc_validate_rate_control_settings(enc, bitrate, max_bitrate, target_quality))
+		if (!nvenc_validate_rate_control_settings(enc, bitrate_mbs, max_bitrate_mbs, target_quality))
 			return false;
 
 		const struct nvenc_properties old_props = enc->props;
 		const NV_ENC_CONFIG old_config = enc->config;
-		enc->props.bitrate = bitrate;
-		enc->props.max_bitrate = max_bitrate;
+		enc->props.bitrate_mbs = bitrate_mbs;
+		enc->props.max_bitrate_mbs = max_bitrate_mbs;
 		enc->props.target_quality = target_quality;
 
-		const uint32_t bitrate_bps = cqvbr ? 0U : (uint32_t)bitrate * 1000U;
-		const uint32_t max_bitrate_bps = vbr && max_bitrate > 0 ? (uint32_t)max_bitrate * 1000U : 0U;
+		const uint32_t bitrate_bps = cqvbr ? 0U : (uint32_t)(bitrate_mbs * 1000000.0 + 0.5);
+		const uint32_t max_bitrate_bps =
+			vbr && max_bitrate_mbs > 0.0 ? (uint32_t)(max_bitrate_mbs * 1000000.0 + 0.5) : 0U;
 		enc->config.rcParams.targetQuality = cqvbr ? (uint8_t)target_quality : 0;
 		enc->config.rcParams.targetQualityLSB = 0;
 		enc->config.rcParams.averageBitRate = bitrate_bps;
@@ -465,8 +466,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
 
-	uint32_t bitrate = 0;
-	uint32_t max_bitrate = 0;
+	uint32_t bitrate_bps = 0;
+	uint32_t max_bitrate_bps = 0;
 	int rc_lookahead = 0;
 
 	bool cqvbr = astrcmpi(enc->props.rate_control, "CQVBR") == 0;
@@ -475,12 +476,14 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	bool cqp = strcmp(enc->props.rate_control, "CQP") == 0;
 
 	if (!cqp && !lossless &&
-	    !nvenc_validate_rate_control_settings(enc, enc->props.bitrate, enc->props.max_bitrate,
+	    !nvenc_validate_rate_control_settings(enc, enc->props.bitrate_mbs, enc->props.max_bitrate_mbs,
 						   enc->props.target_quality))
 		return false;
 	if (!cqp && !lossless) {
-		bitrate = (uint32_t)enc->props.bitrate;
-		max_bitrate = vbr ? (uint32_t)enc->props.max_bitrate : 0U;
+		bitrate_bps = (uint32_t)(enc->props.bitrate_mbs * 1000000.0 + 0.5);
+		max_bitrate_bps = vbr && enc->props.max_bitrate_mbs > 0.0
+					  ? (uint32_t)(enc->props.max_bitrate_mbs * 1000000.0 + 0.5)
+					  : 0U;
 	}
 
 	if (enc->iterative_enabled) {
@@ -774,9 +777,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->can_change_bitrate = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
 
 	config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-	config->rcParams.averageBitRate = bitrate * 1000U;
-	config->rcParams.maxBitRate = vbr && max_bitrate > 0 ? max_bitrate * 1000U : 0U;
-	config->rcParams.vbvBufferSize = bitrate * 1000U;
+	config->rcParams.averageBitRate = bitrate_bps;
+	config->rcParams.maxBitRate = max_bitrate_bps;
+	config->rcParams.vbvBufferSize = bitrate_bps;
 	config->rcParams.vbvInitialDelay = 0;
 
 	if (cqp || lossless) {
@@ -796,8 +799,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		config->rcParams.targetQuality = 0;
 		config->rcParams.targetQualityLSB = 0;
 
-		bitrate = 0;
-		max_bitrate = 0;
+		bitrate_bps = 0;
+		max_bitrate_bps = 0;
 
 	} else if (!vbr) { /* CBR by default */
 		config->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
@@ -854,11 +857,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	dstr_catf(&log, "\tcodec:        %s\n", get_codec_name(enc->codec));
 	dstr_catf(&log, "\trate_control: %s\n", enc->props.rate_control);
 
-	if (bitrate && !cqvbr)
-		dstr_catf(&log, "\tbitrate:      %u Kbps\n", bitrate);
+	if (bitrate_bps && !cqvbr)
+		dstr_catf(&log, "\tbitrate:      %.3f MB/s\n", enc->props.bitrate_mbs);
 	if (vbr) {
-		if (max_bitrate)
-			dstr_catf(&log, "\tmax_bitrate:  %u Kbps\n", max_bitrate);
+		if (max_bitrate_bps)
+			dstr_catf(&log, "\tmax_bitrate:  %.3f MB/s\n", enc->props.max_bitrate_mbs);
 		else
 			dstr_cat(&log, "\tmax_bitrate:  automatic (NVENC default)\n");
 	}

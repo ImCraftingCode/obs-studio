@@ -40,8 +40,8 @@ enum nvenc_aq_mode {
 };
 
 struct nvenc_properties {
-	int64_t bitrate;
-	int64_t max_bitrate;
+	double bitrate_mbs;
+	double max_bitrate_mbs;
 	int64_t keyint_sec;
 	int64_t cqp;
 	int64_t device;
