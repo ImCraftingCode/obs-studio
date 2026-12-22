@@ -101,6 +101,8 @@ struct mp4_track {
 
 	/* deque of encoder_packet belonging to this track */
 	struct deque packets;
+	size_t pending_packet_bytes;
+	size_t pending_packet_count;
 
 	/* Sample sizes (fixed for PCM) */
 	uint32_t sample_size;
