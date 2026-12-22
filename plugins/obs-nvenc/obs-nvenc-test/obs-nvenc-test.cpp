@@ -763,6 +763,14 @@ int check_thread()
 
 static bool iterative_selection_logic_tests()
 {
+	const uint32_t preset_capability_mask = (UINT32_C(1) << 0) | (UINT32_C(1) << 3) | (UINT32_C(1) << 6);
+	if (!nvenc_preset_mask_supports(preset_capability_mask, 0) ||
+	    !nvenc_preset_mask_supports(preset_capability_mask, 3) ||
+	    !nvenc_preset_mask_supports(preset_capability_mask, 6) ||
+	    nvenc_preset_mask_supports(preset_capability_mask, 1) ||
+	    nvenc_preset_mask_supports(preset_capability_mask, 7) ||
+	    nvenc_preset_mask_supports(0, 0))
+		return false;
 	const int all_rate_control_modes =
 		(1 << NV_ENC_PARAMS_RC_CONSTQP) | (1 << NV_ENC_PARAMS_RC_VBR) | (1 << NV_ENC_PARAMS_RC_CBR);
 	const int cbr_and_vbr_modes = (1 << NV_ENC_PARAMS_RC_VBR) | (1 << NV_ENC_PARAMS_RC_CBR);
