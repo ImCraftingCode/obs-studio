@@ -47,6 +47,8 @@ struct encoder_caps {
 	bool iterative_encoding;
 	bool recon_output;
 	bool uhq;
+	uint32_t tune_preset_mask[3]; /* HQ, LL, ULL */
+	uint32_t zero_reorder_delay_preset_mask[3];
 	uint32_t uhq_preset_mask;
 	uint32_t uhq_hierarchical_preset_mask;
 	int uhq_bframes[7];
