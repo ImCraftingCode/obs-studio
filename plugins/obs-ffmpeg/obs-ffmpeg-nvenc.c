@@ -96,7 +96,7 @@ static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool p
 {
 	const char *rc = obs_data_get_string(settings, "rate_control");
 	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
-	UNUSED_PARAMETER(legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate"));
+	int max_bitrate = (int)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 	int cqp = (int)obs_data_get_int(settings, "cqp");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	const char *preset = obs_data_get_string(settings, "preset");
@@ -178,6 +178,10 @@ static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool p
 
 	const char *ffmpeg_opts = obs_data_get_string(settings, "ffmpeg_opts");
 	ffmpeg_video_encoder_update(&enc->ffve, bitrate, keyint_sec, voi, &info, ffmpeg_opts);
+	if (astrcmpi(rc, "vbr") == 0) {
+		enc->ffve.context->rc_min_rate = 0;
+		enc->ffve.context->rc_max_rate = max_bitrate > bitrate ? (int64_t)max_bitrate * 1000 : 0;
+	}
 
 	info("settings:\n"
 	     "\tencoder:      %s\n"
@@ -205,13 +209,15 @@ static bool nvenc_reconfigure(void *data, obs_data_t *settings)
 	struct nvenc_encoder *enc = data;
 
 	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	const int64_t max_bitrate = legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 	const char *rc = obs_data_get_string(settings, "rate_control");
 	bool cbr = astrcmpi(rc, "CBR") == 0;
 	bool vbr = astrcmpi(rc, "VBR") == 0;
 	if (cbr || vbr) {
 		const int64_t rate = bitrate * 1000;
 		enc->ffve.context->bit_rate = rate;
-		enc->ffve.context->rc_max_rate = rate;
+		enc->ffve.context->rc_min_rate = cbr ? rate : 0;
+		enc->ffve.context->rc_max_rate = cbr ? rate : (max_bitrate > bitrate ? max_bitrate * 1000 : 0);
 	}
 	return true;
 }
