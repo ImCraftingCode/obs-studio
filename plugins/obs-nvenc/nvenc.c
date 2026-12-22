@@ -232,15 +232,21 @@ static bool nvenc_validate_rate_control_settings(struct nvenc_data *enc, int64_t
 static bool nvenc_validate_rate_control_config(struct nvenc_data *enc)
 {
 	const NV_ENC_RC_PARAMS *rc = &enc->config.rcParams;
-	const bool cqvbr = rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && rc->targetQuality != 0;
+	const bool quality_mode = astrcmpi(enc->props.rate_control, "CQVBR") == 0 || rc->targetQuality != 0;
+	const uint32_t max_quality = enc->codec == CODEC_AV1 ? 63U : 51U;
+
+	if (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && quality_mode && rc->targetQuality > max_quality) {
+		NV_FAIL(obs_module_text("TargetQualityInvalid"));
+		return false;
+	}
 
 	if ((rc->rateControlMode == NV_ENC_PARAMS_RC_CBR ||
-	     (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !cqvbr)) &&
+	     (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !quality_mode)) &&
 	    rc->averageBitRate == 0) {
 		NV_FAIL(obs_module_text("BitrateInvalid"));
 		return false;
 	}
-	if (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !cqvbr && rc->maxBitRate != 0 &&
+	if (rc->rateControlMode == NV_ENC_PARAMS_RC_VBR && !quality_mode && rc->maxBitRate != 0 &&
 	    rc->maxBitRate < rc->averageBitRate) {
 		NV_FAIL(obs_module_text("MaxBitrateBelowAverage"));
 		return false;
