@@ -34,6 +34,13 @@ class Auth;
 class OBSBasic;
 class OBSHotkeyWidget;
 class OBSPropertiesView;
+class QComboBox;
+class QLabel;
+class QListWidget;
+class QResizeEvent;
+class QSplitter;
+class QStackedWidget;
+class QWidget;
 struct FFmpegFormat;
 struct OBSTheme;
 
@@ -132,6 +139,19 @@ private:
 	QPointer<QLabel> advOutRecWarning;
 	QPointer<QLabel> simpleOutRecWarning;
 
+	QSplitter *outputRecordingSplitter = nullptr;
+	QListWidget *outputRecordingSectionList = nullptr;
+	QComboBox *outputRecordingSectionSelector = nullptr;
+	QStackedWidget *outputRecordingSectionPages = nullptr;
+	QWidget *outputRecordingInspector = nullptr;
+	QLabel *outputRecordingInspectorTitle = nullptr;
+	QLabel *outputRecordingInspectorDescription = nullptr;
+	QLabel *outputRecordingInspectorSummary = nullptr;
+	QLabel *outputRecordingEncoderEmptyState = nullptr;
+	bool outputRecordingCompactNavigation = false;
+	bool outputRecordingInspectorVisible = false;
+	bool outputRecordingWorkspaceInitialized = false;
+
 	QString curPreset;
 	QString curQSVPreset;
 	QString curNVENCPreset;
@@ -225,6 +245,9 @@ private:
 	void LoadStream1Settings();
 	void LoadOutputSettings();
 	void UpdateOutputGuidance();
+	void InitializeOutputRecordingWorkspace();
+	void UpdateOutputRecordingWorkspaceLayout();
+	void UpdateOutputRecordingWorkspaceDetails();
 	void LoadAudioSettings();
 	void LoadVideoSettings();
 	void LoadHotkeySettings(obs_hotkey_id ignoreKey = OBS_INVALID_HOTKEY_ID);
@@ -487,6 +510,7 @@ private slots:
 protected:
 	virtual void closeEvent(QCloseEvent *event) override;
 	virtual void showEvent(QShowEvent *event) override;
+	void resizeEvent(QResizeEvent *event) override;
 	void reject() override;
 
 public:
