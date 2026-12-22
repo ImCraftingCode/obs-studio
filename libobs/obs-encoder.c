@@ -844,6 +844,12 @@ static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	if (!encoder->context.data || !encoder->media)
 		return true;
 
+	/* A queued failure owns shutdown of this connection generation. Do not
+	 * register a fresh callback while its output teardown is in progress. */
+	if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) ==
+	    os_atomic_load_long(&encoder->connection_generation))
+		return true;
+
 	pthread_mutex_lock(&encoder->callbacks_mutex);
 
 	first = (encoder->callbacks.num == 0);
@@ -1431,6 +1437,11 @@ static inline void send_packet(struct obs_encoder *encoder, struct encoder_callb
 static void full_stop_internal(struct obs_encoder *encoder, bool check_generation, long generation)
 {
 	if (!encoder)
+		return;
+
+	/* Reject an obsolete deferred failure before it can stop outputs from a
+	 * newer connection. The generation is checked again before disconnection. */
+	if (check_generation && os_atomic_load_long(&encoder->connection_generation) != generation)
 		return;
 
 	pthread_mutex_lock(&encoder->outputs_mutex);
