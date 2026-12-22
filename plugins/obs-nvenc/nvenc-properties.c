@@ -631,6 +631,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (uhq && !(caps->uhq_preset_mask & preset_bit)) {
 		obs_data_set_string(settings, "tune", "hq");
 		uhq = false;
+		/* Refresh visibility after replacing a stale/incompatible UHQ profile. */
+		tuning_modified(props, NULL, settings);
 	}
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
 	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
@@ -956,10 +958,7 @@ static bool tuning_modified_device(void *priv, obs_properties_t *props, obs_prop
 
 static bool preset_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
 {
-	UNUSED_PARAMETER(props);
-	UNUSED_PARAMETER(property);
-	UNUSED_PARAMETER(settings);
-	return true;
+	return tuning_modified(props, property, settings);
 }
 
 static bool preset_modified_device(void *priv, obs_properties_t *props, obs_property_t *property,
