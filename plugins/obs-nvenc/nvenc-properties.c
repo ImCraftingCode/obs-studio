@@ -807,7 +807,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 #ifdef NVENC_13_1_OR_LATER
 		set_int_list_item_disabled(props, "bframe_ref_mode", NV_ENC_BFRAME_REF_MODE_HIERARCHICAL,
 					   codec != CODEC_AV1 ||
-					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL));
+					   !(caps->bref_modes & NV_ENC_BFRAME_REF_MODE_HIERARCHICAL) ||
+					   !nvenc_av1_hierarchical_bframes_valid(effective_bframes, caps->bframes));
 #endif
 	}
 
