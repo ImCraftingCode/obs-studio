@@ -2258,6 +2258,7 @@ static size_t mp4_write_tfhd(struct mp4_mux *mux, struct mp4_track *track, size_
 	uint32_t sample_size;
 
 	if (track->sample_size) {
+		/* Each fixed-size PCM sample has a duration of one track-timescale unit. */
 		duration = 1;
 		sample_size = track->sample_size;
 	} else {
@@ -2268,8 +2269,8 @@ static size_t mp4_write_tfhd(struct mp4_mux *mux, struct mp4_track *track, size_
 			uint32_t frag_duration = track->fragment_samples.array[idx].duration;
 			uint32_t frag_size = track->fragment_samples.array[idx].size;
 
-			durations_match = frag_duration == duration;
-			sizes_match = frag_size == sample_size;
+			durations_match = durations_match && frag_duration == duration;
+			sizes_match = sizes_match && frag_size == sample_size;
 		}
 	}
 
@@ -2336,8 +2337,21 @@ static size_t mp4_write_trun(struct mp4_mux *mux, struct mp4_track *track, uint3
 
 	uint32_t flags = DATA_OFFSET_PRESENT;
 
+	bool durations_match = true;
+	if (!track->sample_size) {
+		const uint32_t default_duration = track->fragment_samples.array[0].duration;
+		for (size_t idx = 1; idx < track->fragment_samples.num; idx++) {
+			if (track->fragment_samples.array[idx].duration != default_duration) {
+				durations_match = false;
+				break;
+			}
+		}
+	}
+
 	if (!track->sample_size)
 		flags |= SAMPLE_SIZE_PRESENT;
+	if (!durations_match)
+		flags |= SAMPLE_DURATION_PRESENT;
 
 	if (track->type == TRACK_VIDEO) {
 		flags |= FIRST_SAMPLE_FLAGS_PRESENT;
@@ -2375,6 +2389,14 @@ static size_t mp4_write_trun(struct mp4_mux *mux, struct mp4_track *track, uint3
 
 	for (size_t idx = 0; idx < sample_count; idx++) {
 		struct fragment_sample *smp = &track->fragment_samples.array[idx];
+
+		/* A non-uniform fragment cannot use tfhd's default sample duration. */
+		if (!durations_match) {
+			uint64_t duration = track->type == TRACK_VIDEO
+					    ? util_mul_div64(smp->duration, track->timescale, track->timebase_den)
+					    : smp->duration;
+			s_wb32(s, (uint32_t)duration);
+		}
 
 		s_wb32(s, smp->size); // sample_size
 
