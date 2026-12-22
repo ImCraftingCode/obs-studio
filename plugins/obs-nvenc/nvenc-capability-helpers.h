@@ -59,6 +59,24 @@ static inline bool nvenc_av1_hierarchical_lookahead_valid(bool lookahead_enabled
 }
 
 #if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
+/* Forced strip modes fall back to the available NVENC count when the requested
+ * number of strips exceeds the number of engines. */
+static inline bool nvenc_split_mode_engine_count_valid(int split_mode, int engine_count)
+{
+	switch (split_mode) {
+	case NV_ENC_SPLIT_AUTO_MODE:
+	case NV_ENC_SPLIT_DISABLE_MODE:
+		return true;
+	case NV_ENC_SPLIT_AUTO_FORCED_MODE:
+	case NV_ENC_SPLIT_TWO_FORCED_MODE:
+	case NV_ENC_SPLIT_THREE_FORCED_MODE:
+	case NV_ENC_SPLIT_FOUR_FORCED_MODE:
+		return engine_count > 1;
+	default:
+		return false;
+	}
+}
+
 /* Frozen encoder state (iterative encoding) cannot be used while split-frame
  * encoding is active. The SDK's implicit split mode requires a minimum frame
  * height (2048 for AV1, 2112 for HEVC). Below that threshold, AUTO is
