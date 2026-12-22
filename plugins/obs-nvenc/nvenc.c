@@ -143,6 +143,7 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 	const int frame_interval_p = config ? config->frameIntervalP : -1;
 	const int rate_control_mode = config ? (int)config->rcParams.rateControlMode : -1;
 	const int multipass_mode = config ? (int)config->rcParams.multiPass : -1;
+	const int zero_reorder_delay = config ? (int)config->rcParams.zeroReorderDelay : -1;
 	const unsigned int internal_lookahead = config ? config->rcParams.enableLookahead : 0;
 	const unsigned int lookahead_depth = config ? config->rcParams.lookaheadDepth : 0;
 	const int lookahead_level = config ? (int)config->rcParams.lookaheadLevel : -1;
@@ -165,7 +166,7 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 	     "stateAdvanceCap=%d reconSurfaceCap=%d stateBufferCount=%u maxIterations=%u bframes=%d "
 	     "frameIntervalP=%d enablePTD=%u enableOutputInVidmem=%u enableReconFrameOutput=%u "
 	     "numStateBuffers=%u enableEncodeAsync=%u enableSubFrameWrite=%u enableWeightedPrediction=%u "
-	     "rateControlMode=%d multipass=%d internalLookahead=%u externalLookahead=%u "
+	     "rateControlMode=%d multipass=%d zeroReorderDelay=%d internalLookahead=%u externalLookahead=%u "
 	     "lookaheadDepth=%u lookaheadLevel=%d tuningInfo=%d size=%ux%u",
 	     operation, enc->session, get_codec_name(enc->codec), requested_device, nvenc_device_index,
 	     cuda_device_index, params->version, enc->props.preset ? enc->props.preset : "(null)",
@@ -174,8 +175,8 @@ static void nvenc_log_session_configuration(struct nvenc_data *enc, const char *
 	     enc->iterative_state_buffer_count, enc->iterative_max_iterations, enc->props.bf,
 	     frame_interval_p, params->enablePTD, params->enableOutputInVidmem, params->enableReconFrameOutput,
 	     params->numStateBuffers, params->enableEncodeAsync, params->enableSubFrameWrite,
-	     params->enableWeightedPrediction, rate_control_mode, multipass_mode, internal_lookahead,
-	     external_lookahead, lookahead_depth, lookahead_level, (int)params->tuningInfo,
+	     params->enableWeightedPrediction, rate_control_mode, multipass_mode, zero_reorder_delay,
+	     internal_lookahead, external_lookahead, lookahead_depth, lookahead_level, (int)params->tuningInfo,
 	     params->encodeWidth, params->encodeHeight);
 }
 
