@@ -988,7 +988,7 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 static void push_back_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
 	/* Transfer the queue-owned reference and in-flight budget to split_buffer. */
-	da_push_back(out->split_buffer, item, sizeof(*item));
+	da_push_back(out->split_buffer, item);
 	memset(item, 0, sizeof(*item));
 }
 

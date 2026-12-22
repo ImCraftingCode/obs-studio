@@ -412,7 +412,7 @@ static inline bool nvenc_iterative_next_qp_delta(const struct nvenc_iterative_me
 				}
 			}
 			if (!used) {
-				*next_delta = value;
+				*next_delta = (int32_t)value;
 				return true;
 			}
 		}
