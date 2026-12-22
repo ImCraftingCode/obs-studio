@@ -1163,7 +1163,7 @@ void OBSBasicSettings::UpdateServiceRecommendations()
 
 #define ENFORCE_TEXT(x) QTStr("Basic.Settings.Stream.Recommended." x)
 	if (vbitrate) {
-		text += ENFORCE_TEXT("MaxVideoBitrate").arg(QString::number(vbitrate));
+		text += ENFORCE_TEXT("MaxVideoBitrate").arg(QString::number((double)vbitrate / 8388.608, 'f', 3));
 	}
 	if (abitrate) {
 		if (!text.isEmpty()) {
