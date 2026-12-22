@@ -119,7 +119,7 @@ void OBSBasicStatusBar::Deactivate()
 
 		statusWidget->ui->delayInfo->setText("");
 		statusWidget->ui->droppedFrames->setText(QTStr("DroppedFrames").arg("0", "0.0"));
-		statusWidget->ui->kbps->setText("0 kbps");
+		statusWidget->ui->kbps->setText("0 MiB/s");
 
 		delaySecTotal = 0;
 		delaySecStarting = 0;
@@ -190,10 +190,10 @@ void OBSBasicStatusBar::UpdateBandwidth()
 
 	double timePassed = double(bytesSentTime - lastBytesSentTime) / 1000000000.0;
 
-	double kbitsPerSec = double(bitsBetween) / timePassed / 1000.0;
+	double mebibytesPerSec = double(bitsBetween) / timePassed / 8388608.0;
 
 	QString text;
-	text += QString::number(kbitsPerSec, 'f', 0) + QString(" kbps");
+	text += QString::number(mebibytesPerSec, 'f', 3) + QString(" MiB/s");
 
 	statusWidget->ui->kbps->setText(text);
 	statusWidget->ui->kbps->setMinimumWidth(statusWidget->ui->kbps->width());
