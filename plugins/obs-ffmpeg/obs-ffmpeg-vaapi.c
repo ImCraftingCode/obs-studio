@@ -235,6 +235,8 @@ static const rc_mode_t *get_rc_mode(const char *name)
 	return rc_mode ? rc_mode : RC_MODES;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key);
+
 static bool vaapi_update(void *data, obs_data_t *settings)
 {
 	struct vaapi_encoder *enc = data;

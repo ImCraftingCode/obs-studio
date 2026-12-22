@@ -84,6 +84,8 @@ static void nvenc_video_info(void *data, struct video_scale_info *info)
 	info->format = pref_format;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key);
+
 static void set_psycho_aq(struct nvenc_encoder *enc, bool psycho_aq)
 {
 	av_opt_set_int(enc->ffve.context->priv_data, "spatial-aq", psycho_aq, 0);

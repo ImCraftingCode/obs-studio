@@ -705,6 +705,8 @@ static SetVideoFormatResult set_video_format(struct vt_encoder *enc, enum video_
 	return kResultColorFormatUnsupported;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key);
+
 static bool update_params(struct vt_encoder *enc, obs_data_t *settings)
 {
 	video_t *video = obs_encoder_video(enc->encoder);
