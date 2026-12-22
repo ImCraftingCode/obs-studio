@@ -641,6 +641,8 @@ static obs_properties_t *mp4_output_properties(void *unused)
 				  BUFFERED_FILE_STORAGE_SATA_SSD);
 	obs_property_list_add_int(storage_profile, obs_module_text("MP4Output.StorageProfile.NVMe"),
 				  BUFFERED_FILE_STORAGE_NVME);
+	obs_properties_add_text(props, "storage_profile_info", obs_module_text("MP4Output.StorageProfile.Info"),
+			 OBS_TEXT_INFO);
 
 	obs_properties_add_text(props, "muxer_settings", "muxer_settings", OBS_TEXT_DEFAULT);
 	return props;

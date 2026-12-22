@@ -166,8 +166,8 @@ static void *io_thread(void *opaque)
 			/*
 			 * Keep very small partial writes together while more data is likely
 			 * to arrive. Full blocks are made ready by the producer. A partial
-			 * block is detached once it reaches the existing 64 KiB write
-			 * threshold, or immediately during a seek or shutdown.
+			 * block is detached once it reaches the selected profile's minimum
+			 * write size, or immediately during a seek or shutdown.
 			 */
 			if (block && !block->ready &&
 			    (block->data_length >= io->min_write_size || shutting_down)) {
