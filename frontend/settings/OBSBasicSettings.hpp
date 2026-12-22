@@ -35,6 +35,8 @@ class OBSBasic;
 class OBSHotkeyWidget;
 class OBSPropertiesView;
 class QComboBox;
+class QFrame;
+class QGroupBox;
 class QLabel;
 class QListWidget;
 class QResizeEvent;
@@ -152,6 +154,21 @@ private:
 	bool outputRecordingInspectorVisible = false;
 	bool outputRecordingWorkspaceInitialized = false;
 
+	QSplitter *settingsWorkspaceSplitter = nullptr;
+	QWidget *settingsWorkspaceSectionPanel = nullptr;
+	QListWidget *settingsWorkspaceSectionList = nullptr;
+	QComboBox *settingsWorkspaceSectionSelector = nullptr;
+	QComboBox *settingsWorkspacePageSelector = nullptr;
+	QFrame *settingsWorkspaceInspector = nullptr;
+	QLabel *settingsWorkspacePageTitle = nullptr;
+	QLabel *settingsWorkspacePageDescription = nullptr;
+	QLabel *settingsWorkspaceInspectorTitle = nullptr;
+	QLabel *settingsWorkspaceInspectorDescription = nullptr;
+	QLabel *settingsWorkspaceInspectorSummary = nullptr;
+	QPointer<QGroupBox> settingsWorkspaceSelectedSection;
+	std::vector<QPointer<QGroupBox>> settingsWorkspaceSections;
+	bool settingsDialogGeometryInitialized = false;
+
 	QString curPreset;
 	QString curQSVPreset;
 	QString curNVENCPreset;
@@ -245,6 +262,13 @@ private:
 	void LoadStream1Settings();
 	void LoadOutputSettings();
 	void UpdateOutputGuidance();
+	void InitializeSettingsWorkspace();
+	void UpdateSettingsWorkspaceLayout();
+	void UpdateSettingsWorkspacePage();
+	void UpdateSettingsWorkspaceSections();
+	void UpdateSettingsWorkspaceInspector(QWidget *focusedWidget = nullptr);
+	void NavigateToSettingsSection(int row);
+	void SaveSettingsDialogGeometry();
 	void InitializeOutputRecordingWorkspace();
 	void UpdateOutputRecordingWorkspaceLayout();
 	void UpdateOutputRecordingWorkspaceDetails();
