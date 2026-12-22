@@ -42,8 +42,22 @@
 #include <properties-view.hpp>
 #include <qt-wrappers.hpp>
 
+#include <QAbstractItemView>
+#include <QComboBox>
 #include <QCompleter>
+#include <QFont>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLayout>
+#include <QListWidget>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QSizePolicy>
+#include <QSplitter>
+#include <QStackedWidget>
 #include <QStandardItemModel>
+#include <QVBoxLayout>
 
 #include <sstream>
 
@@ -349,6 +363,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	setWindowFlags(windowFlags() & ~Qt::WindowContextHelpButtonHint);
 
 	ui->setupUi(this);
+	InitializeOutputRecordingWorkspace();
 
 	main->EnableOutputs(false);
 
@@ -935,6 +950,12 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->audioMsg->setVisible(false);
 	ui->advancedMsg->setVisible(false);
 	ui->advancedMsg2->setVisible(false);
+}
+
+void OBSBasicSettings::resizeEvent(QResizeEvent *event)
+{
+	QDialog::resizeEvent(event);
+	UpdateOutputRecordingWorkspaceLayout();
 }
 
 OBSBasicSettings::~OBSBasicSettings()
@@ -2258,7 +2279,11 @@ void OBSBasicSettings::LoadOutputSettings()
 		ui->simpleRecordingGroupBox->setEnabled(false);
 		ui->simpleReplayBuf->setEnabled(false);
 		ui->advOutTopContainer->setEnabled(false);
-		ui->advOutRecTopContainer->setEnabled(false);
+		// Keep workspace navigation and contextual information available while
+		// disabling only the recording controls that cannot change mid-output.
+		ui->advOutRecFileGroup->setEnabled(false);
+		ui->advOutRecEncodingGroup->setEnabled(false);
+		ui->advOutRecEncoderProps->setEnabled(false);
 		ui->advOutRecTypeContainer->setEnabled(false);
 		ui->advOutputAudioTracksTab->setEnabled(false);
 		ui->advNetworkGroupBox->setEnabled(false);
@@ -2274,6 +2299,7 @@ void OBSBasicSettings::UpdateOutputGuidance()
 	ui->outputModeGuidance->setText(QTStr(simple ? "Basic.Settings.Output.Mode.Simple.Description"
 								       : "Basic.Settings.Output.Mode.Adv.Description"));
 	ui->outputActivityNotice->setVisible(obs_video_active());
+	UpdateOutputRecordingWorkspaceDetails();
 
 	if (simple) {
 		const QString quality = ui->simpleOutRecQuality->currentData().toString();
@@ -2306,6 +2332,300 @@ void OBSBasicSettings::UpdateOutputGuidance()
 			QTStr("Basic.Settings.Output.Adv.RecordingGuidance.Encoder")
 				.arg(ui->advOutRecEncoder->currentText()));
 	}
+}
+
+void OBSBasicSettings::InitializeOutputRecordingWorkspace()
+{
+	// Reorganise the standard recording page into a resizable workspace.
+	// Existing OBS controls are moved intact, preserving settings hooks and
+	// encoder-specific property views across all recording backends.
+	auto *sectionLayout = qobject_cast<QVBoxLayout *>(ui->advOutRecTopContainer->layout());
+	if (!sectionLayout || !ui->advOutRecFileGroup || !ui->advOutRecEncodingGroup ||
+	    !ui->advOutRecEncoderProps) {
+		return;
+	}
+
+	sectionLayout->removeWidget(ui->advOutRecFileGroup);
+	sectionLayout->removeWidget(ui->advOutRecEncodingGroup);
+
+	QWidget *recordingContent = ui->advOutRecTopContainer->parentWidget();
+	if (recordingContent && recordingContent->layout()) {
+		QLayout *contentLayout = recordingContent->layout();
+		contentLayout->removeWidget(ui->advOutRecEncoderProps);
+
+		// The old layout used a trailing spacer to push encoder settings down.
+		// The workspace fills the available height and scrolls its centre pane.
+		for (int i = contentLayout->count() - 1; i >= 0; --i) {
+			QLayoutItem *item = contentLayout->itemAt(i);
+			if (item && item->spacerItem())
+				delete contentLayout->takeAt(i);
+		}
+	}
+
+	ui->advOutRecTopContainer->setTitle(QString());
+	ui->advOutRecTopContainer->setFlat(true);
+	ui->advOutRecTopContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	ui->advOutRecFileGroup->setFlat(true);
+	ui->advOutRecFileGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncodingGroup->setFlat(true);
+	ui->advOutRecEncodingGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncoderProps->setFlat(true);
+	ui->advOutRecEncoderProps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	ui->advOutRecEncoderHelp->setVisible(false);
+
+	sectionLayout->setContentsMargins(0, 0, 0, 0);
+	sectionLayout->setSpacing(0);
+
+	auto *splitter = new QSplitter(Qt::Horizontal, ui->advOutRecTopContainer);
+	splitter->setObjectName(QStringLiteral("advOutRecWorkspaceSplitter"));
+	splitter->setHandleWidth(1);
+	splitter->setChildrenCollapsible(false);
+	splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+	auto *sectionList = new QListWidget(splitter);
+	sectionList->setObjectName(QStringLiteral("advOutRecWorkspaceSections"));
+	sectionList->setFrameShape(QFrame::NoFrame);
+	sectionList->setSelectionMode(QAbstractItemView::SingleSelection);
+	sectionList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	sectionList->setMinimumWidth(112);
+	sectionList->setMaximumWidth(170);
+	sectionList->setSpacing(2);
+
+	auto *center = new QWidget(splitter);
+	center->setObjectName(QStringLiteral("advOutRecWorkspaceCenter"));
+	center->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	auto *centerLayout = new QVBoxLayout(center);
+	centerLayout->setContentsMargins(0, 0, 0, 0);
+	centerLayout->setSpacing(6);
+
+	auto *sectionSelector = new QComboBox(center);
+	sectionSelector->setObjectName(QStringLiteral("advOutRecWorkspaceSectionSelector"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Files"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Tracks"));
+	sectionSelector->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Encoder"));
+	sectionSelector->setVisible(false);
+	centerLayout->addWidget(sectionSelector);
+
+	auto *sectionPages = new QStackedWidget(center);
+	sectionPages->setObjectName(QStringLiteral("advOutRecWorkspacePages"));
+	centerLayout->addWidget(sectionPages, 1);
+
+	auto createScrollPage = [sectionPages](QWidget *content, const QString &name) {
+		auto *pageContents = new QWidget;
+		pageContents->setObjectName(name + QStringLiteral("Contents"));
+		auto *pageLayout = new QVBoxLayout(pageContents);
+		pageLayout->setContentsMargins(10, 8, 10, 8);
+		pageLayout->setSpacing(8);
+		pageLayout->addWidget(content);
+		pageLayout->addStretch(1);
+
+		auto *scrollArea = new QScrollArea;
+		scrollArea->setObjectName(name);
+		scrollArea->setFrameShape(QFrame::NoFrame);
+		scrollArea->setWidgetResizable(true);
+		scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+		scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+		scrollArea->setWidget(pageContents);
+		sectionPages->addWidget(scrollArea);
+	};
+
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Files"));
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Tracks"));
+	sectionList->addItem(QTStr("Basic.Settings.Output.Workspace.Section.Encoder"));
+
+	createScrollPage(ui->advOutRecFileGroup, QStringLiteral("advOutRecWorkspaceFiles"));
+	createScrollPage(ui->advOutRecEncodingGroup, QStringLiteral("advOutRecWorkspaceTracks"));
+
+	auto *encoderContents = new QWidget;
+	encoderContents->setObjectName(QStringLiteral("advOutRecWorkspaceEncoderContents"));
+	auto *encoderLayout = new QVBoxLayout(encoderContents);
+	encoderLayout->setContentsMargins(10, 8, 10, 8);
+	encoderLayout->setSpacing(8);
+	encoderLayout->addWidget(ui->advOutRecEncoderProps);
+
+	auto *encoderEmptyState = new QLabel(
+		QTStr("Basic.Settings.Output.Workspace.EncoderEmptyState"), encoderContents);
+	encoderEmptyState->setObjectName(QStringLiteral("advOutRecWorkspaceEncoderEmptyState"));
+	encoderEmptyState->setWordWrap(true);
+	encoderEmptyState->setProperty("class", "text-muted");
+	encoderLayout->addWidget(encoderEmptyState);
+	encoderLayout->addStretch(1);
+	outputRecordingEncoderEmptyState = encoderEmptyState;
+
+	auto *encoderScrollArea = new QScrollArea;
+	encoderScrollArea->setObjectName(QStringLiteral("advOutRecWorkspaceEncoder"));
+	encoderScrollArea->setFrameShape(QFrame::NoFrame);
+	encoderScrollArea->setWidgetResizable(true);
+	encoderScrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	encoderScrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+	encoderScrollArea->setWidget(encoderContents);
+	sectionPages->addWidget(encoderScrollArea);
+
+	auto *inspector = new QFrame(splitter);
+	inspector->setObjectName(QStringLiteral("advOutRecWorkspaceInspector"));
+	inspector->setFrameShape(QFrame::NoFrame);
+	inspector->setMinimumWidth(160);
+	inspector->setMaximumWidth(250);
+	auto *inspectorLayout = new QVBoxLayout(inspector);
+	inspectorLayout->setContentsMargins(14, 10, 8, 10);
+	inspectorLayout->setSpacing(8);
+
+	auto *inspectorTitle = new QLabel(inspector);
+	inspectorTitle->setObjectName(QStringLiteral("advOutRecWorkspaceInspectorTitle"));
+	QFont titleFont = inspectorTitle->font();
+	titleFont.setBold(true);
+	inspectorTitle->setFont(titleFont);
+	inspectorTitle->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorTitle);
+
+	auto *separator = new QFrame(inspector);
+	separator->setFrameShape(QFrame::HLine);
+	separator->setFrameShadow(QFrame::Plain);
+	inspectorLayout->addWidget(separator);
+
+	auto *inspectorDescription = new QLabel(inspector);
+	inspectorDescription->setObjectName(QStringLiteral("advOutRecWorkspaceInspectorDescription"));
+	inspectorDescription->setWordWrap(true);
+	inspectorLayout->addWidget(inspectorDescription);
+
+	auto *summaryLabel = new QLabel(QTStr("Basic.Settings.Output.Workspace.CurrentConfiguration"), inspector);
+	summaryLabel->setObjectName(QStringLiteral("advOutRecWorkspaceCurrentConfigurationLabel"));
+	summaryLabel->setProperty("class", "text-muted");
+	inspectorLayout->addWidget(summaryLabel);
+
+	auto *inspectorSummary = new QLabel(inspector);
+	inspectorSummary->setObjectName(QStringLiteral("advOutRecWorkspaceInspectorSummary"));
+	inspectorSummary->setWordWrap(true);
+	inspectorSummary->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	inspectorLayout->addWidget(inspectorSummary);
+	inspectorLayout->addStretch(1);
+
+	outputRecordingSplitter = splitter;
+	outputRecordingSectionList = sectionList;
+	outputRecordingSectionSelector = sectionSelector;
+	outputRecordingSectionPages = sectionPages;
+	outputRecordingInspector = inspector;
+	outputRecordingInspectorTitle = inspectorTitle;
+	outputRecordingInspectorDescription = inspectorDescription;
+	outputRecordingInspectorSummary = inspectorSummary;
+
+	splitter->addWidget(sectionList);
+	splitter->addWidget(center);
+	splitter->addWidget(inspector);
+	splitter->setStretchFactor(0, 0);
+	splitter->setStretchFactor(1, 1);
+	splitter->setStretchFactor(2, 0);
+	splitter->setCollapsible(0, true);
+	splitter->setCollapsible(1, false);
+	splitter->setCollapsible(2, true);
+
+	sectionLayout->addWidget(splitter);
+
+	if (recordingContent) {
+		if (auto *layout = qobject_cast<QVBoxLayout *>(recordingContent->layout())) {
+			layout->setContentsMargins(0, 0, 0, 0);
+			layout->setStretch(0, 1);
+		}
+	}
+	ui->scrollArea_4->setFrameShape(QFrame::NoFrame);
+	ui->scrollArea_4->setWidgetResizable(true);
+	ui->scrollArea_4->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	ui->scrollArea_4->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+	connect(sectionList, &QListWidget::currentRowChanged, this, [this](int row) {
+		if (!outputRecordingSectionPages || row < 0)
+			return;
+		outputRecordingSectionPages->setCurrentIndex(row);
+		if (outputRecordingSectionSelector)
+			outputRecordingSectionSelector->setCurrentIndex(row);
+		UpdateOutputRecordingWorkspaceDetails();
+	});
+	connect(sectionSelector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+		if (outputRecordingSectionList && index >= 0)
+			outputRecordingSectionList->setCurrentRow(index);
+	});
+
+	sectionList->setCurrentRow(2);
+	outputRecordingWorkspaceInitialized = false;
+	UpdateOutputRecordingWorkspaceLayout();
+	UpdateOutputRecordingWorkspaceDetails();
+}
+
+void OBSBasicSettings::UpdateOutputRecordingWorkspaceLayout()
+{
+	if (!outputRecordingSplitter || !outputRecordingSectionList || !outputRecordingSectionSelector ||
+	    !outputRecordingInspector)
+		return;
+
+	const int availableWidth = outputRecordingSplitter->width();
+	const bool compactNavigation = availableWidth < 600;
+	const bool showInspector = availableWidth >= 720;
+
+	if (outputRecordingWorkspaceInitialized && compactNavigation == outputRecordingCompactNavigation &&
+	    showInspector == outputRecordingInspectorVisible)
+		return;
+
+	outputRecordingWorkspaceInitialized = true;
+	outputRecordingCompactNavigation = compactNavigation;
+	outputRecordingInspectorVisible = showInspector;
+
+	outputRecordingSectionList->setVisible(!compactNavigation);
+	outputRecordingSectionSelector->setVisible(compactNavigation);
+	outputRecordingInspector->setVisible(showInspector);
+
+	const int navigationWidth = compactNavigation ? 0 : (availableWidth >= 900 ? 150 : 128);
+	const int inspectorWidth = showInspector ? qBound(170, availableWidth / 4, 220) : 0;
+	const int centerWidth = qMax(260, availableWidth - navigationWidth - inspectorWidth -
+						       (outputRecordingSplitter->handleWidth() * 2));
+	outputRecordingSplitter->setSizes({navigationWidth, centerWidth, inspectorWidth});
+}
+
+void OBSBasicSettings::UpdateOutputRecordingWorkspaceDetails()
+{
+	if (!outputRecordingSectionPages || !outputRecordingInspectorTitle ||
+	    !outputRecordingInspectorDescription || !outputRecordingInspectorSummary)
+		return;
+
+	QString title;
+	QString description;
+	QString summary;
+
+	switch (outputRecordingSectionPages->currentIndex()) {
+	case 0:
+		title = QTStr("Basic.Settings.Output.Workspace.Section.Files");
+		description = QTStr("Basic.Settings.Output.Workspace.FilesDescription");
+		summary = QTStr("Basic.Settings.Output.Workspace.FilesSummary")
+				  .arg(ui->advOutRecFormat->currentText(), ui->advOutRecPath->text().trimmed());
+		break;
+	case 1: {
+		title = QTStr("Basic.Settings.Output.Workspace.Section.Tracks");
+		description = QTStr("Basic.Settings.Output.Workspace.TracksDescription");
+		int selectedTracks = 0;
+		selectedTracks += ui->advOutRecTrack1->isChecked() ? 1 : 0;
+		selectedTracks += ui->advOutRecTrack2->isChecked() ? 1 : 0;
+		selectedTracks += ui->advOutRecTrack3->isChecked() ? 1 : 0;
+		selectedTracks += ui->advOutRecTrack4->isChecked() ? 1 : 0;
+		selectedTracks += ui->advOutRecTrack5->isChecked() ? 1 : 0;
+		selectedTracks += ui->advOutRecTrack6->isChecked() ? 1 : 0;
+		summary = QTStr("Basic.Settings.Output.Workspace.TracksSummary")
+				  .arg(ui->advOutRecEncoder->currentText(), ui->advOutRecAEncoder->currentText())
+				  .arg(selectedTracks);
+		break;
+	}
+	case 2:
+		title = QTStr("Basic.Settings.Output.Workspace.Section.Encoder");
+		description = QTStr("Basic.Settings.Output.Workspace.EncoderDescription");
+		summary = QTStr("Basic.Settings.Output.Workspace.EncoderSummary").arg(ui->advOutRecEncoder->currentText());
+		if (outputRecordingEncoderEmptyState)
+			outputRecordingEncoderEmptyState->setVisible(ui->advOutRecEncoder->currentIndex() <= 0);
+		break;
+	default:
+		return;
+	}
+
+	outputRecordingInspectorTitle->setText(title);
+	outputRecordingInspectorDescription->setText(description);
+	outputRecordingInspectorSummary->setText(summary);
 }
 
 void OBSBasicSettings::SetAdvOutputFFmpegEnablement(FFmpegCodecType encoderType, bool enabled, bool enableEncoder)
