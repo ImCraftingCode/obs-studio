@@ -717,6 +717,29 @@ static bool iterative_selection_logic_tests()
 #endif
 #endif
 
+#if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
+	/* Iterative encoding must explicitly disable split encoding. AUTO is not
+	 * safe: the driver may enable split mode for the selected preset/tuning/resolution. */
+	if (nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_AUTO_MODE) !=
+		    NV_ENC_SPLIT_DISABLE_MODE ||
+	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_AUTO_FORCED_MODE) !=
+		    NV_ENC_SPLIT_DISABLE_MODE ||
+	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_TWO_FORCED_MODE) !=
+		    NV_ENC_SPLIT_DISABLE_MODE ||
+	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_THREE_FORCED_MODE) !=
+		    NV_ENC_SPLIT_DISABLE_MODE ||
+	    nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_DISABLE_MODE) !=
+		    NV_ENC_SPLIT_DISABLE_MODE ||
+	    nvenc_effective_split_encode_mode(false, NV_ENC_SPLIT_AUTO_MODE) != NV_ENC_SPLIT_AUTO_MODE ||
+	    nvenc_effective_split_encode_mode(false, NV_ENC_SPLIT_DISABLE_MODE) != NV_ENC_SPLIT_DISABLE_MODE)
+		return false;
+#if NVENCAPI_MAJOR_VERSION >= 13
+	if (nvenc_effective_split_encode_mode(true, NV_ENC_SPLIT_FOUR_FORCED_MODE) !=
+	    NV_ENC_SPLIT_DISABLE_MODE)
+		return false;
+#endif
+#endif
+
 	const double target = 40.0;
 	struct nvenc_iterative_measurement candidates[] = {
 		{38.0, 190, 0, 0, true, true},

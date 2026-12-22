@@ -227,7 +227,8 @@ static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_
 #ifdef NVENC_12_1_OR_LATER
 	params->splitEncodeMode = enc->codec == CODEC_H264
 				  ? NV_ENC_SPLIT_AUTO_MODE
-				  : (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode;
+				  : nvenc_effective_split_encode_mode(
+					  enc->iterative_enabled, (NV_ENC_SPLIT_ENCODE_MODE)enc->props.split_encode);
 #endif
 }
 
@@ -735,8 +736,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		  (enc->props.aq_mode == NVENC_AQ_TEMPORAL ? "temporal" : "disabled"));
 
 #ifdef NVENC_12_1_OR_LATER
-	dstr_catf(&log, "\tsplit encode: %s (%lld)\n",
-		  nvenc_split_encode_mode_name(enc->props.split_encode), (long long)enc->props.split_encode);
+	dstr_catf(&log, "\tsplit encode: %s (%d)\n",
+		  nvenc_split_encode_mode_name(enc->params.splitEncodeMode), (int)enc->params.splitEncodeMode);
 #endif
 	dstr_catf(&log, "\titerative search: %s\n", enc->iterative_enabled ? "enabled" : "disabled");
 	if (enc->props.opts.count)
@@ -750,6 +751,15 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 static bool validate_codec_options(struct nvenc_data *enc)
 {
+#ifdef NVENC_12_1_OR_LATER
+	if (enc->iterative_enabled && enc->codec != CODEC_H264 &&
+	    enc->params.splitEncodeMode != NV_ENC_SPLIT_DISABLE_MODE) {
+		warn("Disabling split encoding: iterative search uses NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE, "
+		     "which is not supported with split encoding.");
+		enc->params.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+	}
+#endif
+
 	NV_ENC_BFRAME_REF_MODE bframe_ref_mode;
 	NV_ENC_TEMPORAL_FILTER_LEVEL temporal_filter_level;
 	NV_ENC_CONFIG *config = &enc->config;

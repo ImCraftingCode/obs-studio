@@ -377,7 +377,6 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		"bf",
 		"bframe_ref_mode",
 		"multipass",
-		"split_encode",
 	};
 
 	for (size_t i = 0; i < sizeof(constrained_properties) / sizeof(constrained_properties[0]); i++) {
@@ -385,6 +384,17 @@ static bool iterative_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		if (p)
 			obs_property_set_enabled(p, !uhq && !lossless);
 	}
+
+#ifdef NVENC_12_1_OR_LATER
+	/* Split encoding cannot be used with iterative state-freeze submissions.
+	 * Persist Disabled so old profiles containing Auto/Forced do not request
+	 * driver-selected split encoding when iterative search is enabled. */
+	if (enabled)
+		obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
+	p = obs_properties_get(ppts, "split_encode");
+	if (p)
+		obs_property_set_enabled(p, !uhq && !lossless && !enabled);
+#endif
 
 	aq_mode_modified(ppts, NULL, settings);
 	lookahead_modified(ppts, NULL, settings);
@@ -691,6 +701,12 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	obs_property_t *split = obs_properties_get(props, "split_encode");
 	if (split) {
+#ifdef NVENC_12_1_OR_LATER
+		if (iterative) {
+			obs_data_set_int(settings, "split_encode", NV_ENC_SPLIT_DISABLE_MODE);
+			set_property_enabled(props, "split_encode", false);
+		}
+#endif
 		const int engines = caps->engines;
 		const bool split_supported = engines > 1 && !has_broken_split_encoding() &&
 					     is_codec_supported_for_device(CODEC_AV1, device);
