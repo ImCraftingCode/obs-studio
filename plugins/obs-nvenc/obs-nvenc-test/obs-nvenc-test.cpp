@@ -422,6 +422,54 @@ static bool get_adapter_caps(int adapter_idx, codec_caps_map &caps, device_info 
 			}
 		}
 
+		/* Probe each normal tuning/preset pair using NVENC's actual preset
+		 * configuration. The UI must not infer zero-reorder behavior from the
+		 * tuning label alone. */
+		const GUID *const standard_presets[] = {
+			&NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
+			&NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID,
+			&NV_ENC_PRESET_P7_GUID,
+		};
+		const NV_ENC_TUNING_INFO standard_tunings[] = {
+			NV_ENC_TUNING_INFO_HIGH_QUALITY,
+			NV_ENC_TUNING_INFO_LOW_LATENCY,
+			NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+		};
+		static const char *const tune_mask_keys[] = {
+			"hq_preset_mask", "ll_preset_mask", "ull_preset_mask",
+		};
+		static const char *const zero_reorder_mask_keys[] = {
+			"hq_zero_reorder_delay_mask", "ll_zero_reorder_delay_mask", "ull_zero_reorder_delay_mask",
+		};
+		for (size_t tune_index = 0; tune_index < sizeof(standard_tunings) / sizeof(standard_tunings[0]);
+		     tune_index++) {
+			uint32_t supported_preset_mask = 0;
+			uint32_t zero_reorder_delay_mask = 0;
+			for (size_t preset_index = 0;
+			     preset_index < sizeof(standard_presets) / sizeof(standard_presets[0]); preset_index++) {
+				NV_ENC_PRESET_CONFIG preset_config = {};
+				preset_config.version = NV_ENC_PRESET_CONFIG_VER;
+				preset_config.presetCfg.version = NV_ENC_CONFIG_VER;
+				const NVENCSTATUS status = nv.nvEncGetEncodePresetConfigEx(
+					nvSession.ptr, *guid, *standard_presets[preset_index],
+					standard_tunings[tune_index], &preset_config);
+				if (status != NV_ENC_SUCCESS)
+					continue;
+
+				const uint32_t preset_bit = UINT32_C(1) << preset_index;
+				supported_preset_mask |= preset_bit;
+				if (preset_config.presetCfg.rcParams.zeroReorderDelay)
+					zero_reorder_delay_mask |= preset_bit;
+			}
+
+			device_info.caps[codec_name][tune_mask_keys[tune_index]] = (int)supported_preset_mask;
+			device_info.caps[codec_name][zero_reorder_mask_keys[tune_index]] =
+				(int)zero_reorder_delay_mask;
+			/* These masks are bitsets and must be unioned, not maxed. */
+			caps[codec_name][tune_mask_keys[tune_index]] |= (int)supported_preset_mask;
+			caps[codec_name][zero_reorder_mask_keys[tune_index]] |= (int)zero_reorder_delay_mask;
+		}
+
 #if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 2)
 		/* UHQ presets own their B-frame structure and filtering configuration.
 		 * Probe each preset so the UI can enforce preset-specific constraints. */
