@@ -2512,7 +2512,7 @@
                         <item>
                      <widget class="QGroupBox" name="simpleStreamingGroupBox">
                       <property name="title">
-                       <string>Basic.Settings.Output.Adv.Streaming</string>
+                       <string>Basic.Settings.Output.Simple.StreamSettings</string>
                       </property>
                       <layout class="QFormLayout" name="simpleStreamingLayout">
                        <property name="fieldGrowthPolicy">
@@ -2735,7 +2735,7 @@
                         <item>
                      <widget class="QGroupBox" name="simpleRecordingGroupBox">
                       <property name="title">
-                       <string>Basic.Settings.Output.Adv.Recording</string>
+                       <string>Basic.Settings.Output.Simple.RecordingSettings</string>
                       </property>
                       <layout class="QFormLayout" name="formLayout_6">
                        <property name="fieldGrowthPolicy">
