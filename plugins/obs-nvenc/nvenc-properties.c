@@ -559,6 +559,54 @@ static const char *nvenc_preset_name(unsigned int preset_index)
 	return preset_index < sizeof(names) / sizeof(names[0]) ? names[preset_index] : "p5";
 }
 
+static uint32_t nvenc_profile_mask_for_name(enum codec_type codec, const char *profile)
+{
+	if (codec == CODEC_H264) {
+		if (astrcmpi(profile, "baseline") == 0)
+			return NVENC_PROFILE_BASELINE;
+		if (astrcmpi(profile, "main") == 0)
+			return NVENC_PROFILE_MAIN;
+		if (astrcmpi(profile, "high") == 0)
+			return NVENC_PROFILE_HIGH;
+		if (astrcmpi(profile, "high10") == 0)
+			return NVENC_PROFILE_HIGH10;
+	} else if (codec == CODEC_HEVC) {
+		if (astrcmpi(profile, "main") == 0)
+			return NVENC_PROFILE_MAIN;
+		if (astrcmpi(profile, "main10") == 0)
+			return NVENC_PROFILE_MAIN10;
+	} else if (codec == CODEC_AV1) {
+		if (astrcmpi(profile, "main") == 0)
+			return NVENC_PROFILE_MAIN;
+	}
+
+	return 0;
+}
+
+static const char *nvenc_first_supported_profile(enum codec_type codec, uint32_t profile_mask)
+{
+	if (codec == CODEC_H264) {
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_HIGH))
+			return "high";
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_MAIN))
+			return "main";
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_BASELINE))
+			return "baseline";
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_HIGH10))
+			return "high10";
+	} else if (codec == CODEC_HEVC) {
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_MAIN))
+			return "main";
+		if (nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_MAIN10))
+			return "main10";
+	} else if (codec == CODEC_AV1 &&
+		   nvenc_profile_mask_supports(profile_mask, NVENC_PROFILE_MAIN)) {
+		return "main";
+	}
+
+	return NULL;
+}
+
 static unsigned int nvenc_tuning_index(const char *tuning)
 {
 	if (astrcmpi(tuning, "ll") == 0)
@@ -830,13 +878,21 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 								  NV_ENC_PARAMS_RC_CONSTQP));
 	set_property_enabled(props, "tune", true);
 	set_string_list_item_disabled(props, "tune", "uhq", !nvenc_preset_mask_supports(caps->uhq_preset_mask, preset_index));
-	set_property_enabled(props, "profile", true);
-	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
-	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
+	const uint32_t profile_mask = caps->profile_mask;
+	static const char *const profile_names[] = {"baseline", "main", "high", "main10", "high10"};
+	for (size_t i = 0; i < sizeof(profile_names) / sizeof(profile_names[0]); i++) {
+		const uint32_t profile_bit = nvenc_profile_mask_for_name(codec, profile_names[i]);
+		if (profile_bit)
+			set_string_list_item_disabled(props, "profile", profile_names[i],
+					       !nvenc_profile_mask_supports(profile_mask, profile_bit));
+	}
 	const char *profile = obs_data_get_string(settings, "profile");
-	if (!caps->ten_bit &&
-	    (astrcmpi(profile, "main10") == 0 || astrcmpi(profile, "high10") == 0))
-		obs_data_set_string(settings, "profile", codec == CODEC_H264 ? "high" : "main");
+	if (!nvenc_profile_mask_supports(profile_mask, nvenc_profile_mask_for_name(codec, profile))) {
+		const char *fallback_profile = nvenc_first_supported_profile(codec, profile_mask);
+		if (fallback_profile)
+			obs_data_set_string(settings, "profile", fallback_profile);
+	}
+	set_property_enabled(props, "profile", profile_mask != 0);
 
 	/* Look-ahead depth is constrained by the selected GOP. A stale saved depth
 	 * must not survive a GPU/profile change and then fail during initialization. */
@@ -1237,19 +1293,22 @@ obs_properties_t *nvenc_properties_internal(enum codec_type codec, obs_data_t *s
 
 #define add_profile(val) obs_property_list_add_string(p, val, val)
 	if (codec == CODEC_HEVC) {
-		if (caps->ten_bit)
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_MAIN10))
 			add_profile("main10");
-		add_profile("main");
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_MAIN))
+			add_profile("main");
 	} else if (codec == CODEC_AV1) {
-		add_profile("main");
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_MAIN))
+			add_profile("main");
 	} else {
-#ifdef NVENC_13_0_OR_LATER
-		if (caps->ten_bit)
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_HIGH10))
 			add_profile("high10");
-#endif
-		add_profile("high");
-		add_profile("main");
-		add_profile("baseline");
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_HIGH))
+			add_profile("high");
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_MAIN))
+			add_profile("main");
+		if (nvenc_profile_mask_supports(caps->profile_mask, NVENC_PROFILE_BASELINE))
+			add_profile("baseline");
 	}
 	obs_property_set_long_description(p, obs_module_text("Profile.ToolTip"));
 #undef add_profile
