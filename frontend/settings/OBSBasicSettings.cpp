@@ -46,7 +46,7 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QAbstractSlider>
-#include <QAbstractSpinBox>
+#include <QDoubleSpinBox>
 #include <QApplication>
 #include <QCheckBox>
 #include <QGuiApplication>
@@ -2858,7 +2858,9 @@ void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
 		if (button->isCheckable())
 			summary = QTStr(button->isChecked() ? "Basic.Settings.Workspace.State.On"
 							    : "Basic.Settings.Workspace.State.Off");
-	} else if (auto *spin = qobject_cast<QAbstractSpinBox *>(target)) {
+	} else if (auto *spin = qobject_cast<QSpinBox *>(target)) {
+		summary = spin->text().trimmed();
+	} else if (auto *spin = qobject_cast<QDoubleSpinBox *>(target)) {
 		summary = spin->text().trimmed();
 	} else if (auto *slider = qobject_cast<QAbstractSlider *>(target)) {
 		summary = QString::number(slider->value());
