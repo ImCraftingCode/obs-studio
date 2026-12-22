@@ -862,8 +862,11 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 #endif
 	if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
 		selected_split_mode_valid = false;
-	if (iterative || !selected_split_mode_valid)
+	if (!selected_split_mode_valid)
 		selected_split_mode = NV_ENC_SPLIT_DISABLE_MODE;
+	/* Preserve the user's split preference while iterative mode temporarily
+	 * locks this control. initialize_params() selects a safe effective mode
+	 * based on the frame height without overwriting the saved preference. */
 	obs_data_set_int(settings, "split_encode", selected_split_mode);
 #endif
 
