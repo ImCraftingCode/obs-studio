@@ -25,6 +25,7 @@
 #define get_weak(encoder) ((obs_weak_encoder_t *)encoder->context.control)
 
 static void encoder_group_new_reconfigure_request(struct obs_encoder_group *group);
+void full_stop(struct obs_encoder *encoder);
 
 static void encoder_set_video(obs_encoder_t *encoder, video_t *video);
 static void obs_encoder_shutdown_internal(struct obs_encoder *encoder);
@@ -370,7 +371,7 @@ static int lcm(int a, int b)
 	return (a / gcd(a, b)) * b;
 }
 
-static void add_connection(struct obs_encoder *encoder)
+static bool add_connection(struct obs_encoder *encoder)
 {
 	if (encoder->info.type == OBS_ENCODER_AUDIO) {
 		struct audio_convert_info audio_info = {0};
@@ -382,7 +383,8 @@ static void add_connection(struct obs_encoder *encoder)
 		get_video_info(encoder, &info);
 
 		if (gpu_encode_available(encoder)) {
-			start_gpu_encode(encoder);
+			if (!start_gpu_encode(encoder))
+				return false;
 		} else {
 			start_raw_video(encoder->media, &info, encoder->frame_rate_divisor, receive_video, encoder);
 		}
@@ -412,6 +414,7 @@ static void add_connection(struct obs_encoder *encoder)
 
 	os_atomic_inc_long(&encoder->connection_generation);
 	set_encoder_active(encoder, true);
+	return true;
 }
 
 void obs_encoder_group_actually_destroy(obs_encoder_group_t *group);
@@ -833,13 +836,13 @@ void pause_reset(struct pause_data *pause)
 	pthread_mutex_unlock(&pause->mutex);
 }
 
-static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
+static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
 {
 	struct encoder_callback cb = {false, new_packet, param};
 	bool first = false;
 
 	if (!encoder->context.data || !encoder->media)
-		return;
+		return true;
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);
 
@@ -856,8 +859,20 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 		pause_reset(&encoder->pause);
 
 		encoder->cur_pts = 0;
-		add_connection(encoder);
+		if (!add_connection(encoder)) {
+			/* A failed GPU worker initialisation must not leave an encoder
+			 * callback registered as though the encoder were active. */
+			pthread_mutex_lock(&encoder->callbacks_mutex);
+			idx = get_callback_idx(encoder, new_packet, param);
+			if (idx != DARRAY_INVALID)
+				da_erase(encoder->callbacks, idx);
+			pthread_mutex_unlock(&encoder->callbacks_mutex);
+			obs_encoder_set_last_error(encoder, "Failed to initialise the GPU texture encoding pipeline");
+			return false;
+		}
 	}
+
+	return true;
 }
 
 void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
@@ -867,9 +882,16 @@ void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, vo
 	if (!obs_ptr_valid(new_packet, "obs_encoder_start"))
 		return;
 
+	bool success;
 	pthread_mutex_lock(&encoder->init_mutex);
-	obs_encoder_start_internal(encoder, new_packet, param);
+	success = obs_encoder_start_internal(encoder, new_packet, param);
 	pthread_mutex_unlock(&encoder->init_mutex);
+
+	if (!success) {
+		/* Stop attached outputs outside init_mutex. The encoder is not active,
+		 * and its callback was rolled back, so no GPU stop/join is attempted. */
+		full_stop(encoder);
+	}
 }
 
 static void flush_encoder(struct obs_encoder *encoder);
