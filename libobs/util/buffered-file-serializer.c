@@ -503,15 +503,15 @@ bool buffered_file_serializer_init_profile(struct serializer *s, const char *pat
 	out->io.buffer_size = max_bufsize ? max_bufsize : DEFAULT_BUF_SIZE;
 
 	/*
-	 * HDD: retain large sequential batches.
+	 * HDD: retain larger sequential batches (256 KiB minimum partial write).
 	 * SATA SSD: release smaller batches sooner to reduce queueing latency.
-	 * NVMe: allow larger batches, reducing the number of file-write calls
-	 * while keeping the same bounded memory budget and single ordered writer.
+	 * NVMe: allow larger blocks and batches, reducing the number of file-write
+	 * calls while keeping the same bounded memory budget and single writer.
 	 */
 	switch (profile) {
 	case BUFFERED_FILE_STORAGE_HDD:
 		out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
-		out->io.min_write_size = 65536;
+		out->io.min_write_size = 256 * 1024;
 		break;
 	case BUFFERED_FILE_STORAGE_SATA_SSD:
 		out->io.block_size = chunk_size ? chunk_size : DEFAULT_CHUNK_SIZE;
