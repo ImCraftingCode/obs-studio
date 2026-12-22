@@ -712,6 +712,35 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	set_property_enabled(props, "profile", true);
 	set_string_list_item_disabled(props, "profile", "main10", !caps->ten_bit);
 	set_string_list_item_disabled(props, "profile", "high10", !caps->ten_bit);
+	const char *profile = obs_data_get_string(settings, "profile");
+	if (!caps->ten_bit &&
+	    (astrcmpi(profile, "main10") == 0 || astrcmpi(profile, "high10") == 0))
+		obs_data_set_string(settings, "profile", codec == CODEC_H264 ? "high" : "main");
+
+	/* Look-ahead depth is constrained by the selected GOP. A stale saved depth
+	 * must not survive a GPU/profile change and then fail during initialization. */
+	const int max_lookahead_depth = max(0, 31 - effective_bframes);
+	if (!uhq && !lossless) {
+		if (!caps->lookahead || max_lookahead_depth < 1) {
+			obs_data_set_bool(settings, "lookahead", false);
+		} else {
+			int depth = (int)obs_data_get_int(settings, "lookahead_depth");
+			if (depth < 1)
+				depth = 1;
+			if (depth > max_lookahead_depth)
+				depth = max_lookahead_depth;
+			obs_data_set_int(settings, "lookahead_depth", depth);
+
+			int level = (int)obs_data_get_int(settings, "lookahead_level");
+			if (level < NV_ENC_LOOKAHEAD_LEVEL_0)
+				level = NV_ENC_LOOKAHEAD_LEVEL_0;
+			if (level > caps->lookahead_level)
+				level = caps->lookahead_level;
+			if (level > NV_ENC_LOOKAHEAD_LEVEL_3)
+				level = NV_ENC_LOOKAHEAD_LEVEL_3;
+			obs_data_set_int(settings, "lookahead_level", level);
+		}
+	}
 
 	set_property_enabled(props, "lookahead", caps->lookahead && !uhq && !lossless);
 	set_property_enabled(props, "lookahead_depth", caps->lookahead && !uhq && !lossless);
@@ -730,12 +759,15 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	bool temporal_filter = obs_data_get_bool(settings, "temporal_filter");
 	const bool temporal_filter_bframes_valid = nvenc_temporal_filter_bframes_valid(iterative, effective_bframes);
-	if (temporal_filter && !uhq && !lossless && !temporal_filter_bframes_valid) {
+	const bool temporal_filter_supported = caps->temporal_filter != 0 &&
+					       (!iterative || caps->lookahead) &&
+					       temporal_filter_bframes_valid;
+	if (temporal_filter && !uhq && !lossless && !temporal_filter_supported) {
 		obs_data_set_bool(settings, "temporal_filter", false);
 		temporal_filter = false;
 	}
 	set_property_enabled(props, "temporal_filter",
-			     caps->temporal_filter != 0 && !uhq && !lossless && temporal_filter_bframes_valid);
+			     temporal_filter_supported && !uhq && !lossless);
 
 	obs_property_t *aq = obs_properties_get(props, "aq_mode");
 	if (aq) {
