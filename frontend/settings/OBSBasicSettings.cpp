@@ -2580,10 +2580,18 @@ void OBSBasicSettings::InitializeSettingsWorkspace()
 		});
 	}
 	connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *focused) {
-		if (focused && ui->settingsPages->currentWidget() &&
-		    ui->settingsPages->currentWidget()->isAncestorOf(focused)) {
-			UpdateSettingsWorkspaceInspector(focused);
-		}
+		/*
+		 * Focus can change while a page or its dynamic encoder controls are
+		 * being replaced. Defer inspection until the transition completes and
+		 * guard the widget lifetime across that event-loop boundary.
+		 */
+		const QPointer<QWidget> guardedFocus = focused;
+		QTimer::singleShot(0, this, [this, guardedFocus]() {
+			QWidget *focusedWidget = guardedFocus.data();
+			QWidget *page = ui->settingsPages ? ui->settingsPages->currentWidget() : nullptr;
+			if (focusedWidget && page && page->isAncestorOf(focusedWidget))
+				UpdateSettingsWorkspaceInspector(focusedWidget);
+		});
 	});
 
 	auto updateFocusedControl = [this](QWidget *control) {
@@ -2665,6 +2673,14 @@ void OBSBasicSettings::UpdateSettingsWorkspaceSections()
 		return;
 
 	const QPointer<QGroupBox> previousSection = settingsWorkspaceSelectedSection;
+	/*
+	 * Clearing and repopulating the navigation controls changes their current
+	 * selection. Block those signals until settingsWorkspaceSections is fully
+	 * rebuilt; otherwise NavigateToSettingsSection can run re-entrantly against
+	 * a partially populated section vector.
+	 */
+	const QSignalBlocker listBlocker(settingsWorkspaceSectionList);
+	const QSignalBlocker selectorBlocker(settingsWorkspaceSectionSelector);
 	settingsWorkspaceSections.clear();
 	settingsWorkspaceSectionList->clear();
 	settingsWorkspaceSectionSelector->clear();
@@ -2756,12 +2772,13 @@ void OBSBasicSettings::UpdateSettingsWorkspacePage()
 	UpdateSettingsWorkspaceSections();
 	UpdateSettingsWorkspaceLayout();
 
-	QWidget *page = ui->settingsPages->currentWidget();
-	QWidget *focused = QApplication::focusWidget();
-	if (page && focused && page->isAncestorOf(focused))
-		UpdateSettingsWorkspaceInspector(focused);
-	else
-		UpdateSettingsWorkspaceInspector(settingsWorkspaceSelectedSection);
+	/*
+	 * Page transitions can temporarily retain focus on a control from the
+	 * page being replaced. Start with the selected section; the queued,
+	 * lifetime-guarded focusChanged handler will refine the inspector once
+	 * Qt has completed the transition.
+	 */
+	UpdateSettingsWorkspaceInspector(settingsWorkspaceSelectedSection.data());
 }
 
 void OBSBasicSettings::UpdateSettingsWorkspaceInspector(QWidget *focusedWidget)
