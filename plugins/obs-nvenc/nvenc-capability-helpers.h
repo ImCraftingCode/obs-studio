@@ -31,13 +31,45 @@ static inline bool nvenc_av1_hierarchical_split_mode_valid(int split_mode)
 }
 #endif
 
+/* A non-disabled B-frame reference mode requires an actual B-frame. */
+static inline bool nvenc_bframe_reference_mode_valid(int bframes, int reference_mode)
+{
+	return reference_mode == NV_ENC_BFRAME_REF_MODE_DISABLED || bframes > 0;
+}
+
+/* Conventional temporal filtering needs a four-B-frame GOP. SDK 12.1+
+ * iterative temporal filtering uses external lookahead and does not have this
+ * legacy GOP restriction. */
+static inline bool nvenc_temporal_filter_bframes_valid(bool iterative_external_lookahead, int bframes)
+{
+	return iterative_external_lookahead || bframes >= 4;
+}
+
+/* AV1 hierarchical references require single-pass rate control and lookahead
+ * level 0 (when lookahead is enabled). */
+static inline bool nvenc_av1_hierarchical_multipass_valid(int multipass)
+{
+	return multipass == NV_ENC_MULTI_PASS_DISABLED;
+}
+
+static inline bool nvenc_av1_hierarchical_lookahead_valid(bool lookahead_enabled, int lookahead_level)
+{
+	return !lookahead_enabled || lookahead_level == 0;
+}
+
 #if NVENCAPI_MAJOR_VERSION > 12 || (NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION >= 1)
 /* Frozen encoder state (iterative encoding) cannot be used while split-frame
- * encoding is active. AUTO may activate splitting based on preset, tuning and
- * resolution, so iterative mode must request an explicit DISABLE. */
+ * encoding is active. The SDK's implicit split mode requires a minimum frame
+ * height (2048 for AV1, 2112 for HEVC). Below that threshold, AUTO is
+ * guaranteed not to enable splitting and avoids requesting the explicit
+ * DISABLE enum. At or above the threshold, request DISABLE explicitly. */
 static inline NV_ENC_SPLIT_ENCODE_MODE nvenc_effective_split_encode_mode(
-	bool iterative, NV_ENC_SPLIT_ENCODE_MODE requested_mode)
+	bool iterative, uint32_t frame_height, uint32_t implicit_split_min_height,
+	NV_ENC_SPLIT_ENCODE_MODE requested_mode)
 {
-	return iterative ? NV_ENC_SPLIT_DISABLE_MODE : requested_mode;
+	if (!iterative)
+		return requested_mode;
+
+	return frame_height < implicit_split_min_height ? NV_ENC_SPLIT_AUTO_MODE : NV_ENC_SPLIT_DISABLE_MODE;
 }
 #endif
