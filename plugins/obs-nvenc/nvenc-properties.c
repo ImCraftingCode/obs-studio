@@ -632,6 +632,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		obs_data_set_string(settings, "tune", "hq");
 		uhq = false;
 	}
+	/* UHQ owns its analysis configuration; do not leave a hidden multipass
+	 * choice from an older profile to override the selected preset. */
+	if (uhq && strcmp(obs_data_get_string(settings, "multipass"), "disabled") != 0)
+		obs_data_set_string(settings, "multipass", "disabled");
 
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
 	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
@@ -660,6 +664,21 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	if (iterative && !iterative_available) {
 		obs_data_set_bool(settings, "iterative_encoding", false);
 		iterative = false;
+	}
+	if (iterative_available) {
+		int iterations = (int)obs_data_get_int(settings, "iterative_max_iterations");
+		if (iterations < 2)
+			iterations = 2;
+		if (iterations > available_iterations)
+			iterations = available_iterations;
+		obs_data_set_int(settings, "iterative_max_iterations", iterations);
+
+		double target_psnr = obs_data_get_double(settings, "iterative_target_psnr");
+		if (target_psnr < 25.0)
+			target_psnr = 25.0;
+		if (target_psnr > 55.0)
+			target_psnr = 55.0;
+		obs_data_set_double(settings, "iterative_target_psnr", target_psnr);
 	}
 
 	int bframe_ref_mode = (int)obs_data_get_int(settings, "bframe_ref_mode");
@@ -771,12 +790,22 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 
 	obs_property_t *aq = obs_properties_get(props, "aq_mode");
 	if (aq) {
+		const int selected_aq_mode = (int)obs_data_get_int(settings, "aq_mode");
+		if (selected_aq_mode < NVENC_AQ_DISABLED || selected_aq_mode > NVENC_AQ_TEMPORAL ||
+		    (selected_aq_mode == NVENC_AQ_TEMPORAL && !caps->temporal_aq))
+			obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
 		for (size_t i = 0; i < obs_property_list_item_count(aq); i++) {
 			if (obs_property_list_item_int(aq, i) == NVENC_AQ_TEMPORAL)
 				obs_property_list_item_disable(aq, i, !caps->temporal_aq);
 		}
-		if (!caps->temporal_aq && obs_data_get_int(settings, "aq_mode") == NVENC_AQ_TEMPORAL)
-			obs_data_set_int(settings, "aq_mode", NVENC_AQ_DISABLED);
+		if (obs_data_get_int(settings, "aq_mode") == NVENC_AQ_SPATIAL) {
+			int strength = (int)obs_data_get_int(settings, "aq_strength");
+			if (strength < 1)
+				strength = 1;
+			if (strength > 15)
+				strength = 15;
+			obs_data_set_int(settings, "aq_strength", strength);
+		}
 	}
 
 	obs_property_t *bframes = obs_properties_get(props, "bf");
