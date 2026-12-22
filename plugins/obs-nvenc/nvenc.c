@@ -2301,7 +2301,7 @@ static void nvenc_iterative_queue_packet(struct nvenc_data *enc, struct nvenc_pa
 	memset(packet, 0, sizeof(*packet));
 }
 
-static bool nvenc_iterative_bframes_are_references(const struct nvenc_data *enc)
+static bool nvenc_iterative_bframes_may_be_references(const struct nvenc_data *enc)
 {
 	if (!enc)
 		return false;
@@ -2319,11 +2319,14 @@ static bool nvenc_iterative_bframes_are_references(const struct nvenc_data *enc)
 		break;
 	}
 
-	/* Only EACH guarantees every B-frame is a reference. MIDDLE and
-	 * HIERARCHICAL use only a subset; without per-picture ref status
-	 * from the lock, treat those as disposable to avoid over-promoting
-	 * leaf frames. */
-	return mode == NV_ENC_BFRAME_REF_MODE_EACH;
+	/*
+	 * NV_ENC_LOCK_BITSTREAM reports the picture type but does not identify
+	 * whether an individual B picture is a reference. MIDDLE and HIERARCHICAL
+	 * modes still use some B pictures as references. Conservatively protect
+	 * every B picture whenever references are enabled; this may over-promote
+	 * leaf B pictures, but never marks an unknown reference picture disposable.
+	 */
+	return nvenc_iterative_bframe_mode_may_reference((uint32_t)mode);
 }
 
 static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_PIC_TYPE picture_type)
@@ -2339,7 +2342,7 @@ static int nvenc_iterative_packet_priority(const struct nvenc_data *enc, NV_ENC_
 	case NV_ENC_PIC_TYPE_P:
 		return OBS_NAL_PRIORITY_HIGH;
 	case NV_ENC_PIC_TYPE_B:
-		return nvenc_iterative_bframes_are_references(enc)
+		return nvenc_iterative_bframes_may_be_references(enc)
 			       ? OBS_NAL_PRIORITY_HIGH
 			       : OBS_NAL_PRIORITY_DISPOSABLE;
 	default:
