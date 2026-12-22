@@ -1,6 +1,7 @@
 #include "AdvancedOutput.hpp"
 
 #include <utility/audio-encoders.hpp>
+#include <util/buffered-file-serializer.h>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
 #include <widgets/OBSBasic.hpp>
 
@@ -417,10 +418,20 @@ inline void AdvancedOutput::SetupRecording()
 	}
 
 	obs_data_set_string(settings, "path", path);
-	obs_output_update(fileOutput, settings);
-	if (replayBuffer) {
+
+	/* Replay-buffer settings are independent of the destination drive. */
+	if (replayBuffer)
 		obs_output_update(replayBuffer, settings);
+
+	if (strcmp(recFormat, "hybrid_mp4") == 0 || strcmp(recFormat, "hybrid_mov") == 0) {
+		int storageProfile = config_get_int(main->Config(), "AdvOut", "RecStorageProfile");
+		if (storageProfile < BUFFERED_FILE_STORAGE_BALANCED ||
+		    storageProfile > BUFFERED_FILE_STORAGE_NVME)
+			storageProfile = BUFFERED_FILE_STORAGE_BALANCED;
+		obs_data_set_int(settings, "storage_profile", storageProfile);
 	}
+
+	obs_output_update(fileOutput, settings);
 }
 
 inline void AdvancedOutput::SetupFFmpeg()
