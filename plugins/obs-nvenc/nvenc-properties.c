@@ -583,7 +583,7 @@ static bool nvenc_find_tuning_for_preset(const struct encoder_caps *caps, unsign
 	const uint32_t preset_bit = UINT32_C(1) << preset_index;
 	for (unsigned int offset = 0; offset < 3; offset++) {
 		const unsigned int candidate = (preferred_tuning + offset) % 3;
-		if (caps->tune_preset_mask[candidate] & preset_bit) {
+		if (nvenc_preset_mask_supports(caps->tune_preset_mask[candidate], preset_index)) {
 			*selected_tuning = candidate;
 			return true;
 		}
@@ -602,7 +602,7 @@ static bool nvenc_find_supported_tuning_preset(const struct encoder_caps *caps,
 	for (unsigned int offset = 0; offset < 3; offset++) {
 		const unsigned int candidate_tuning = (preferred_tuning + offset) % 3;
 		for (unsigned int preset = 0; preset < 7; preset++) {
-			if (caps->tune_preset_mask[candidate_tuning] & (UINT32_C(1) << preset)) {
+			if (nvenc_preset_mask_supports(caps->tune_preset_mask[candidate_tuning], preset)) {
 				*selected_tuning = candidate_tuning;
 				*selected_preset = preset;
 				return true;
@@ -691,7 +691,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	/* The capability process queried the real NVENC preset configuration for
 	 * every preset/tuning pair on this GPU. Repair stale profiles using only
 	 * combinations that the selected device reported as supported. */
-	if (uhq && !(caps->uhq_preset_mask & preset_bit)) {
+	if (uhq && !nvenc_preset_mask_supports(caps->uhq_preset_mask, preset_index)) {
 		unsigned int fallback_tuning = 0;
 		if (nvenc_find_tuning_for_preset(caps, preset_index, 0, &fallback_tuning)) {
 			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
@@ -706,7 +706,7 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 			uhq = false;
 			selection_changed = true;
 		}
-	} else if (!uhq && !(caps->tune_preset_mask[tuning_index] & preset_bit)) {
+	} else if (!uhq && !nvenc_preset_mask_supports(caps->tune_preset_mask[tuning_index], preset_index)) {
 		unsigned int fallback_tuning = tuning_index;
 		if (nvenc_find_tuning_for_preset(caps, preset_index, tuning_index, &fallback_tuning)) {
 			obs_data_set_string(settings, "tune", nvenc_tuning_name(fallback_tuning));
@@ -726,13 +726,13 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	const uint32_t valid_preset_mask =
 		uhq ? caps->uhq_preset_mask : caps->tune_preset_mask[tuning_index];
 	set_string_list_item_disabled(props, "tune", "hq",
-				      !(caps->tune_preset_mask[0] & preset_bit));
+				      !nvenc_preset_mask_supports(caps->tune_preset_mask[0], preset_index));
 	set_string_list_item_disabled(props, "tune", "ll",
-				      !(caps->tune_preset_mask[1] & preset_bit));
+				      !nvenc_preset_mask_supports(caps->tune_preset_mask[1], preset_index));
 	set_string_list_item_disabled(props, "tune", "ull",
-				      !(caps->tune_preset_mask[2] & preset_bit));
+				      !nvenc_preset_mask_supports(caps->tune_preset_mask[2], preset_index));
 	set_string_list_item_disabled(props, "tune", "uhq",
-				      !(caps->uhq_preset_mask & preset_bit));
+				      !nvenc_preset_mask_supports(caps->uhq_preset_mask, preset_index));
 	for (unsigned int candidate_preset = 0; candidate_preset < 7; candidate_preset++)
 		set_string_list_item_disabled(props, "preset", nvenc_preset_name(candidate_preset),
 					      !(valid_preset_mask & (UINT32_C(1) << candidate_preset)));
