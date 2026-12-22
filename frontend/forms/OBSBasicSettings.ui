@@ -1947,7 +1947,7 @@
                       </widget>
                      </item>
                      <item>
-                      <widget class="OBS::SpinBox" name="multitrackVideoMaximumAggregateBitrate">
+                      <widget class="QDoubleSpinBox" name="multitrackVideoMaximumAggregateBitrate">
                        <property name="sizePolicy">
                         <sizepolicy hsizetype="MinimumExpanding" vsizetype="Fixed">
                          <horstretch>0</horstretch>
@@ -1955,19 +1955,22 @@
                         </sizepolicy>
                        </property>
                        <property name="suffix">
-                        <string notr="true"> Kbps</string>
+                        <string notr="true"> MiB/s</string>
                        </property>
-                       <property name="minimum">
-                        <number>0</number>
-                       </property>
-                       <property name="maximum">
-                        <number>1000000</number>
+                       <property name="decimals">
+                        <number>3</number>
                        </property>
                        <property name="singleStep">
-                        <number>50</number>
+                        <double>0.01</double>
+                       </property>
+                       <property name="minimum">
+                        <double>0.000</double>
+                       </property>
+                       <property name="maximum">
+                        <double>119.209</double>
                        </property>
                        <property name="value">
-                        <number>0</number>
+                        <double>0.000</double>
                        </property>
                       </widget>
                      </item>

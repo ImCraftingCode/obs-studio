@@ -443,7 +443,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->whipSimulcastTotalLayers, SCROLL_CHANGED, STREAM1_CHANGED);
 	HookWidget(ui->enableMultitrackVideo,      CHECK_CHANGED,  STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoMaximumAggregateBitrateAuto, CHECK_CHANGED,  STREAM1_CHANGED);
-	HookWidget(ui->multitrackVideoMaximumAggregateBitrate,     SCROLL_CHANGED, STREAM1_CHANGED);
+	HookWidget(ui->multitrackVideoMaximumAggregateBitrate,     DSCROLL_CHANGED, STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoMaximumVideoTracksAuto, CHECK_CHANGED,  STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoMaximumVideoTracks,     SCROLL_CHANGED, STREAM1_CHANGED);
 	HookWidget(ui->multitrackVideoStreamDumpEnable,            CHECK_CHANGED,  STREAM1_CHANGED);
@@ -626,6 +626,9 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	ui->advOutFFVBitrate->setDecimals(3);
 	ui->advOutFFVBitrate->setSingleStep(0.01);
 	ui->advOutFFVBitrate->setSuffix(" MiB/s");
+	ui->multitrackVideoMaximumAggregateBitrate->setDecimals(3);
+	ui->multitrackVideoMaximumAggregateBitrate->setSingleStep(0.01);
+	ui->multitrackVideoMaximumAggregateBitrate->setSuffix(" MiB/s");
 	ui->advOutFFABitrate->setSuffix(" Kbps");
 
 #if !defined(_WIN32) && !defined(ENABLE_SPARKLE_UPDATER)
