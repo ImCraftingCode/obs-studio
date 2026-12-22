@@ -62,6 +62,7 @@ struct io_buffer {
 	struct io_block *free_blocks;
 
 	uint64_t next_pos;
+	uint64_t end_pos;
 
 	/* The memory limit includes block headers, queued blocks and the block
 	 * currently being written. Recycled blocks remain allocated for reuse. */
@@ -275,9 +276,9 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 	const uint64_t current_pos = io->next_pos;
 	uint64_t next_pos = current_pos;
 
-	if (current_pos > INT64_MAX) {
+	if (current_pos > INT64_MAX || io->end_pos > INT64_MAX) {
 		pthread_mutex_unlock(&io->data_mutex);
-		blog(LOG_ERROR, "Rejected invalid current position in '%s'", out->filename.array);
+		blog(LOG_ERROR, "Rejected invalid output position in '%s'", out->filename.array);
 		io_set_error(io);
 		return -1;
 	}
@@ -293,26 +294,25 @@ static int64_t file_output_seek(void *opaque, int64_t offset, enum serialize_see
 
 	case SERIALIZE_SEEK_CURRENT:
 	case SERIALIZE_SEEK_END: {
-		/*
-		 * Preserve the serializer's existing SEEK_END convention (current
-		 * logical position minus offset), but calculate signed offsets
-		 * without unsigned wraparound or negating INT64_MIN.
-		 */
-		const bool subtract = (seek_type == SERIALIZE_SEEK_END) == (offset >= 0);
-		const uint64_t magnitude = offset >= 0 ? (uint64_t)offset : (uint64_t)(-(offset + 1)) + 1;
-
-		if (subtract) {
-			if (magnitude > current_pos) {
+		/* Match file_output_serializer: offsets are signed relative to the
+		 * current cursor or the highest written position, respectively. */
+		const uint64_t base_pos =
+			seek_type == SERIALIZE_SEEK_END ? io->end_pos : current_pos;
+		if (offset < 0) {
+			/* Avoid negating INT64_MIN. */
+			const uint64_t magnitude = (uint64_t)(-(offset + 1)) + 1;
+			if (magnitude > base_pos) {
 				invalid_position = true;
 				break;
 			}
-			next_pos = current_pos - magnitude;
+			next_pos = base_pos - magnitude;
 		} else {
-			if (magnitude > (uint64_t)INT64_MAX - current_pos) {
+			const uint64_t magnitude = (uint64_t)offset;
+			if (magnitude > (uint64_t)INT64_MAX - base_pos) {
 				invalid_position = true;
 				break;
 			}
-			next_pos = current_pos + magnitude;
+			next_pos = base_pos + magnitude;
 		}
 		break;
 	}
@@ -443,6 +443,8 @@ static size_t file_output_write(void *opaque, const void *buf, size_t buf_size)
 		memcpy(block->data + block->data_length, src, copy_size);
 		block->data_length += copy_size;
 		io->next_pos += copy_size;
+		if (io->next_pos > io->end_pos)
+			io->end_pos = io->next_pos;
 
 		src += copy_size;
 		remaining -= copy_size;
