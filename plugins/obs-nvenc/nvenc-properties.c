@@ -632,11 +632,6 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		obs_data_set_string(settings, "tune", "hq");
 		uhq = false;
 	}
-	/* UHQ owns its analysis configuration; do not leave a hidden multipass
-	 * choice from an older profile to override the selected preset. */
-	if (uhq && strcmp(obs_data_get_string(settings, "multipass"), "disabled") != 0)
-		obs_data_set_string(settings, "multipass", "disabled");
-
 	int configured_bframes = (int)obs_data_get_int(settings, "bf");
 	const int legacy_frame_interval = (int)obs_data_get_int(settings, "frame_interval_p_override");
 	int effective_configured_bframes =
@@ -648,12 +643,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		effective_configured_bframes = configured_bframes;
 	}
 
-	/*
-	 * UHQ owns the B-frame pattern through its selected preset. The exact
-	 * frameIntervalP is resolved when the encoder session is initialized, so
-	 * use the device maximum rather than exposing an invalid preset-derived
-	 * combination before session creation.
-	 */
+	/* UHQ owns the B-frame pattern. Use the selected preset's probed frame
+	 * interval so iterative state-buffer limits match the eventual session. */
 	const int effective_bframes =
 		uhq ? max(0, caps->uhq_bframes[preset_index]) : effective_configured_bframes;
 	const int state_buffer_count = codec == CODEC_AV1 ? 32 : 16;
@@ -867,8 +858,8 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 	}
 
 	obs_property_t *multipass = obs_properties_get(props, "multipass");
-	if (multipass && !hierarchical)
-		set_property_enabled(props, "multipass", !uhq && !lossless);
+	if (multipass)
+		set_property_enabled(props, "multipass", !lossless && !hierarchical);
 
 	const bool split_supported = caps->engines > 1 && !has_broken_split_encoding() &&
 				     is_codec_supported_for_device(CODEC_AV1, device);
