@@ -881,8 +881,8 @@ static bool validate_codec_options(struct nvenc_data *enc)
 		 * structure. SDK 12.1+ explicitly supports it with iterative PTD
 		 * when external lookahead is enabled, including IP-only coding. */
 		if (!nvenc_temporal_filter_bframes_valid(iterative_external_lookahead,
-							 config->frameIntervalP - 1) ||
-		    (!iterative_external_lookahead && config->rcParams.zeroReorderDelay)) {
+							 config->frameIntervalP - 1,
+							 config->rcParams.zeroReorderDelay)) {
 			NV_FAIL(obs_module_text("TemporalFilterRequiresBFrames"));
 			return false;
 		}
