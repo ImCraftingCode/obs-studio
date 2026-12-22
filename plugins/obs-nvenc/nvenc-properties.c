@@ -855,10 +855,10 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 		 selected_split_mode == NV_ENC_SPLIT_TWO_FORCED_MODE)
 		selected_split_mode_valid = split_supported;
 	else if (selected_split_mode == NV_ENC_SPLIT_THREE_FORCED_MODE)
-		selected_split_mode_valid = split_supported && caps->engines >= 3;
+		selected_split_mode_valid = split_supported;
 #ifdef NVENC_13_0_OR_LATER
 	else if (selected_split_mode == NV_ENC_SPLIT_FOUR_FORCED_MODE)
-		selected_split_mode_valid = split_supported && caps->engines >= 4;
+		selected_split_mode_valid = split_supported;
 #endif
 	if (hierarchical && !nvenc_av1_hierarchical_split_mode_valid(selected_split_mode))
 		selected_split_mode_valid = false;
@@ -878,11 +878,13 @@ static void apply_device_caps_to_properties(obs_properties_t *props, obs_data_t 
 				   !split_supported || hierarchical);
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_TWO_FORCED_MODE,
 				   !split_supported || hierarchical);
+		/* SDK explicitly falls back to the available NVENC count when fewer
+		 * engines exist than the requested strip count. */
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_THREE_FORCED_MODE,
-				   !split_supported || hierarchical || caps->engines < 3);
+					   !split_supported || hierarchical);
 #ifdef NVENC_13_0_OR_LATER
 		set_int_list_item_disabled(props, "split_encode", NV_ENC_SPLIT_FOUR_FORCED_MODE,
-				   !split_supported || hierarchical || caps->engines < 4);
+					   !split_supported || hierarchical);
 #endif
 #else
 		set_property_enabled(props, "split_encode", false);
