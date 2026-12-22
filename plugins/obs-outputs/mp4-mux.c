@@ -2613,8 +2613,9 @@ static void write_packets(struct mp4_mux *mux, struct mp4_track *track)
 		struct encoder_packet pkt;
 		deque_pop_front(&track->packets, &pkt, sizeof(struct encoder_packet));
 		s_write(s, pkt.data, pkt.size);
-		if (pkt.size <= track->pending_packet_bytes)
-			track->pending_packet_bytes -= pkt.size;
+		size_t released_bytes = pkt.size > SIZE_MAX - sizeof(pkt) ? SIZE_MAX : pkt.size + sizeof(pkt);
+		if (released_bytes <= track->pending_packet_bytes)
+			track->pending_packet_bytes -= released_bytes;
 		else
 			track->pending_packet_bytes = 0;
 		if (track->pending_packet_count)
@@ -2725,8 +2726,9 @@ static inline void track_insert_packet(struct mp4_track *track, struct encoder_p
 	if (pts_usec > track->last_pts_usec)
 		track->last_pts_usec = pts_usec;
 
-	if (pkt->size <= SIZE_MAX - track->pending_packet_bytes)
-		track->pending_packet_bytes += pkt->size;
+	size_t retained_bytes = pkt->size > SIZE_MAX - sizeof(*pkt) ? SIZE_MAX : pkt->size + sizeof(*pkt);
+	if (retained_bytes <= SIZE_MAX - track->pending_packet_bytes)
+		track->pending_packet_bytes += retained_bytes;
 	else
 		track->pending_packet_bytes = SIZE_MAX;
 	if (track->pending_packet_count < SIZE_MAX)
