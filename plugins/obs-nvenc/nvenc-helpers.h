@@ -49,6 +49,7 @@ struct encoder_caps {
 	bool uhq;
 	uint32_t uhq_preset_mask;
 	uint32_t uhq_hierarchical_preset_mask;
+	int uhq_bframes[7];
 
 	/* Yeah... */
 	bool ten_bit;
