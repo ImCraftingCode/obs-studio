@@ -27,6 +27,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <errno.h>
 #endif
 
 static uint64_t tick_sources(uint64_t cur_time, uint64_t last_time)
@@ -471,7 +472,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		 * retry on a later video frame. */
 		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
 		if (sync_result != 0) {
-			if (sync_result == WAIT_TIMEOUT) {
+			if (sync_result == ETIMEDOUT) {
 				if (!tf.sync_error_logged) {
 					blog(LOG_WARNING,
 					     "Timed out acquiring shared encoder texture; skipping this frame and retrying later.");
