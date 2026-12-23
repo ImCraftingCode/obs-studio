@@ -2257,24 +2257,17 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			return false;
 		}
 
-		int64_t dts = 0;
-		pthread_mutex_lock(&enc->output_mutex);
-		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-
-		if (output.data) {
-			output.dts = dts;
-			da_push_back(enc->packets, &output);
-		} else {
-			bfree(output.data);
-		}
-		pthread_mutex_unlock(&enc->output_mutex);
-
-		/* ---------------- */
+		/*
+		 * Do not publish a packet until the input resource has been unmapped.
+		 * A failed unmap is a fatal encoder error; exposing the packet first
+		 * would allow OBS to consume output from an encoder whose resource
+		 * ownership has not been returned successfully.
+		 */
 #ifdef _WIN32
 		if (nvtex && nvtex->mapped_res) {
-			NVENCSTATUS err;
-			err = nv.nvEncUnmapInputResource(s, nvtex->mapped_res);
+			NVENCSTATUS err = nv.nvEncUnmapInputResource(s, nvtex->mapped_res);
 			if (nv_failed(enc->encoder, err, __FUNCTION__, "unmap")) {
+				bfree(output.data);
 				return false;
 			}
 			nvtex->mapped_res = NULL;
@@ -2283,9 +2276,9 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		/* ---------------- */
 
 		if (surf && surf->mapped_res) {
-			NVENCSTATUS err;
-			err = nv.nvEncUnmapInputResource(s, surf->mapped_res);
+			NVENCSTATUS err = nv.nvEncUnmapInputResource(s, surf->mapped_res);
 			if (nv_failed(enc->encoder, err, __FUNCTION__, "unmap")) {
+				bfree(output.data);
 				return false;
 			}
 			surf->mapped_res = NULL;
@@ -2293,7 +2286,21 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 
 		/* ---------------- */
 
+		int64_t dts = 0;
 		pthread_mutex_lock(&enc->output_mutex);
+		if (enc->dts_list.size < sizeof(dts)) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			bfree(output.data);
+			error("NVENC produced output without a matching submitted-frame DTS entry.");
+			return false;
+		}
+		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
+		if (output.data) {
+			output.dts = dts;
+			da_push_back(enc->packets, &output);
+		} else {
+			bfree(output.data);
+		}
 		if (++enc->cur_bitstream == enc->buf_count)
 			enc->cur_bitstream = 0;
 		enc->buffers_queued--;
