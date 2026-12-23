@@ -2166,9 +2166,24 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		lock.outputBitstream = bs->ptr;
 		lock.doNotWait = enc->async_enabled && enc->non_texture;
 
-		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
+		NVENCSTATUS lock_status;
+		uint32_t lock_busy_retries = 0;
+		do {
+			lock_status = nv.nvEncLockBitstream(s, &lock);
+			if (lock_status != NV_ENC_ERR_LOCK_BUSY || !enc->async_enabled || !enc->non_texture)
+				break;
+			if (++lock_busy_retries > 50)
+				break;
+			pthread_mutex_lock(&enc->output_mutex);
+			const bool stopping = enc->output_stop || enc->output_failed;
+			pthread_mutex_unlock(&enc->output_mutex);
+			if (stopping)
+				break;
+			os_sleep_ms(2);
+		} while (true);
+
+		if (NV_FAILED(lock_status))
 			return false;
-		}
 
 		struct nvenc_packet output = {0};
 		if (lock.bitstreamSizeInBytes) {
@@ -3695,8 +3710,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		err = nv.nvEncEncodePicture(enc->session, &params);
 		if (err != NV_ENC_ERR_ENCODER_BUSY || enc->iterative_enabled)
 			break;
-		if (++busy_retries > 1000) {
-			error("NVENC remained busy for 2 seconds; aborting the submission.");
+		if (++busy_retries > 50) {
+			error("NVENC remained busy for 100 ms; aborting the submission.");
 			break;
 		}
 		os_sleep_ms(2);
