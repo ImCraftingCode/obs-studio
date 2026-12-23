@@ -1459,6 +1459,9 @@ static enum video_format get_preferred_format(enum video_format format)
 }
 
 static void nvenc_destroy(void *data);
+static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
+static void *nvenc_output_thread(void *data);
+static void nvenc_stop_output_thread(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
 {
@@ -1544,6 +1547,18 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder, bool texture)
 {
 	struct nvenc_data *enc = bzalloc(sizeof(*enc));
+	if (!enc)
+		return NULL;
+	if (pthread_mutex_init(&enc->output_mutex, NULL) != 0) {
+		bfree(enc);
+		return NULL;
+	}
+	if (pthread_cond_init(&enc->output_cond, NULL) != 0) {
+		pthread_mutex_destroy(&enc->output_mutex);
+		bfree(enc);
+		return NULL;
+	}
+	enc->output_sync_initialized = true;
 	enc->encoder = encoder;
 	enc->codec = codec;
 	enc->first_packet = true;
@@ -1611,6 +1626,14 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	if (enc->iterative_enabled && !cuda_init_recon_surfaces(enc))
 		goto fail;
+
+	if (!enc->iterative_enabled) {
+		if (pthread_create(&enc->output_thread, NULL, nvenc_output_thread, enc) != 0) {
+			NV_FAIL("Failed to create the NVENC bitstream completion thread.");
+			goto fail;
+		}
+		enc->output_thread_started = true;
+	}
 
 	enc->codec = codec;
 
@@ -1812,12 +1835,22 @@ static void nvenc_destroy(void *data)
 			force_session_teardown = true;
 		} else {
 			enc->eos_sent = true;
-			if (!get_encoded_packet(enc, true)) {
-				error("Failed to retrieve pending NVENC output during encoder destruction.");
-				force_session_teardown = true;
-			}
 		}
 	}
+
+	if (!enc->iterative_enabled && enc->output_thread_started) {
+		pthread_mutex_lock(&enc->output_mutex);
+		while (enc->buffers_queued && !enc->output_failed)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+		if (enc->output_failed) {
+			error("NVENC bitstream completion failed before all submitted frames were drained.");
+			force_session_teardown = true;
+		}
+		pthread_mutex_unlock(&enc->output_mutex);
+	}
+
+	/* Join the completion worker before releasing NVENC-owned resources. */
+	nvenc_stop_output_thread(enc);
 
 	if (!force_session_teardown) {
 		for (size_t i = 0; i < enc->bitstreams.num; i++) {
@@ -1919,6 +1952,12 @@ static void nvenc_destroy(void *data)
 	obs_free_options(enc->props.opts);
 	obs_data_release(enc->props.data);
 
+	if (enc->output_sync_initialized) {
+		pthread_cond_destroy(&enc->output_cond);
+		pthread_mutex_destroy(&enc->output_mutex);
+		enc->output_sync_initialized = false;
+	}
+
 	bfree(enc);
 }
 
@@ -1958,11 +1997,10 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 {
 	void *s = enc->session;
 
-	if (!enc->buffers_queued)
-		return true;
-	if (!finalize && enc->buffers_queued < enc->output_delay)
+	if (finalize && !enc->buffers_queued)
 		return true;
 
+	/* Non-finalizing calls are made by the completion worker for one slot. */
 	size_t count = finalize ? enc->buffers_queued : 1;
 
 	for (size_t i = 0; i < count; i++) {
@@ -2026,6 +2064,7 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		}
 
 		int64_t dts = 0;
+		pthread_mutex_lock(&enc->output_mutex);
 		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
 		if (enc->codec != CODEC_AV1)
 			dts -= enc->props.bf * enc->packet_timebase_num;
@@ -2036,6 +2075,7 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 		} else {
 			bfree(output.data);
 		}
+		pthread_mutex_unlock(&enc->output_mutex);
 
 		/* ---------------- */
 #ifdef _WIN32
@@ -2061,13 +2101,77 @@ static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
 
 		/* ---------------- */
 
+		pthread_mutex_lock(&enc->output_mutex);
 		if (++enc->cur_bitstream == enc->buf_count)
 			enc->cur_bitstream = 0;
-
 		enc->buffers_queued--;
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
 	return true;
+}
+
+bool nvenc_wait_for_output_slot(struct nvenc_data *enc)
+{
+	if (!enc || enc->iterative_enabled)
+		return enc != NULL;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	while (enc->buffers_queued >= (int)enc->buf_count && !enc->output_failed && !enc->output_stop)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	const bool available = !enc->output_failed && !enc->output_stop;
+	pthread_mutex_unlock(&enc->output_mutex);
+	return available;
+}
+
+static void *nvenc_output_thread(void *data)
+{
+	struct nvenc_data *enc = data;
+
+	for (;;) {
+		pthread_mutex_lock(&enc->output_mutex);
+		while (!enc->output_pending && !enc->output_stop)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+
+		if (enc->output_stop) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+
+		enc->output_pending--;
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		/* NvEncLockBitstream may block, so keep it off OBS's shared GPU worker. */
+		if (!get_encoded_packet(enc, false)) {
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_failed = true;
+			enc->output_stop = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+
+		pthread_mutex_lock(&enc->output_mutex);
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
+	}
+
+	return NULL;
+}
+
+static void nvenc_stop_output_thread(struct nvenc_data *enc)
+{
+	if (!enc || !enc->output_thread_started)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->output_stop = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	pthread_join(enc->output_thread, NULL);
+	enc->output_thread_started = false;
 }
 
 static void nvenc_release_current_packet(struct nvenc_data *enc)
@@ -2083,12 +2187,16 @@ static void nvenc_take_packet(struct nvenc_data *enc, struct encoder_packet *pac
 {
 	nvenc_release_current_packet(enc);
 	*received_packet = false;
-	if (!enc->packets.num)
+	pthread_mutex_lock(&enc->output_mutex);
+	if (!enc->packets.num) {
+		pthread_mutex_unlock(&enc->output_mutex);
 		return;
+	}
 
 	enc->current_packet = enc->packets.array[0];
 	da_erase(enc->packets, 0);
 	enc->current_packet_valid = true;
+	pthread_mutex_unlock(&enc->output_mutex);
 
 	packet->data = enc->current_packet.data;
 	packet->size = enc->current_packet.size;
@@ -2117,9 +2225,15 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 			return false;
 		}
 		enc->eos_sent = true;
-		if (!get_encoded_packet(enc, true))
-			return false;
 	}
+
+	pthread_mutex_lock(&enc->output_mutex);
+	while (!enc->packets.num && enc->buffers_queued && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	const bool output_failed = enc->output_failed;
+	pthread_mutex_unlock(&enc->output_mutex);
+	if (output_failed)
+		return false;
 
 	nvenc_take_packet(enc, packet, received_packet);
 	return true;
@@ -3393,8 +3507,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	/* Track only frames accepted by NVENC; input setup can fail before this point. */
 	enc->encode_started = true;
-	enc->buffers_queued++;
 	if (enc->iterative_enabled) {
+		enc->buffers_queued++;
 		enc->iterative_frame_idx++;
 		if (!nvenc_iterative_mark_deferred_submission(err == NV_ENC_ERR_NEED_MORE_INPUT,
 							       &iterative_seed->deferred,
@@ -3410,7 +3524,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		if (err == NV_ENC_SUCCESS)
 			enc->iterative_ready_outputs++;
 	} else {
+		pthread_mutex_lock(&enc->output_mutex);
 		deque_push_back(&enc->dts_list, &pts, sizeof(pts));
+		enc->buffers_queued++;
+		enc->output_pending++;
+		pthread_cond_signal(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
 	}
 	if (++enc->next_bitstream == enc->buf_count)
 		enc->next_bitstream = 0;
@@ -3418,15 +3537,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (enc->iterative_enabled)
 		return true;
 
-	/* ------------------------------------ */
-	/* check for encoded packet and parse   */
-
-	if (!get_encoded_packet(enc, false))
-		return false;
-
-	/* ------------------------------------ */
-	/* output encoded packet                */
-
+	/* Packet retrieval is performed by the independent completion worker. */
 	nvenc_take_packet(enc, packet, received_packet);
 	return true;
 }

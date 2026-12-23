@@ -100,6 +100,12 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 			struct encoder_packet *packet, bool *received_packet, bool *texture_returned)
 {
 	struct nvenc_data *enc = data;
+
+	if (!nvenc_wait_for_output_slot(enc)) {
+		*next_key = lock_key;
+		*texture_returned = true;
+		return false;
+	}
 	struct nv_cuda_surface *surf;
 	struct nv_bitstream *bs;
 	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);

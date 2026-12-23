@@ -5,6 +5,7 @@
 #include "nvenc-iterative-selection.h"
 
 #include <util/deque.h>
+#include <util/threading.h>
 #include <util/dstr.h>
 #include <opts-parser.h>
 
@@ -130,6 +131,14 @@ struct nvenc_data {
 	uint32_t iterative_frame_idx;
 	uint32_t iterative_max_iterations;
 	bool eos_sent;
+	bool output_sync_initialized;
+	bool output_thread_started;
+	bool output_stop;
+	bool output_failed;
+	uint32_t output_pending;
+	pthread_mutex_t output_mutex;
+	pthread_cond_t output_cond;
+	pthread_t output_thread;
 	int64_t packet_timebase_num;
 
 	/* Frames retained until their selected NVENC state has been restored. */
@@ -241,6 +250,7 @@ struct nv_texture {
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
 		       bool *received_packet);
+bool nvenc_wait_for_output_slot(struct nvenc_data *enc);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
