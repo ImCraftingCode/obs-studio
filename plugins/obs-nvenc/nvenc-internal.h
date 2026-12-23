@@ -94,6 +94,7 @@ struct nvenc_iterative_frame {
 	uint32_t source_luma_pitch;
 	uint32_t candidate_submitted;
 	uint32_t candidate_completed;
+	uint32_t candidate_processing;
 	uint32_t candidate_state_idx[NVENC_ITERATIVE_MAX_CANDIDATES];
 	size_t candidate_recon_index[NVENC_ITERATIVE_MAX_CANDIDATES];
 	int32_t candidate_qp_delta[NVENC_ITERATIVE_MAX_CANDIDATES];
@@ -107,6 +108,22 @@ struct nvenc_iterative_frame {
 	bool deferred;
 	bool needs_overlay;
 	bool overlay_pending;
+};
+
+struct nvenc_iterative_work {
+	uint32_t frame_idx;
+	uint32_t candidate_index;
+	size_t recon_index;
+	uint8_t *source_luma;
+	uint32_t source_luma_pitch;
+	size_t reconstructed_pitch;
+	uint8_t *reconstructed;
+	int32_t qp_delta;
+	uint32_t state_buffer_idx;
+	struct nvenc_packet output;
+	bool skipped_output;
+	bool success;
+	double psnr;
 };
 
 struct nvenc_data {
@@ -129,6 +146,15 @@ struct nvenc_data {
 	bool iterative_enabled;
 	bool iterative_reconfigure_pending;
 	bool iterative_flushing;
+	bool iterative_work_sync_initialized;
+	bool iterative_work_thread_started;
+	bool iterative_work_stop;
+	uint32_t iterative_work_inflight;
+	pthread_mutex_t iterative_work_mutex;
+	pthread_cond_t iterative_work_cond;
+	pthread_t iterative_work_thread;
+	DARRAY(struct nvenc_iterative_work *) iterative_work_queue;
+	DARRAY(struct nvenc_iterative_work *) iterative_result_queue;
 	uint32_t iterative_frame_idx;
 	uint32_t iterative_max_iterations;
 	bool eos_sent;
@@ -248,6 +274,7 @@ struct nv_cuda_recon_surface {
 	size_t pitch;
 	NV_ENC_REGISTERED_PTR res;
 	NV_ENC_INPUT_PTR mapped_res;
+	bool readback_pending;
 };
 
 #ifdef _WIN32

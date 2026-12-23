@@ -1576,6 +1576,16 @@ static void *nvenc_output_thread(void *data);
 static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 static bool nvenc_send_eos(struct nvenc_data *enc);
+static void *nvenc_iterative_measure_thread(void *data);
+static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					      struct nvenc_packet *output, uint32_t candidate_index,
+					      size_t recon_index, bool skipped_output);
+static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc);
+static bool nvenc_iterative_wait_for_measurements(struct nvenc_data *enc);
+static struct nvenc_iterative_frame *nvenc_iterative_find_frame(struct nvenc_data *enc, uint32_t frame_idx);
+static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					     bool *submitted);
+static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
 {
@@ -1728,6 +1738,16 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 			: 0;
 	enc->iterative_state_buffer_count = codec == CODEC_AV1 ? 32U : 16U;
 
+	if (enc->iterative_enabled) {
+		if (pthread_mutex_init(&enc->iterative_work_mutex, NULL) != 0)
+			goto fail;
+		if (pthread_cond_init(&enc->iterative_work_cond, NULL) != 0) {
+			pthread_mutex_destroy(&enc->iterative_work_mutex);
+			goto fail;
+		}
+		enc->iterative_work_sync_initialized = true;
+	}
+
 	NV_ENCODE_API_FUNCTION_LIST init = {NV_ENCODE_API_FUNCTION_LIST_VER};
 
 	switch (enc->codec) {
@@ -1802,6 +1822,14 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	if (enc->iterative_enabled && !cuda_init_recon_surfaces(enc))
 		goto fail;
+
+	if (enc->iterative_enabled) {
+		if (pthread_create(&enc->iterative_work_thread, NULL, nvenc_iterative_measure_thread, enc) != 0) {
+			NV_FAIL("Failed to create the iterative NVENC measurement worker.");
+			goto fail;
+		}
+		enc->iterative_work_thread_started = true;
+	}
 
 	if (!enc->iterative_enabled) {
 		if (pthread_create(&enc->output_thread, NULL, nvenc_output_thread, enc) != 0) {
@@ -2028,6 +2056,34 @@ static void nvenc_destroy(void *data)
 	}
 
 
+	if (enc->iterative_work_sync_initialized) {
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		enc->iterative_work_stop = true;
+		pthread_cond_broadcast(&enc->iterative_work_cond);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+		if (enc->iterative_work_thread_started) {
+			if (pthread_join(enc->iterative_work_thread, NULL) != 0) {
+				error("Failed to join iterative NVENC measurement worker; retaining encoder resources.");
+				return;
+			}
+			enc->iterative_work_thread_started = false;
+		}
+		for (size_t i = 0; i < enc->iterative_work_queue.num; i++) {
+			struct nvenc_iterative_work *work = enc->iterative_work_queue.array[i];
+			bfree(work->output.data);
+			bfree(work->reconstructed);
+			bfree(work);
+		}
+		for (size_t i = 0; i < enc->iterative_result_queue.num; i++) {
+			struct nvenc_iterative_work *work = enc->iterative_result_queue.array[i];
+			bfree(work->output.data);
+			bfree(work->reconstructed);
+			bfree(work);
+		}
+		da_free(enc->iterative_work_queue);
+		da_free(enc->iterative_result_queue);
+	}
+
 	if (!force_session_teardown) {
 		for (size_t i = 0; i < enc->bitstreams.num; i++) {
 			if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
@@ -2150,6 +2206,11 @@ static void nvenc_destroy(void *data)
 		enc->output_stop_event = NULL;
 	}
 #endif
+	if (enc->iterative_work_sync_initialized) {
+		pthread_cond_destroy(&enc->iterative_work_cond);
+		pthread_mutex_destroy(&enc->iterative_work_mutex);
+		enc->iterative_work_sync_initialized = false;
+	}
 	if (enc->output_sync_initialized) {
 		pthread_cond_destroy(&enc->output_cond);
 		pthread_mutex_destroy(&enc->output_mutex);
@@ -2740,6 +2801,210 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 	return 10.0 * log10((peak * peak) / mse);
 }
 
+static void *nvenc_iterative_measure_thread(void *data)
+{
+	struct nvenc_data *enc = data;
+
+	for (;;) {
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		while (!enc->iterative_work_queue.num && !enc->iterative_work_stop)
+			pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
+
+		if (!enc->iterative_work_queue.num && enc->iterative_work_stop) {
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+			break;
+		}
+
+		struct nvenc_iterative_work *work = enc->iterative_work_queue.array[0];
+		da_erase(enc->iterative_work_queue, 0);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+		bool success = work->recon_index < enc->recon_surfaces.num;
+		if (success && !work->skipped_output) {
+			struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[work->recon_index];
+			success = cuda_copy_recon_luma(enc, recon, work->reconstructed, work->reconstructed_pitch);
+			if (success) {
+				struct encoder_frame source = {0};
+				source.data[0] = work->source_luma;
+				source.linesize[0] = work->source_luma_pitch;
+				source.pts = work->output.pts;
+				work->psnr = nvenc_measure_luma_psnr(&source, work->reconstructed,
+								     work->reconstructed_pitch, enc->cx, enc->cy,
+								     enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+				success = work->psnr >= 0.0;
+			}
+		}
+
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		if (success && work->recon_index < enc->recon_surfaces.num)
+			enc->recon_surfaces.array[work->recon_index].readback_pending = false;
+		work->success = success;
+		da_push_back(enc->iterative_result_queue, &work);
+		pthread_cond_broadcast(&enc->iterative_work_cond);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+	}
+
+	return NULL;
+}
+
+static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					      struct nvenc_packet *output, uint32_t candidate_index,
+					      size_t recon_index, bool skipped_output)
+{
+	if (!enc || !frame || !output || recon_index >= enc->recon_surfaces.num)
+		return false;
+
+	const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+	const size_t bytes_per_sample = ten_bit ? sizeof(uint16_t) : sizeof(uint8_t);
+	if ((size_t)enc->cx > SIZE_MAX / bytes_per_sample)
+		return false;
+
+	const size_t reconstructed_pitch = (size_t)enc->cx * bytes_per_sample;
+	if ((size_t)enc->cy > SIZE_MAX / reconstructed_pitch)
+		return false;
+
+	struct nvenc_iterative_work *work = bzalloc(sizeof(*work));
+	if (!work)
+		return false;
+
+	if (!skipped_output) {
+		const size_t reconstructed_size = reconstructed_pitch * (size_t)enc->cy;
+		work->reconstructed = bmalloc(reconstructed_size);
+		if (!work->reconstructed) {
+			bfree(work);
+			return false;
+		}
+	}
+
+	struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[recon_index];
+	pthread_mutex_lock(&enc->iterative_work_mutex);
+	if (recon->readback_pending) {
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+		bfree(work->reconstructed);
+		bfree(work);
+		return false;
+	}
+	recon->readback_pending = true;
+	pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+	if (!cuda_unmap_recon_surface(enc, recon)) {
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		recon->readback_pending = false;
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+		bfree(work->reconstructed);
+		bfree(work);
+		return false;
+	}
+
+	work->frame_idx = frame->frame_idx;
+	work->candidate_index = candidate_index;
+	work->recon_index = recon_index;
+	work->source_luma = frame->source_luma;
+	work->source_luma_pitch = frame->source_luma_pitch;
+	work->reconstructed_pitch = reconstructed_pitch;
+	work->qp_delta = frame->candidate_qp_delta[candidate_index];
+	work->state_buffer_idx = frame->candidate_state_idx[candidate_index];
+	work->output = *output;
+	work->skipped_output = skipped_output;
+
+	pthread_mutex_lock(&enc->iterative_work_mutex);
+	frame->candidate_processing++;
+	da_push_back(enc->iterative_work_queue, &work);
+	enc->iterative_work_inflight++;
+	pthread_cond_signal(&enc->iterative_work_cond);
+	pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+	memset(output, 0, sizeof(*output));
+	return true;
+}
+
+static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc)
+{
+	for (;;) {
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		if (!enc->iterative_result_queue.num) {
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+			return true;
+		}
+		struct nvenc_iterative_work *work = enc->iterative_result_queue.array[0];
+		da_erase(enc->iterative_result_queue, 0);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+		struct nvenc_iterative_frame *frame = nvenc_iterative_find_frame(enc, work->frame_idx);
+		if (!work->success || !frame || !frame->candidate_processing ||
+		    work->candidate_index != frame->candidate_completed) {
+			error("Iterative measurement worker returned an invalid result for frame %u candidate %u.",
+			      work->frame_idx, work->candidate_index);
+			bfree(work->output.data);
+			bfree(work->reconstructed);
+			bfree(work);
+			return false;
+		}
+
+		frame->candidate_processing--;
+		struct nvenc_iterative_measurement measurement = {
+			.luma_psnr = work->psnr,
+			.bitstream_size = work->output.size,
+			.qp_delta = work->qp_delta,
+			.state_buffer_idx = work->state_buffer_idx,
+			.valid = !work->skipped_output,
+			.attempted = true,
+		};
+		frame->measurements[work->candidate_index] = measurement;
+		frame->candidate_completed++;
+
+		if (nvenc_iterative_candidate_better(&measurement, &frame->best_measurement,
+						     enc->props.iterative_target_psnr)) {
+			bfree(frame->best_packet.data);
+			frame->best_packet = work->output;
+			memset(&work->output, 0, sizeof(work->output));
+			frame->best_measurement = measurement;
+		}
+
+		bfree(work->output.data);
+		bfree(work->reconstructed);
+		bfree(work);
+
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		if (!enc->iterative_work_inflight) {
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+			error("Iterative measurement work accounting underflow.");
+			return false;
+		}
+		enc->iterative_work_inflight--;
+		pthread_cond_broadcast(&enc->iterative_work_cond);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+		if (frame->candidate_completed < frame->candidate_submitted)
+			continue;
+
+		if (frame->candidate_submitted < enc->iterative_max_iterations) {
+			bool submitted = false;
+			if (!nvenc_iterative_submit_candidate(enc, frame, &submitted))
+				return false;
+		} else if (!nvenc_iterative_restore_frame(enc, frame)) {
+			return false;
+		}
+	}
+}
+
+static bool nvenc_iterative_wait_for_measurements(struct nvenc_data *enc)
+{
+	for (;;) {
+		if (!nvenc_iterative_apply_completed_measurements(enc))
+			return false;
+
+		pthread_mutex_lock(&enc->iterative_work_mutex);
+		if (!enc->iterative_work_inflight) {
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+			return true;
+		}
+		while (enc->iterative_work_inflight && !enc->iterative_result_queue.num)
+			pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+	}
+}
+
 static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_surface *surface,
 					const char *operation)
 {
@@ -3022,6 +3287,15 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 
 	struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[output_index];
+	pthread_mutex_lock(&enc->iterative_work_mutex);
+	const bool recon_readback_pending = recon->readback_pending;
+	pthread_mutex_unlock(&enc->iterative_work_mutex);
+	if (recon_readback_pending) {
+		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
+		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
+						   state_slot);
+		return true;
+	}
 	if (!cuda_map_recon_surface(enc, recon)) {
 		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
@@ -3254,6 +3528,9 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 
 static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 {
+	if (!nvenc_iterative_apply_completed_measurements(enc))
+		return false;
+
 	while (enc->iterative_ready_outputs) {
 		if (enc->buffers_queued <= 0 || enc->cur_bitstream >= enc->bitstreams.num) {
 			error("Iterative NVENC output accounting is inconsistent (ready=%u, queued=%d).",
@@ -3384,7 +3661,8 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			continue;
 		}
 
-		if (frame->state_restored || frame->candidate_completed >= frame->candidate_submitted ||
+		if (frame->state_restored ||
+		    frame->candidate_completed + frame->candidate_processing >= frame->candidate_submitted ||
 		    !frame->source_luma) {
 			bfree(output.data);
 			error("NVENC returned an unexpected candidate output for display frame %u.", frame->frame_idx);
@@ -3400,7 +3678,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			return false;
 		}
 
-		const uint32_t candidate_index = frame->candidate_completed;
+		const uint32_t candidate_index = frame->candidate_completed + frame->candidate_processing;
 		if (enc->codec == CODEC_AV1 && !skipped_output) {
 			/* SDK: non-displayable when this frame was submitted with
 			 * DISABLE_ENC_STATE_ADVANCE and an earlier frame was deferred.
@@ -3430,6 +3708,17 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			error("Iterative display frame %u candidate %u references an invalid reconstruction surface.",
 			      frame->frame_idx, candidate_index);
 			return false;
+		}
+
+		if (!enc->iterative_flushing) {
+			if (!nvenc_iterative_queue_measurement(enc, frame, &output, candidate_index, recon_index,
+							       skipped_output)) {
+				bfree(output.data);
+				error("Failed to queue iterative reconstruction measurement for frame %u candidate %u.",
+				      frame->frame_idx, candidate_index);
+				return false;
+			}
+			continue;
 		}
 
 		struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[recon_index];
@@ -3530,7 +3819,8 @@ static bool nvenc_iterative_submit_pending_candidates(struct nvenc_data *enc)
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
 		if (!frame || frame->seed || !frame->encode_submitted || frame->state_restored ||
-		    !frame->candidate_submitted || frame->candidate_completed != frame->candidate_submitted ||
+		    !frame->candidate_submitted ||
+		    frame->candidate_completed + frame->candidate_processing != frame->candidate_submitted ||
 		    frame->candidate_submitted >= enc->iterative_max_iterations)
 			continue;
 
@@ -3630,9 +3920,11 @@ static bool nvenc_iterative_surfaces_released(const struct nvenc_data *enc)
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet)
 {
-	/* Flush runs on the encoder's drain path, not OBS's shared GPU worker.
-	 * It may use the bounded retry path to finish work after input stops. */
+	/* Flush is synchronous in libobs. Finish queued quality measurements
+	 * before entering the final drain so no worker retains frame resources. */
 	enc->iterative_flushing = true;
+	if (!nvenc_iterative_wait_for_measurements(enc))
+		return false;
 	*received_packet = false;
 
 	if (enc->packets.num) {
