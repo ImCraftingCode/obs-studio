@@ -2998,12 +2998,14 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 			     "Deferred end_data_capture for output '%s' to the OBS destruction task queue.",
 			     output->context.name);
 		} else {
-			if (output_ref)
-				obs_output_release(output_ref);
 			blog(LOG_ERROR,
 			     "Unable to queue end_data_capture for output '%s'; running the drain synchronously as a last resort.",
 			     output->context.name);
+			/* Keep the acquired reference through the synchronous fallback;
+			 * releasing it first could destroy the output before the drain. */
 			end_data_capture_work(output, false);
+			if (output_ref)
+				obs_output_release(output_ref);
 		}
 	}
 
