@@ -649,11 +649,17 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const bool producerWaiting = calldata_bool(&cd, "writer_producer_waiting");
 	const bool writerError = calldata_bool(&cd, "writer_error");
 	const uint64_t audioQueuePackets = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_queue_packets"));
+	const uint64_t audioQueueBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_queue_bytes"));
 	const uint64_t audioInFlightPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_in_flight_packets"));
+	const uint64_t audioInFlightBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_in_flight_bytes"));
 	const uint64_t audioQueued = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_queued"));
+	const uint64_t audioQueuedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_queued"));
 	const uint64_t audioMuxed = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_submitted_to_muxer"));
+	const uint64_t audioMuxedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_submitted_to_muxer"));
 	const uint64_t audioDiscarded = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_discarded"));
+	const uint64_t audioDiscardedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_discarded"));
 	const uint64_t audioRejected = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_rejected"));
+	const uint64_t audioRejectedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_rejected"));
 	calldata_free(&cd);
 
 	if (!active) {
@@ -671,10 +677,15 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	storageAudioPipeline->setText(
 		QTStr("Basic.Stats.Storage.AudioPipelineValue")
 			.arg((qulonglong)audioQueued)
+			.arg((qulonglong)audioQueuedBytes)
 			.arg((qulonglong)audioMuxed)
+			.arg((qulonglong)audioMuxedBytes)
 			.arg((qulonglong)(audioQueuePackets + audioInFlightPackets))
+			.arg((qulonglong)(audioQueueBytes + audioInFlightBytes))
 			.arg((qulonglong)audioDiscarded)
-			.arg((qulonglong)audioRejected));
+			.arg((qulonglong)audioDiscardedBytes)
+			.arg((qulonglong)audioRejected)
+			.arg((qulonglong)audioRejectedBytes));
 
 	const uint64_t writerPending = writerQueued + writerInFlight;
 	storageWorkerQueueProgress->setValue(StorageUsagePercent(queueBytes, queueLimit));
