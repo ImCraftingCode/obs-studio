@@ -161,6 +161,11 @@ struct nvenc_data {
 	bool iterative_work_sync_initialized;
 	bool iterative_work_thread_started;
 	bool iterative_work_stop;
+	bool iterative_encode_requested;
+	bool iterative_encode_in_progress;
+	bool iterative_encode_complete;
+	NV_ENC_PIC_PARAMS *iterative_encode_params;
+	NVENCSTATUS iterative_encode_status;
 	uint32_t iterative_work_inflight;
 	uint8_t *iterative_recon_readback;
 	size_t iterative_recon_readback_size;

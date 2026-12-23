@@ -368,22 +368,40 @@ static NVENCSTATUS nvenc_encode_picture_once(struct nvenc_data *enc, NV_ENC_PIC_
 
 static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 {
-	NVENCSTATUS status;
-	for (uint32_t retries = 0;; retries++) {
-		status = nv.nvEncEncodePicture(enc->session, params);
-		if (status != NV_ENC_ERR_ENCODER_BUSY)
-			return status;
-		if (retries >= 50)
-			return status;
+	/*
+	 * Iterative flush is synchronous in libobs, but repeated driver-busy
+	 * submissions belong on the iterative worker rather than the caller
+	 * (which may be the UI/control thread). params remains valid because the
+	 * caller waits for completion before returning from this function.
+	 */
+	if (!enc || !params || !enc->iterative_work_thread_started)
+		return NV_ENC_ERR_ENCODER_BUSY;
 
-		/* Retained only for iterative state-machine control operations. */
-		os_sleep_ms(2);
-		pthread_mutex_lock(&enc->output_mutex);
-		const bool stopping = enc->output_failed || enc->output_stop;
-		pthread_mutex_unlock(&enc->output_mutex);
-		if (stopping)
-			return status;
+	pthread_mutex_lock(&enc->iterative_work_mutex);
+	while ((enc->iterative_encode_requested || enc->iterative_encode_in_progress ||
+		enc->iterative_encode_complete) && !enc->iterative_work_stop)
+		pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
+
+	if (enc->iterative_work_stop) {
+		pthread_mutex_unlock(&enc->iterative_work_mutex);
+		return NV_ENC_ERR_ENCODER_BUSY;
 	}
+
+	enc->iterative_encode_params = params;
+	enc->iterative_encode_requested = true;
+	pthread_cond_signal(&enc->iterative_work_cond);
+
+	while (!enc->iterative_encode_complete && !enc->iterative_work_stop)
+		pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
+
+	const NVENCSTATUS status = enc->iterative_encode_complete
+					   ? enc->iterative_encode_status
+					   : NV_ENC_ERR_ENCODER_BUSY;
+	enc->iterative_encode_params = NULL;
+	enc->iterative_encode_complete = false;
+	pthread_cond_broadcast(&enc->iterative_work_cond);
+	pthread_mutex_unlock(&enc->iterative_work_mutex);
+	return status;
 }
 
 static bool nvenc_initialize_encoder(struct nvenc_data *enc)
@@ -3134,12 +3152,44 @@ static void *nvenc_iterative_measure_thread(void *data)
 
 	for (;;) {
 		pthread_mutex_lock(&enc->iterative_work_mutex);
-		while (!enc->iterative_work_queue.num && !enc->iterative_work_stop)
+		while (!enc->iterative_work_queue.num && !enc->iterative_encode_requested &&
+		       !enc->iterative_work_stop)
 			pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
 
-		if (!enc->iterative_work_queue.num && enc->iterative_work_stop) {
+		if (!enc->iterative_work_queue.num && !enc->iterative_encode_requested &&
+		    enc->iterative_work_stop) {
 			pthread_mutex_unlock(&enc->iterative_work_mutex);
 			break;
+		}
+
+		if (enc->iterative_encode_requested) {
+			NV_ENC_PIC_PARAMS *params = enc->iterative_encode_params;
+			enc->iterative_encode_requested = false;
+			enc->iterative_encode_in_progress = true;
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+			NVENCSTATUS status = NV_ENC_ERR_ENCODER_BUSY;
+			for (uint32_t retries = 0; retries <= 50; retries++) {
+				status = nv.nvEncEncodePicture(enc->session, params);
+				if (status != NV_ENC_ERR_ENCODER_BUSY || retries == 50)
+					break;
+
+				/* Retry delay is isolated to the iterative worker. */
+				os_sleep_ms(2);
+				pthread_mutex_lock(&enc->iterative_work_mutex);
+				const bool stopping = enc->iterative_work_stop;
+				pthread_mutex_unlock(&enc->iterative_work_mutex);
+				if (stopping)
+					break;
+			}
+
+			pthread_mutex_lock(&enc->iterative_work_mutex);
+			enc->iterative_encode_status = status;
+			enc->iterative_encode_in_progress = false;
+			enc->iterative_encode_complete = true;
+			pthread_cond_broadcast(&enc->iterative_work_cond);
+			pthread_mutex_unlock(&enc->iterative_work_mutex);
+			continue;
 		}
 
 		struct nvenc_iterative_work *work = enc->iterative_work_queue.array[0];
