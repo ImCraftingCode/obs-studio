@@ -78,6 +78,7 @@
 - [x] Synchronise iterative input-surface reservation/release with the same output mutex, validate staged source row spans and reject odd-width 4:2:0 layouts.
 - [x] Retain partially initialized CUDA staging resources when cleanup fails, retry cleanup after NVENC session destruction on Windows soft-encoder and non-Windows paths, and defer OpenGL source unregister until destination/staging resources are released.
 - [x] Defer the output drain to OBS's destruction worker if end-data-capture thread creation fails; keep synchronous draining only as the last resort when the worker hand-off cannot be established.
+- [x] Remove the active end-data-capture pthread join from `obs_output_can_begin_data_capture`; a capture request made while the prior drain is active now returns immediately as unavailable. Track joinability separately and reap only a completed thread before reusing its handle or destroying the output.
 - [x] Inspect OBS encoder registration, flush/stop callback ordering and shutdown paths.
 - [x] Correct iterative destruction-drain packet ownership.
 - [x] Retain per-device codec capabilities and use them in UI/runtime checks.
@@ -111,6 +112,7 @@
 - The latest asynchronous staging/submission follow-up was re-read from the branch: input requests are bounded by the input-surface ring; pinned host staging is byte-budgeted; the video callback does not wait for CUDA copies or NVENC submission; CUDA transfer completion is waited on only by the dedicated submission worker; iterative measurements remain on their own worker. This is source inspection only, not a compile or runtime result.
 - The teardown follow-up was re-read for partial staging initialisation, post-session CUDA cleanup retry, Windows soft-encoder cleanup and OpenGL unregister ordering. This is source inspection only.
 - The deferred task completion ordering was re-read after a follow-up race correction: task-queue drains clear `end_data_capture_thread_active` before signalling `stopping_event`, while the joinable pthread path preserves signal-before-clear ordering. Source-level invariant checks confirmed this ordering and the render-path try-lock/skip-counter changes; no local compile or test was run.
+- The output start-availability path was changed so it never joins an active end-data-capture thread. A separate joinable flag retains pthread cleanup; the previous handle is joined only after the drain has published completion, before handle reuse or output destruction. The capture-start path already rejects an active output, so rapid restart is non-blocking and may need a retry after stop completes. Source inspection only; no local build or runtime test.
 - SDK 13.1 Programming Guide sections 8.18, 8.19 and 8.22, the SDK 13.1 Read Me's AppEncQual description, and the vendored `nvEncodeAPI.h` have been checked for state-buffer limits, PTD frame association, AV1 non-displayable/overlay behavior, external lookahead, temporal filtering, UHQ and rate-control semantics.
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
 
