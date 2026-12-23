@@ -321,7 +321,6 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_acquires);
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 	hr = km->lpVtbl->ReleaseSync(km, *next_key);
 	if (hr != S_OK) {
