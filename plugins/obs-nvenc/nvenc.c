@@ -25,6 +25,16 @@
 #define max(a, b) (((a) > (b)) ? (a) : (b))
 #endif
 
+void nvenc_stat_increment(struct nvenc_data *enc, uint64_t *counter)
+{
+	if (!enc || !counter || !enc->output_sync_initialized)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	(*counter)++;
+	pthread_mutex_unlock(&enc->output_mutex);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Bitstream Buffer                                                          */
 
@@ -2038,6 +2048,60 @@ static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_i
 static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_surface *surface,
 					const char *operation);
 
+static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
+{
+	if (!enc || !enc->output_sync_initialized)
+		return;
+
+	struct nvenc_pipeline_stats stats;
+	int buffers_queued;
+	size_t queued_requests;
+	uint32_t output_pending;
+	bool output_failed;
+	bool async_enabled;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	stats = enc->pipeline_stats;
+	buffers_queued = enc->buffers_queued;
+	queued_requests = enc->submit_queue.num;
+	output_pending = enc->output_pending;
+	output_failed = enc->output_failed;
+	async_enabled = enc->async_enabled;
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	info("NVENC pipeline summary: async=%s callbacks=%llu callback_failures=%llu input_slots_unavailable=%llu "
+	     "keyed_mutex_acquires=%llu keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu requests_queued=%llu "
+	     "submissions_accepted=%llu need_more_input=%llu submission_busy=%llu submission_errors=%llu "
+	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
+	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
+	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
+	     "output_failed=%s",
+	     async_enabled ? "true" : "false",
+	     (unsigned long long)stats.texture_callbacks,
+	     (unsigned long long)stats.texture_callback_failures,
+	     (unsigned long long)stats.input_slots_unavailable,
+	     (unsigned long long)stats.keyed_mutex_acquires,
+	     (unsigned long long)stats.keyed_mutex_timeouts,
+	     (unsigned long long)stats.keyed_mutex_failures,
+	     (unsigned long long)stats.requests_queued,
+	     (unsigned long long)stats.submissions_accepted,
+	     (unsigned long long)stats.submissions_need_more_input,
+	     (unsigned long long)stats.submissions_busy,
+	     (unsigned long long)stats.submission_errors,
+	     (unsigned long long)stats.input_pipeline_errors,
+	     (unsigned long long)stats.completion_event_waits,
+	     (unsigned long long)stats.completion_events_signalled,
+	     (unsigned long long)stats.completion_timeouts,
+	     (unsigned long long)stats.completion_errors,
+	     (unsigned long long)stats.bitstream_locks,
+	     (unsigned long long)stats.empty_outputs,
+	     (unsigned long long)stats.packets_produced,
+	     (unsigned long long)stats.bytes_produced,
+	     (unsigned long long)stats.packets_delivered,
+	     (unsigned long long)stats.bytes_delivered,
+	     buffers_queued, queued_requests, output_pending, output_failed ? "true" : "false");
+}
+
 static void nvenc_destroy(void *data)
 {
 	struct nvenc_data *enc = data;
@@ -2103,15 +2167,18 @@ static void nvenc_destroy(void *data)
 	/* Drain the queued submissions before stopping the completion worker. */
 	if (!nvenc_stop_submission_thread(enc)) {
 		error("Unable to join the NVENC submission worker; retaining encoder resources.");
+		nvenc_log_pipeline_stats(enc);
 		return;
 	}
 
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	if (!nvenc_stop_output_thread(enc)) {
 		error("Unable to join the NVENC completion worker; retaining encoder resources to avoid use-after-free.");
+		nvenc_log_pipeline_stats(enc);
 		return;
 	}
 
+	nvenc_log_pipeline_stats(enc);
 
 	if (enc->iterative_work_sync_initialized) {
 		pthread_mutex_lock(&enc->iterative_work_mutex);
@@ -2391,6 +2458,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream");
 			return false;
 		}
+		nvenc_stat_increment(enc, &enc->pipeline_stats.bitstream_locks);
 
 		struct nvenc_packet output = {0};
 		if (lock.bitstreamSizeInBytes) {
@@ -2472,7 +2540,10 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		if (output.data) {
 			output.dts = dts;
 			da_push_back(enc->packets, &output);
+			enc->pipeline_stats.packets_produced++;
+			enc->pipeline_stats.bytes_produced += output.size;
 		} else {
+			enc->pipeline_stats.empty_outputs++;
 			bfree(output.data);
 		}
 		if (++enc->cur_bitstream == enc->buf_count)
@@ -2528,6 +2599,8 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 		break;
 	}
 
+	if (!found)
+		enc->pipeline_stats.input_slots_unavailable++;
 	pthread_mutex_unlock(&enc->output_mutex);
 	return found;
 }
@@ -2613,6 +2686,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		return false;
 	}
 	da_push_back(enc->submit_queue, &request);
+	enc->pipeline_stats.requests_queued++;
 	pthread_cond_signal(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
@@ -2937,6 +3011,7 @@ static void *nvenc_submission_thread(void *data)
 		if (!success) {
 			if (!enc->iterative_enabled)
 				nvenc_unmap_input_surface(enc, request.input_surface_index);
+			nvenc_stat_increment(enc, &enc->pipeline_stats.input_pipeline_errors);
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
 			enc->output_failed = true;
@@ -3045,6 +3120,7 @@ static void *nvenc_output_thread(void *data)
 			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
 			/* Give shutdown priority if completion and stop become signalled together. */
 			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
+			nvenc_stat_increment(enc, &enc->pipeline_stats.completion_event_waits);
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, 20000);
 			if (wait_result == WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
@@ -3059,6 +3135,10 @@ static void *nvenc_output_thread(void *data)
 				else
 					error("Waiting for NVENC completion event failed (Windows error %lu).", GetLastError());
 				pthread_mutex_lock(&enc->output_mutex);
+				if (wait_result == WAIT_TIMEOUT)
+					enc->pipeline_stats.completion_timeouts++;
+				else
+					enc->pipeline_stats.completion_errors++;
 				enc->output_processing = false;
 				enc->output_failed = true;
 				enc->output_stop = true;
@@ -3067,6 +3147,7 @@ static void *nvenc_output_thread(void *data)
 				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
+			nvenc_stat_increment(enc, &enc->pipeline_stats.completion_events_signalled);
 		}
 #endif
 
@@ -3080,6 +3161,7 @@ static void *nvenc_output_thread(void *data)
 
 		/* Completion has been signalled (or synchronous mode is active). */
 		if (!get_encoded_packet(enc)) {
+			nvenc_stat_increment(enc, &enc->pipeline_stats.completion_errors);
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->output_processing = false;
 			enc->output_failed = true;
@@ -3200,6 +3282,8 @@ static void nvenc_take_packet(struct nvenc_data *enc, struct encoder_packet *pac
 	enc->current_packet = enc->packets.array[0];
 	da_erase(enc->packets, 0);
 	enc->current_packet_valid = true;
+	enc->pipeline_stats.packets_delivered++;
+	enc->pipeline_stats.bytes_delivered += enc->current_packet.size;
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	packet->data = enc->current_packet.data;
@@ -4869,6 +4953,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 				 ? nvenc_encode_picture_retry(enc, &params)
 				 : nvenc_encode_picture_once(enc, &params);
 
+	if (err == NV_ENC_ERR_ENCODER_BUSY)
+		nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_busy);
+
 	if (err == NV_ENC_ERR_ENCODER_BUSY && enc->iterative_enabled) {
 		if (!nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
 						  (uint32_t)seed_index)) {
@@ -4889,6 +4976,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	}
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.submission_errors);
 		if (enc->iterative_enabled)
 			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index);
 		nv_failed(enc->encoder, err, __FUNCTION__, "nvEncEncodePicture");
@@ -4900,6 +4988,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (submitted)
 		*submitted = true;
 	if (enc->iterative_enabled) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_accepted);
+		if (err == NV_ENC_ERR_NEED_MORE_INPUT)
+			nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_need_more_input);
 		enc->buffers_queued++;
 		enc->iterative_frame_idx++;
 		if (!nvenc_iterative_mark_deferred_submission(err == NV_ENC_ERR_NEED_MORE_INPUT,
@@ -4922,6 +5013,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			dts -= enc->props.bf * packet->timebase_num;
 
 		pthread_mutex_lock(&enc->output_mutex);
+		enc->pipeline_stats.submissions_accepted++;
+		if (err == NV_ENC_ERR_NEED_MORE_INPUT)
+			enc->pipeline_stats.submissions_need_more_input++;
 		deque_push_back(&enc->dts_list, &dts, sizeof(dts));
 		enc->buffers_queued++;
 		if (enc->async_enabled) {
