@@ -2500,8 +2500,17 @@ static void *nvenc_submission_thread(void *data)
 		deque_push_back(&enc->dts_list, &submission.dts, sizeof(submission.dts));
 		enc->buffers_queued++;
 		enc->encode_started = true;
-		enc->output_pending++;
+		if (enc->async_enabled) {
+			/* Async events are associated with every submitted bitstream slot. */
+			enc->output_pending++;
+		} else if (status == NV_ENC_SUCCESS) {
+			/* Synchronous NVENC may defer output until a later input arrives. */
+			const uint32_t processing = enc->output_processing ? 1U : 0U;
+			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
+		}
 		enc->submission_processing = false;
+		if (enc->output_pending)
+			pthread_cond_signal(&enc->output_cond);
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
