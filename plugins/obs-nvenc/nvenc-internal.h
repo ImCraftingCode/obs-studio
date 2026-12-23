@@ -116,8 +116,6 @@ struct nvenc_iterative_work {
 	size_t recon_index;
 	uint8_t *source_luma;
 	uint32_t source_luma_pitch;
-	size_t reconstructed_pitch;
-	uint8_t *reconstructed;
 	int32_t qp_delta;
 	uint32_t state_buffer_idx;
 	struct nvenc_packet output;
@@ -163,6 +161,8 @@ struct nvenc_data {
 	bool iterative_work_thread_started;
 	bool iterative_work_stop;
 	uint32_t iterative_work_inflight;
+	uint8_t *iterative_recon_readback;
+	size_t iterative_recon_readback_size;
 	pthread_mutex_t iterative_work_mutex;
 	pthread_cond_t iterative_work_cond;
 	pthread_t iterative_work_thread;

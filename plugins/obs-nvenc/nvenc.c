@@ -1831,6 +1831,15 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		goto fail;
 
 	if (enc->iterative_enabled) {
+		const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2U : 1U;
+		if (!enc->cx || !enc->cy || (size_t)enc->cx > SIZE_MAX / bytes_per_sample ||
+		    (size_t)enc->cy > SIZE_MAX / ((size_t)enc->cx * bytes_per_sample))
+			goto fail;
+		enc->iterative_recon_readback_size = (size_t)enc->cx * bytes_per_sample * (size_t)enc->cy;
+		enc->iterative_recon_readback = bmalloc(enc->iterative_recon_readback_size);
+		if (!enc->iterative_recon_readback)
+			goto fail;
+
 		if (pthread_create(&enc->iterative_work_thread, NULL, nvenc_iterative_measure_thread, enc) != 0) {
 			NV_FAIL("Failed to create the iterative NVENC measurement worker.");
 			goto fail;
@@ -2090,14 +2099,12 @@ static void nvenc_destroy(void *data)
 		for (size_t i = 0; i < enc->iterative_work_queue.num; i++) {
 			struct nvenc_iterative_work *work = enc->iterative_work_queue.array[i];
 			bfree(work->output.data);
-			bfree(work->reconstructed);
-			bfree(work);
+				bfree(work);
 		}
 		for (size_t i = 0; i < enc->iterative_result_queue.num; i++) {
 			struct nvenc_iterative_work *work = enc->iterative_result_queue.array[i];
 			bfree(work->output.data);
-			bfree(work->reconstructed);
-			bfree(work);
+				bfree(work);
 		}
 		da_free(enc->iterative_work_queue);
 		da_free(enc->iterative_result_queue);
@@ -2224,6 +2231,9 @@ static void nvenc_destroy(void *data)
 		enc->output_stop_event = NULL;
 	}
 #endif
+	bfree(enc->iterative_recon_readback);
+	enc->iterative_recon_readback = NULL;
+	enc->iterative_recon_readback_size = 0;
 	if (enc->iterative_work_sync_initialized) {
 		pthread_cond_destroy(&enc->iterative_work_cond);
 		pthread_mutex_destroy(&enc->iterative_work_mutex);
@@ -3103,21 +3113,23 @@ static void *nvenc_iterative_measure_thread(void *data)
 		bool success = work->recon_index < enc->recon_surfaces.num;
 		if (success && !work->skipped_output) {
 			struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[work->recon_index];
-			success = cuda_copy_recon_luma(enc, recon, work->reconstructed, work->reconstructed_pitch);
+			const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT ? 2U : 1U;
+			const size_t destination_pitch = (size_t)enc->cx * bytes_per_sample;
+			success = cuda_copy_recon_luma(enc, recon, enc->iterative_recon_readback, destination_pitch);
 			if (success) {
 				struct encoder_frame source = {0};
 				source.data[0] = work->source_luma;
 				source.linesize[0] = work->source_luma_pitch;
 				source.pts = work->output.pts;
-				work->psnr = nvenc_measure_luma_psnr(&source, work->reconstructed,
-								     work->reconstructed_pitch, enc->cx, enc->cy,
+				work->psnr = nvenc_measure_luma_psnr(&source, enc->iterative_recon_readback,
+								     destination_pitch, enc->cx, enc->cy,
 								     enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
 				success = work->psnr >= 0.0;
 			}
 		}
 
 		pthread_mutex_lock(&enc->iterative_work_mutex);
-		if (success && work->recon_index < enc->recon_surfaces.num)
+		if (work->recon_index < enc->recon_surfaces.num)
 			enc->recon_surfaces.array[work->recon_index].readback_pending = false;
 		work->success = success;
 		da_push_back(enc->iterative_result_queue, &work);
@@ -3141,27 +3153,19 @@ static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nve
 		return false;
 
 	const size_t reconstructed_pitch = (size_t)enc->cx * bytes_per_sample;
-	if ((size_t)enc->cy > SIZE_MAX / reconstructed_pitch)
+	if ((size_t)enc->cy > SIZE_MAX / reconstructed_pitch ||
+	    reconstructed_pitch * (size_t)enc->cy > enc->iterative_recon_readback_size ||
+	    !enc->iterative_recon_readback)
 		return false;
 
 	struct nvenc_iterative_work *work = bzalloc(sizeof(*work));
 	if (!work)
 		return false;
 
-	if (!skipped_output) {
-		const size_t reconstructed_size = reconstructed_pitch * (size_t)enc->cy;
-		work->reconstructed = bmalloc(reconstructed_size);
-		if (!work->reconstructed) {
-			bfree(work);
-			return false;
-		}
-	}
-
 	struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[recon_index];
 	pthread_mutex_lock(&enc->iterative_work_mutex);
 	if (recon->readback_pending) {
 		pthread_mutex_unlock(&enc->iterative_work_mutex);
-		bfree(work->reconstructed);
 		bfree(work);
 		return false;
 	}
@@ -3172,7 +3176,6 @@ static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nve
 		pthread_mutex_lock(&enc->iterative_work_mutex);
 		recon->readback_pending = false;
 		pthread_mutex_unlock(&enc->iterative_work_mutex);
-		bfree(work->reconstructed);
 		bfree(work);
 		return false;
 	}
@@ -3182,7 +3185,6 @@ static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nve
 	work->recon_index = recon_index;
 	work->source_luma = frame->source_luma;
 	work->source_luma_pitch = frame->source_luma_pitch;
-	work->reconstructed_pitch = reconstructed_pitch;
 	work->qp_delta = frame->candidate_qp_delta[candidate_index];
 	work->state_buffer_idx = frame->candidate_state_idx[candidate_index];
 	work->output = *output;
@@ -3217,8 +3219,7 @@ static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc)
 			error("Iterative measurement worker returned an invalid result for frame %u candidate %u.",
 			      work->frame_idx, work->candidate_index);
 			bfree(work->output.data);
-			bfree(work->reconstructed);
-			bfree(work);
+				bfree(work);
 			return false;
 		}
 
@@ -3243,7 +3244,6 @@ static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc)
 		}
 
 		bfree(work->output.data);
-		bfree(work->reconstructed);
 		bfree(work);
 
 		pthread_mutex_lock(&enc->iterative_work_mutex);
