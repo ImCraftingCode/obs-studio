@@ -306,9 +306,11 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 				nvenc_frame_staging_slot_count(layout.total_size, enc->input_surface_count,
 						       pinned_memory_budget);
 			da_reserve(enc->staging_surfaces, enc->staging_surface_count);
-			/* Each staging slot owns at most one queued input request. Reserve
-			 * the queue now so the video-IO callback never reallocates it. */
-			da_reserve(enc->submit_queue, enc->staging_surface_count);
+			/* An input request can outlive its short-lived staging slot while
+			 * NVENC retries a busy submission. Bound queue capacity by the input
+			 * surface count, not the smaller staging pool, so the video-IO
+			 * callback never reallocates the queue while a worker owns a request. */
+			da_reserve(enc->submit_queue, enc->input_surface_count);
 			for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
 				struct nvenc_staging_surface staging = {0};
 				if (!cuda_staging_surface_init(enc, &staging)) {
