@@ -2864,10 +2864,9 @@ static inline void stop_raw_audio(obs_output_t *output)
 	}
 }
 
-static void *end_data_capture_thread(void *data)
+static void end_data_capture_work(obs_output_t *output, bool task_queue)
 {
 	encoded_callback_t encoded_callback;
-	obs_output_t *output = data;
 	bool has_video = flag_video(output);
 	bool has_audio = flag_audio(output);
 
@@ -2902,9 +2901,21 @@ static void *end_data_capture_thread(void *data)
 
 	do_output_signal(output, "deactivate");
 	os_atomic_set_bool(&output->active, false);
-	os_event_signal(output->stopping_event);
-	os_atomic_set_bool(&output->end_data_capture_thread_active, false);
 
+	/* A destruction-queue task is not a joinable pthread. Clear its active
+	 * marker before waking restart/stop callers so they cannot try to join the
+	 * uninitialized end_data_capture_thread handle. A real pthread retains
+	 * signal-before-clear ordering so a destroyer can still join it. */
+	if (task_queue)
+		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
+	os_event_signal(output->stopping_event);
+	if (!task_queue)
+		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
+}
+
+static void *end_data_capture_thread(void *data)
+{
+	end_data_capture_work(data, false);
 	return NULL;
 }
 
@@ -2912,7 +2923,7 @@ static void end_data_capture_task(void *data)
 {
 	obs_output_t *output = data;
 
-	end_data_capture_thread(output);
+	end_data_capture_work(output, true);
 	obs_output_release(output);
 }
 
