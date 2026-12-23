@@ -564,7 +564,15 @@ static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_activ
 	struct obs_vframe_info vframe_info;
 	deque_pop_front(&video->vframe_info_buffer_gpu, &vframe_info, sizeof(vframe_info));
 
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	/* The render thread must not wait for encoder work or GPU resource
+	 * lifecycle operations. If the queue is busy, drop this encode batch and
+	 * account for each due frame instead of stalling rendering. */
+	if (pthread_mutex_trylock(&video->gpu_encoder_mutex) != 0) {
+		for (int i = 0; i < vframe_info.count; i++)
+			video_output_inc_texture_skipped_frames(video->video);
+		goto end;
+	}
+
 	encode_gpu(video, raw_active, &vframe_info);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
