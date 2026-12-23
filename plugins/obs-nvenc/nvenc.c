@@ -4019,7 +4019,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	enc->submission_count++;
 	if (++enc->next_bitstream == enc->buf_count)
 		enc->next_bitstream = 0;
-	pthread_cond_signal(&enc->output_cond);
+	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	/* The frame is accepted into the application's bounded queue. */
