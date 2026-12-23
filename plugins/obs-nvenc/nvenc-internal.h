@@ -131,6 +131,8 @@ struct nvenc_data {
 	uint32_t iterative_frame_idx;
 	uint32_t iterative_max_iterations;
 	bool eos_sent;
+	bool async_enabled;
+	bool async_event_failed;
 	bool output_sync_initialized;
 	bool output_thread_started;
 	bool output_stop;
@@ -139,6 +141,9 @@ struct nvenc_data {
 	pthread_mutex_t output_mutex;
 	pthread_cond_t output_cond;
 	pthread_t output_thread;
+#ifdef _WIN32
+	HANDLE output_stop_event;
+#endif
 	int64_t packet_timebase_num;
 
 	/* Frames retained until their selected NVENC state has been restored. */
@@ -217,6 +222,10 @@ struct handle_tex {
 /* Bitstream buffer */
 struct nv_bitstream {
 	void *ptr;
+#ifdef _WIN32
+	HANDLE completion_event;
+	bool event_registered;
+#endif
 };
 
 /** Mapped resources **/

@@ -36,16 +36,30 @@ static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 
 static bool nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
-	if (!bs->ptr)
-		return true;
-
-	NVENCSTATUS status = nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
-	if (NV_FAILED(status)) {
-		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyBitstreamBuffer");
-		return false;
+	if (bs->ptr) {
+		NVENCSTATUS status = nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyBitstreamBuffer");
+			return false;
+		}
+		bs->ptr = NULL;
 	}
-
-	bs->ptr = NULL;
+#ifdef _WIN32
+	if (bs->event_registered) {
+		NV_ENC_EVENT_PARAMS params = {NV_ENC_EVENT_PARAMS_VER};
+		params.completionEvent = bs->completion_event;
+		NVENCSTATUS status = nv.nvEncUnregisterAsyncEvent(enc->session, &params);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterAsyncEvent");
+			return false;
+		}
+		bs->event_registered = false;
+	}
+	if (bs->completion_event) {
+		CloseHandle(bs->completion_event);
+		bs->completion_event = NULL;
+	}
+#endif
 	return true;
 }
 
@@ -339,6 +353,40 @@ static bool init_session(struct nvenc_data *enc)
 	return true;
 }
 
+static bool nvenc_initialize_encoder(struct nvenc_data *enc)
+{
+	NVENCSTATUS status = nv.nvEncInitializeEncoder(enc->session, &enc->params);
+	if (status == NV_ENC_SUCCESS)
+		return true;
+
+	if (!enc->async_enabled) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncInitializeEncoder");
+		return false;
+	}
+
+	warn("NVENC asynchronous initialization is unavailable on this driver/device (status %s); retrying synchronously.",
+	     nv_error_name(status));
+	status = nv.nvEncDestroyEncoder(enc->session);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyEncoder(async fallback)");
+		return false;
+	}
+	enc->session = NULL;
+	enc->async_enabled = false;
+	enc->params.enableEncodeAsync = 0;
+
+	if (!init_session(enc))
+		return false;
+
+	nvenc_log_session_configuration(enc, "initialize synchronous fallback", &enc->params);
+	status = nv.nvEncInitializeEncoder(enc->session, &enc->params);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncInitializeEncoder(synchronous fallback)");
+		return false;
+	}
+	return true;
+}
+
 static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_ENC_TUNING_INFO nv_tuning,
 			      uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den)
 {
@@ -353,7 +401,7 @@ static void initialize_params(struct nvenc_data *enc, const GUID *nv_preset, NV_
 	params->darHeight = height;
 	params->frameRateNum = fps_num;
 	params->frameRateDen = fps_den;
-	params->enableEncodeAsync = 0;
+	params->enableEncodeAsync = enc->async_enabled ? 1U : 0U;
 	params->enablePTD = 1;
 	params->encodeConfig = &enc->config;
 	params->tuningInfo = nv_tuning;
@@ -1177,9 +1225,8 @@ static bool init_encoder_h264(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 
 	nvenc_log_session_configuration(enc, "initialize", &enc->params);
-	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
+	if (!nvenc_initialize_encoder(enc))
 		return false;
-	}
 
 	return true;
 }
@@ -1310,9 +1357,8 @@ static bool init_encoder_hevc(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 
 	nvenc_log_session_configuration(enc, "initialize", &enc->params);
-	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
+	if (!nvenc_initialize_encoder(enc))
 		return false;
-	}
 
 	return true;
 }
@@ -1420,9 +1466,8 @@ static bool init_encoder_av1(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 
 	nvenc_log_session_configuration(enc, "initialize", &enc->params);
-	if (NV_FAILED(nv.nvEncInitializeEncoder(enc->session, &enc->params))) {
+	if (!nvenc_initialize_encoder(enc))
 		return false;
-	}
 
 	return true;
 }
@@ -1431,8 +1476,35 @@ static bool init_bitstreams(struct nvenc_data *enc)
 {
 	da_reserve(enc->bitstreams, enc->buf_count);
 	for (uint32_t i = 0; i < enc->buf_count; i++) {
-		struct nv_bitstream bitstream;
+		struct nv_bitstream bitstream = {0};
+#ifdef _WIN32
+		if (enc->async_enabled) {
+			if (!nv.nvEncRegisterAsyncEvent || !nv.nvEncUnregisterAsyncEvent) {
+				enc->async_event_failed = true;
+				return false;
+			}
+			bitstream.completion_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+			if (!bitstream.completion_event) {
+				enc->async_event_failed = true;
+				return false;
+			}
+			NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
+			event_params.completionEvent = bitstream.completion_event;
+			NVENCSTATUS status = nv.nvEncRegisterAsyncEvent(enc->session, &event_params);
+			if (NV_FAILED(status)) {
+				warn("Could not register NVENC completion event (status %s); synchronous fallback will be used.",
+				     nv_error_name(status));
+				CloseHandle(bitstream.completion_event);
+				bitstream.completion_event = NULL;
+				enc->async_event_failed = true;
+				return false;
+			}
+			bitstream.event_registered = true;
+		}
+#endif
 		if (!nv_bitstream_init(enc, &bitstream)) {
+			/* Release a successfully registered event if buffer allocation fails. */
+			nv_bitstream_free(enc, &bitstream);
 			return false;
 		}
 
@@ -1544,6 +1616,40 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 	return false;
 }
 
+static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings,
+				    obs_encoder_t *encoder)
+{
+	if (!enc || !enc->async_enabled)
+		return false;
+
+	for (size_t i = 0; i < enc->bitstreams.num; i++) {
+		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i]))
+			return false;
+	}
+	da_free(enc->bitstreams);
+
+#ifdef _WIN32
+	if (enc->output_stop_event) {
+		CloseHandle(enc->output_stop_event);
+		enc->output_stop_event = NULL;
+	}
+#endif
+
+	NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
+	if (NV_FAILED(status)) {
+		nv_failed(encoder, status, __FUNCTION__, "nvEncDestroyEncoder(event fallback)");
+		return false;
+	}
+	enc->session = NULL;
+	enc->async_enabled = false;
+	enc->async_event_failed = false;
+	enc->params.enableEncodeAsync = 0;
+
+	if (!init_session(enc))
+		return false;
+	return init_encoder(enc, codec, settings, encoder);
+}
+
 static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder, bool texture)
 {
 	struct nvenc_data *enc = bzalloc(sizeof(*enc));
@@ -1567,6 +1673,9 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = nvenc_iterative_enabled_for(codec, enc->props.iterative_encoding);
+#ifdef _WIN32
+	enc->async_enabled = !enc->iterative_enabled;
+#endif
 	const uint32_t max_iterative_iterations = codec == CODEC_AV1 ? 32U : 16U;
 	const int64_t configured_iterations = enc->props.iterative_max_iterations;
 	enc->iterative_max_iterations =
@@ -1612,8 +1721,20 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	if (!init_encoder(enc, codec, settings, encoder)) {
 		goto fail;
 	}
+#ifdef _WIN32
+	if (enc->async_enabled) {
+		enc->output_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+		if (!enc->output_stop_event) {
+			enc->async_event_failed = true;
+			if (!nvenc_fallback_to_sync(enc, codec, settings, encoder))
+				goto fail;
+		}
+	}
+#endif
 	if (!init_bitstreams(enc)) {
-		goto fail;
+		if (!enc->async_enabled || !enc->async_event_failed ||
+		    !nvenc_fallback_to_sync(enc, codec, settings, encoder) || !init_bitstreams(enc))
+			goto fail;
 	}
 
 #ifdef _WIN32
@@ -1833,6 +1954,10 @@ static void nvenc_destroy(void *data)
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
 			force_session_teardown = true;
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
 		} else {
 			enc->eos_sent = true;
 		}
@@ -1875,8 +2000,15 @@ static void nvenc_destroy(void *data)
 
 		/* The destroyed session owns any output buffers or registrations that
 		 * could not be released through their individual API calls. */
-		for (size_t i = 0; i < enc->bitstreams.num; i++)
+		for (size_t i = 0; i < enc->bitstreams.num; i++) {
 			enc->bitstreams.array[i].ptr = NULL;
+#ifdef _WIN32
+			if (enc->bitstreams.array[i].completion_event)
+				CloseHandle(enc->bitstreams.array[i].completion_event);
+			enc->bitstreams.array[i].completion_event = NULL;
+			enc->bitstreams.array[i].event_registered = false;
+#endif
+		}
 		for (size_t i = 0; i < enc->surfaces.num; i++) {
 			enc->surfaces.array[i].mapped_res = NULL;
 			enc->surfaces.array[i].res = NULL;
@@ -1952,6 +2084,10 @@ static void nvenc_destroy(void *data)
 	obs_free_options(enc->props.opts);
 	obs_data_release(enc->props.data);
 
+	if (enc->output_stop_event) {
+		CloseHandle(enc->output_stop_event);
+		enc->output_stop_event = NULL;
+	}
 	if (enc->output_sync_initialized) {
 		pthread_cond_destroy(&enc->output_cond);
 		pthread_mutex_destroy(&enc->output_mutex);
@@ -2142,7 +2278,25 @@ static void *nvenc_output_thread(void *data)
 		enc->output_pending--;
 		pthread_mutex_unlock(&enc->output_mutex);
 
-		/* NvEncLockBitstream may block, so keep it off OBS's shared GPU worker. */
+#ifdef _WIN32
+		if (enc->async_enabled) {
+			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
+			HANDLE wait_handles[2] = {bs->completion_event, enc->output_stop_event};
+			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+			if (wait_result == WAIT_OBJECT_0 + 1)
+				break;
+			if (wait_result != WAIT_OBJECT_0) {
+				pthread_mutex_lock(&enc->output_mutex);
+				enc->output_failed = true;
+				enc->output_stop = true;
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
+				break;
+			}
+		}
+#endif
+
+		/* Completion has been signalled (or synchronous mode is active). */
 		if (!get_encoded_packet(enc, false)) {
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->output_failed = true;
@@ -2169,6 +2323,10 @@ static void nvenc_stop_output_thread(struct nvenc_data *enc)
 	enc->output_stop = true;
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+	if (enc->output_stop_event)
+		SetEvent(enc->output_stop_event);
+#endif
 
 	pthread_join(enc->output_thread, NULL);
 	enc->output_thread_started = false;
@@ -3444,6 +3602,13 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
 	params.outputBitstream = bs->ptr;
+#ifdef _WIN32
+	if (enc->async_enabled) {
+		if (!bs->completion_event)
+			return false;
+		params.completionEvent = bs->completion_event;
+	}
+#endif
 	params.frameIdx = enc->iterative_enabled ? enc->iterative_frame_idx : (uint32_t)pts;
 
 	if (enc->non_texture) {
