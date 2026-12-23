@@ -1,6 +1,8 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
 
+#include <string.h>
+
 /*
  * NVENC implementation using CUDA context and arrays
  */
@@ -682,14 +684,16 @@ bool cuda_stage_frame(struct nvenc_data *enc, const struct encoder_frame *frame,
 
 	for (uint32_t plane = 0; plane < staging->plane_count; plane++) {
 		if (!frame->data[plane] || !frame->linesize[plane] ||
-		    (size_t)frame->linesize[plane] < staging->plane_row_bytes[plane])
+		    (size_t)frame->linesize[plane] < staging->plane_row_bytes[plane] ||
+		    staging->plane_rows[plane] > SIZE_MAX / (size_t)frame->linesize[plane])
 			return false;
 
 		uint8_t *destination = staging->host_buffer + staging->plane_offset[plane];
 		const uint8_t *source = frame->data[plane];
+		const size_t source_pitch = (size_t)frame->linesize[plane];
 		for (size_t row = 0; row < staging->plane_rows[plane]; row++) {
 			memcpy(destination + row * staging->plane_pitch[plane],
-			       source + row * frame->linesize[plane], staging->plane_row_bytes[plane]);
+			       source + row * source_pitch, staging->plane_row_bytes[plane]);
 		}
 	}
 
