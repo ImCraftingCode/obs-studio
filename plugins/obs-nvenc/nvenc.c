@@ -2048,16 +2048,6 @@ static void nvenc_destroy(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
-#ifdef _WIN32
-	if (!force_session_teardown && enc->async_enabled && enc->eos_sent && enc->eos_event) {
-		DWORD wait_result = WaitForSingleObject(enc->eos_event, 20000);
-		if (wait_result != WAIT_OBJECT_0) {
-			error("NVENC EOS completion event did not signal within 20 seconds.");
-			force_session_teardown = true;
-		}
-	}
-#endif
-
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	nvenc_stop_output_thread(enc);
 
