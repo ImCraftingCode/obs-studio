@@ -792,6 +792,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	buf_count = min(64, buf_count);
 	enc->buf_count = (uint32_t)buf_count;
 	enc->input_surface_count = enc->buf_count + (enc->iterative_enabled ? 0U : EXTRA_BUFFERS);
+	if (!enc->iterative_enabled)
+		da_reserve(enc->submit_queue, enc->input_surface_count);
 
 	if (lookahead) {
 		if (!enc->uhq_tuning) {
@@ -1989,6 +1991,7 @@ static void *av1_nvenc_soft_create(obs_data_t *settings, obs_encoder_t *encoder)
 }
 
 static bool get_encoded_packet(struct nvenc_data *enc);
+static void nvenc_take_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet);
 static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet);
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet);
@@ -2040,7 +2043,7 @@ static void nvenc_destroy(void *data)
 		}
 	}
 
-	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent && !nvenc_send_eos(enc)) {
+	if (!enc->iterative_enabled && !nvenc_send_eos(enc)) {
 		force_session_teardown = true;
 		pthread_mutex_lock(&enc->output_mutex);
 		enc->output_failed = true;
@@ -2880,7 +2883,7 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 	if (enc->iterative_enabled)
 		return nvenc_iterative_flush_frames(enc, packet, received_packet);
 
-	if (!enc->eos_sent && enc->encode_started && !nvenc_send_eos(enc))
+	if (!nvenc_send_eos(enc))
 		return false;
 
 	pthread_mutex_lock(&enc->output_mutex);
@@ -4349,29 +4352,6 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	return true;
 }
 
-static bool nvenc_unmap_rejected_input(struct nvenc_data *enc, void *mapped_resource)
-{
-	if (!mapped_resource)
-		return true;
-
-	NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, mapped_resource);
-	if (NV_FAILED(status)) {
-		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(encoder busy)");
-		return false;
-	}
-
-	if (enc->next_bitstream >= enc->buf_count)
-		return false;
-#ifdef _WIN32
-	if (!enc->non_texture)
-		enc->textures.array[enc->next_bitstream].mapped_res = NULL;
-	else
-		enc->surfaces.array[enc->next_bitstream].mapped_res = NULL;
-#else
-	enc->surfaces.array[enc->next_bitstream].mapped_res = NULL;
-#endif
-	return true;
-}
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
@@ -4482,6 +4462,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		 * the worker retry after output progress. */
 		if (!nvenc_unmap_input_surface(enc, input_surface_index))
 			return false;
+		nvenc_mark_sync_outputs_ready(enc);
 		return true;
 	}
 
