@@ -85,11 +85,6 @@ struct nvenc_packet {
 	int priority;
 };
 
-struct nvenc_host_registration {
-	void *ptr;
-	size_t size;
-};
-
 struct nvenc_iterative_frame {
 	size_t input_surface_idx;
 	uint32_t frame_idx;
@@ -338,8 +333,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
 bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
+bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
+void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet);
+bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
+			      int64_t pts, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
@@ -372,6 +371,9 @@ bool cuda_free_recon_surfaces(struct nvenc_data *enc);
 bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
 bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
 
+bool cuda_stage_frame(struct nvenc_data *enc, const struct encoder_frame *frame, size_t staging_index);
+bool cuda_copy_staged_frame(struct nvenc_data *enc, size_t input_surface_index, size_t staging_index);
+bool cuda_wait_for_staging(struct nvenc_data *enc, size_t staging_index);
 bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet);
 
 #ifndef _WIN32
