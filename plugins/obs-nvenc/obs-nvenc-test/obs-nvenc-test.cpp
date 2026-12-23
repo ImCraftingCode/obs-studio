@@ -824,6 +824,7 @@ static bool iterative_selection_logic_tests()
 		return false;
 
 	if (nvenc_frame_staging_layout_init(3840, 2161, 1, false, &layout) ||
+	    nvenc_frame_staging_layout_init(3839, 2160, 1, false, &layout) ||
 	    nvenc_frame_staging_layout_init(0, 1080, 1, false, &layout) ||
 	    nvenc_frame_staging_layout_init(UINT32_MAX, UINT32_MAX, SIZE_MAX, true, &layout))
 		return false;
