@@ -109,11 +109,6 @@ static void cuda_free_host_registrations(struct nvenc_data *enc)
 				     "cuMemHostUnregister(cached frame)"))
 			registration->ptr = NULL;
 	}
-
-	/* Any registration that the driver refuses to release is reclaimed with
-	 * the CUDA context below. Do not leave the DARRAY allocation behind. */
-	da_free(enc->host_registrations);
-	enc->host_registration_limit = 0;
 }
 
 void cuda_ctx_free(struct nvenc_data *enc)
@@ -121,20 +116,24 @@ void cuda_ctx_free(struct nvenc_data *enc)
 	if (enc->cu_ctx) {
 		/* Host registrations outlive individual frames and are released once
 		 * all input transfers and NVENC surface registrations have drained. */
-		if (enc->host_registrations.num) {
-			if (cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
-					     "cuCtxPushCurrent(host registrations)")) {
-				cuda_free_host_registrations(enc);
-				if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
-						      "cuCtxPopCurrent(host registrations)"))
-					warn("Failed to restore the previous CUDA context after releasing cached frame registrations.");
-			}
+		if (enc->host_registrations.num &&
+		    cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+				     "cuCtxPushCurrent(host registrations)")) {
+			cuda_free_host_registrations(enc);
+			if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
+					      "cuCtxPopCurrent(host registrations)"))
+				warn("Failed to restore the previous CUDA context after releasing cached frame registrations.");
 		}
 
 		/* The context was popped after creation; do not pop another context from this thread. */
 		cu->cuCtxDestroy(enc->cu_ctx);
 		enc->cu_ctx = NULL;
 	}
+
+	/* Context destruction reclaims any registration the driver refused to
+	 * release explicitly; always release our bookkeeping allocation. */
+	da_free(enc->host_registrations);
+	enc->host_registration_limit = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -598,7 +597,7 @@ static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct enco
 
 		const size_t plane_height =
 			(enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 || i == 0) ? enc->cy : enc->cy / 2;
-		if (frame->linesize[i] > SIZE_MAX / plane_height)
+		if (!plane_height || frame->linesize[i] > SIZE_MAX / plane_height)
 			return false;
 
 		const size_t plane_size = (size_t)frame->linesize[i] * plane_height;
