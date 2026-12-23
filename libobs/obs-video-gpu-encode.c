@@ -263,11 +263,9 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 
 	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
 	for (size_t i = 0; i < NUM_ENCODE_TEXTURES; i++) {
-		gs_texture_t *tex;
-		gs_texture_t *tex_uv;
+		gs_texture_t *tex = NULL;
+		gs_texture_t *tex_uv = NULL;
 
-		tex = NULL;
-		tex_uv = NULL;
 		if (info->format == VIDEO_FORMAT_P010) {
 			gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
 					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);
@@ -280,7 +278,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 				gs_texture_destroy(tex);
 			if (tex_uv)
 				gs_texture_destroy(tex_uv);
-			return false;
+			goto fail;
 		}
 
 #ifdef _WIN32
@@ -290,21 +288,30 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 #endif
 
 		struct obs_tex_frame frame = {.tex = tex, .tex_uv = tex_uv, .handle = handle};
-
 		deque_push_back(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
 	}
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
-		return false;
+		goto fail;
 	if (os_event_init(&video->gpu_encode_inactive, OS_EVENT_TYPE_MANUAL) != 0)
-		return false;
+		goto fail;
 	if (pthread_create(&video->gpu_encode_thread, NULL, gpu_encode_thread, video) != 0)
-		return false;
+		goto fail;
 
 	os_event_signal(video->gpu_encode_inactive);
 
 	video->gpu_encode_thread_initialized = true;
 	return true;
+
+fail:
+	/*
+	 * Initialization can fail after allocating any prefix of the texture
+	 * pool or after creating only one synchronization primitive. Roll back
+	 * everything owned by this initialization attempt before returning;
+	 * callers must not need to distinguish partial from complete setup.
+	 */
+	free_gpu_encoding(video);
+	return false;
 }
 
 void stop_gpu_encoding_thread(struct obs_core_video_mix *video)
