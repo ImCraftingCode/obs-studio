@@ -302,7 +302,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * transient scheduling delay does not immediately discard an input frame.
 	 * The render thread remains strictly nonblocking.
 	 */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 2);
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
 	if (hr == WAIT_TIMEOUT) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_timeouts);
 		nvenc_release_input_slot(enc, input_surface_index);
