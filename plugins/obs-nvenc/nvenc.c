@@ -809,7 +809,9 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	buf_count = min(64, buf_count);
 	enc->buf_count = (uint32_t)buf_count;
-	enc->input_surface_count = enc->buf_count + (enc->iterative_enabled ? 0U : EXTRA_BUFFERS);
+	/* Accepted frames already own bitstream-ring slots. Keep only a small
+	 * independent staging pool for transient submission pressure. */
+	enc->input_surface_count = enc->iterative_enabled ? enc->buf_count : EXTRA_BUFFERS;
 	if (!enc->iterative_enabled)
 		da_reserve(enc->submit_queue, enc->input_surface_count);
 
@@ -2728,30 +2730,7 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	return true;
 }
 
-bool nvenc_output_slot_available(struct nvenc_data *enc)
-{
-	if (!enc || enc->iterative_enabled)
-		return enc != NULL;
 
-	pthread_mutex_lock(&enc->output_mutex);
-	const bool available = enc->buffers_queued < (int)enc->buf_count &&
-			       !enc->output_failed && !enc->output_stop;
-	pthread_mutex_unlock(&enc->output_mutex);
-	return available;
-}
-
-bool nvenc_wait_for_output_slot(struct nvenc_data *enc)
-{
-	if (!enc || enc->iterative_enabled)
-		return enc != NULL;
-
-	pthread_mutex_lock(&enc->output_mutex);
-	while (enc->buffers_queued >= (int)enc->buf_count && !enc->output_failed && !enc->output_stop)
-		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
-	const bool available = !enc->output_failed && !enc->output_stop;
-	pthread_mutex_unlock(&enc->output_mutex);
-	return available;
-}
 
 /*
  * NVENC asynchronous mode follows the SDK's two-thread model:
@@ -4525,9 +4504,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	/*
 	 * NvEncEncodePicture is the non-blocking submission half of NVENC's
-	 * asynchronous pipeline. Keep it on the producer/OBS encoder thread;
-	 * nvenc_output_thread owns all completion waits and bitstream locks.
-	 * This common entry point is shared by the D3D11, CUDA and OpenGL paths.
+	 * asynchronous pipeline. Normal-mode submissions run on the dedicated
+	 * submission worker; iterative submissions remain serialized with the
+	 * iterative state machine. nvenc_output_thread owns completion waits and
+	 * bitstream locks. All input backends share this common entry point.
 	 */
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)

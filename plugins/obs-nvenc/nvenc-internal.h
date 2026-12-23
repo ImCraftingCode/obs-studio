@@ -316,8 +316,6 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
 		       struct encoder_packet *packet, bool *received_packet);
-bool nvenc_wait_for_output_slot(struct nvenc_data *enc);
-bool nvenc_output_slot_available(struct nvenc_data *enc);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
