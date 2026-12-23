@@ -332,9 +332,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 	/*
 	 * This callback runs on OBS's GPU-encode worker, not the render thread.
-	 * Allow a short bounded wait for cross-device keyed-mutex handoff so a
-	 * transient scheduling delay does not immediately discard an input frame.
-	 * The render thread remains strictly nonblocking.
+	 * AcquireSync uses a zero timeout: cross-device handoff never blocks this
+	 * worker and a busy producer texture is returned for a later frame.
 	 */
 	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
 	if (hr == WAIT_TIMEOUT) {
@@ -355,7 +354,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
+	const uint64_t copy_call_start_ns = os_gettime_ns();
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
+	const uint64_t copy_call_ns = os_gettime_ns() - copy_call_start_ns;
 	hr = km->lpVtbl->ReleaseSync(km, *next_key);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
@@ -369,7 +370,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	}
 
 	*texture_returned = true;
-	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, packet,
+					 received_packet);
 	*frame_submitted = queued;
 	if (!queued)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
