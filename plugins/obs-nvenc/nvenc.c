@@ -7,6 +7,11 @@
 #include <util/dstr.h>
 #include <util/platform.h>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <util/sse-intrin.h>
+#define NVENC_HAVE_SSE2 1
+#endif
+
 #include <stdio.h>
 #include <math.h>
 #include <stddef.h>
@@ -2666,16 +2671,53 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 	for (uint32_t y = 0; y < height; y++) {
 		const uint8_t *source_row = frame->data[0] + (size_t)y * frame->linesize[0];
 		const uint8_t *recon_row = reconstructed + (size_t)y * reconstructed_pitch;
+		uint32_t x = 0;
+
+#ifdef NVENC_HAVE_SSE2
+		uint32_t lanes[4];
+		const __m128i zero = _mm_setzero_si128();
+		if (ten_bit) {
+			const uint16_t *source = (const uint16_t *)source_row;
+			const uint16_t *recon = (const uint16_t *)recon_row;
+			for (; x + 8 <= width; x += 8) {
+				const __m128i source_samples =
+					_mm_srli_epi16(_mm_loadu_si128((const __m128i *)(source + x)), 6);
+				const __m128i recon_samples =
+					_mm_srli_epi16(_mm_loadu_si128((const __m128i *)(recon + x)), 6);
+				const __m128i difference = _mm_sub_epi16(source_samples, recon_samples);
+				const __m128i pair_error = _mm_madd_epi16(difference, difference);
+				_mm_storeu_si128((__m128i *)lanes, pair_error);
+				squared_error += (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+			}
+		} else {
+			for (; x + 16 <= width; x += 16) {
+				const __m128i source_samples = _mm_loadu_si128((const __m128i *)(source_row + x));
+				const __m128i recon_samples = _mm_loadu_si128((const __m128i *)(recon_row + x));
+				const __m128i source_lo = _mm_unpacklo_epi8(source_samples, zero);
+				const __m128i source_hi = _mm_unpackhi_epi8(source_samples, zero);
+				const __m128i recon_lo = _mm_unpacklo_epi8(recon_samples, zero);
+				const __m128i recon_hi = _mm_unpackhi_epi8(recon_samples, zero);
+				const __m128i diff_lo = _mm_sub_epi16(source_lo, recon_lo);
+				const __m128i diff_hi = _mm_sub_epi16(source_hi, recon_hi);
+				const __m128i error_lo = _mm_madd_epi16(diff_lo, diff_lo);
+				const __m128i error_hi = _mm_madd_epi16(diff_hi, diff_hi);
+				_mm_storeu_si128((__m128i *)lanes, error_lo);
+				squared_error += (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+				_mm_storeu_si128((__m128i *)lanes, error_hi);
+				squared_error += (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+			}
+		}
+#endif
 
 		if (ten_bit) {
 			const uint16_t *source = (const uint16_t *)source_row;
 			const uint16_t *recon = (const uint16_t *)recon_row;
-			for (uint32_t x = 0; x < width; x++) {
+			for (; x < width; x++) {
 				const int32_t difference = (int32_t)(source[x] >> 6) - (int32_t)(recon[x] >> 6);
 				squared_error += (uint64_t)(difference * difference);
 			}
 		} else {
-			for (uint32_t x = 0; x < width; x++) {
+			for (; x < width; x++) {
 				const int32_t difference = (int32_t)source_row[x] - (int32_t)recon_row[x];
 				squared_error += (uint64_t)(difference * difference);
 			}
