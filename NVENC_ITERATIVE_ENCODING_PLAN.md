@@ -40,6 +40,8 @@
 
 ## Implemented changes and current source findings
 
+- The shared GPU encoder render path no longer blocks on `gpu_encoder_mutex`. It uses `pthread_mutex_trylock`; on contention it drops the current `obs_vframe_info` batch and increments the texture-encoder skipped-frame counter for every due frame. The Windows keyed-mutex acquire remains a zero-timeout poll. This keeps encoder queue contention out of the render-frame critical path rather than converting it into frame latency.
+- If OBS cannot create `end_data_capture_thread`, the drain is queued on the existing destruction worker with a strong output reference. The caller executes the drain inline only when no valid output reference or destruction-queue hand-off is available, which is the last-resort path when no worker can accept the work.
 - Seed frame (first picture, F1=0 per SDK table) is submitted via nvenc_encode_base without DISABLE_ENC_STATE_ADVANCE. It now claims its output-ring slot with the same per-slot ownership used by later candidates, so drain release is uniform.
 
 - The OBS encoder flush callback is appended to the encoder-info structure; registration/copying is size-aware. Stop disconnects input, repeatedly drains delayed packets while output callbacks remain registered, and destroys the encoder context afterward.
@@ -68,6 +70,8 @@
 ## Active completion checklist
 
 - [x] Establish PR, branch, base and local-environment boundaries.
+- [x] Keep the render/video thread non-blocking on the shared GPU-encoder queue; account for every frame dropped when the queue mutex is contended.
+- [x] Defer the output drain to OBS's destruction worker if end-data-capture thread creation fails; keep synchronous draining only as the last resort when the worker hand-off cannot be established.
 - [x] Inspect OBS encoder registration, flush/stop callback ordering and shutdown paths.
 - [x] Correct iterative destruction-drain packet ownership.
 - [x] Retain per-device codec capabilities and use them in UI/runtime checks.
@@ -96,6 +100,7 @@
 ## Validation record
 
 - Source was inspected through GitHub file/commit APIs; no local checkout/build environment was available.
+- The render-path lock removal and asynchronous end-data-capture fallback were re-read from the committed branch after editing. These are source inspections only; no local compile or test was run.
 - SDK 13.1 Programming Guide sections 8.18, 8.19 and 8.22, the SDK 13.1 Read Me's AppEncQual description, and the vendored `nvEncodeAPI.h` have been checked for state-buffer limits, PTD frame association, AV1 non-displayable/overlay behavior, external lookahead, temporal filtering, UHQ and rate-control semantics.
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
 
