@@ -678,7 +678,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		/* Internal lookahead cannot be combined with iterative encoding. */
 		config->rcParams.enableLookahead = 0;
 		config->rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
-		enc->output_delay = 0;
 	}
 
 	/* Look-ahead */
@@ -750,9 +749,6 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	buf_count = min(64, buf_count);
 	enc->buf_count = buf_count;
-
-	const int output_delay = buf_count - 1;
-	enc->output_delay = enc->iterative_enabled ? 0 : output_delay;
 
 	if (lookahead) {
 		if (!enc->uhq_tuning) {
@@ -1531,7 +1527,8 @@ static enum video_format get_preferred_format(enum video_format format)
 }
 
 static void nvenc_destroy(void *data);
-static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
+static bool nvenc_get_sequence_header(struct nvenc_data *enc);
+static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
 static void nvenc_stop_output_thread(struct nvenc_data *enc);
 
@@ -1583,8 +1580,12 @@ static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data
 	const bool pq = voi->colorspace == VIDEO_CS_2100_PQ;
 	const bool hlg = voi->colorspace == VIDEO_CS_2100_HLG;
 	if (pq || hlg) {
-		enc->cll = bzalloc(sizeof(CONTENT_LIGHT_LEVEL));
-		enc->mdi = bzalloc(sizeof(MASTERING_DISPLAY_INFO));
+		if (!enc->cll)
+			enc->cll = bzalloc(sizeof(CONTENT_LIGHT_LEVEL));
+		if (!enc->mdi)
+			enc->mdi = bzalloc(sizeof(MASTERING_DISPLAY_INFO));
+		if (!enc->cll || !enc->mdi)
+			return false;
 		const uint16_t hdr_nominal_peak_level = pq ? (uint16_t)obs_get_video_hdr_nominal_peak_level()
 							   : (hlg ? 1000 : 0);
 		/* Currently these are hardcoded across all encoders. */
@@ -1736,6 +1737,10 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		    !nvenc_fallback_to_sync(enc, codec, settings, encoder) || !init_bitstreams(enc))
 			goto fail;
 	}
+	/* Sequence parameters are available immediately after encoder init. Fetch
+	 * them before the completion thread can race the muxer's extra-data query. */
+	if (!nvenc_get_sequence_header(enc))
+		goto fail;
 
 #ifdef _WIN32
 	if (texture ? !d3d11_init_textures(enc) : !cuda_init_surfaces(enc))
@@ -1895,7 +1900,7 @@ static void *av1_nvenc_soft_create(obs_data_t *settings, obs_encoder_t *encoder)
 	return nvenc_create_base(CODEC_AV1, settings, encoder, false);
 }
 
-static bool get_encoded_packet(struct nvenc_data *enc, bool finalize);
+static bool get_encoded_packet(struct nvenc_data *enc);
 static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet);
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet);
@@ -2131,17 +2136,11 @@ static bool nvenc_get_sequence_header(struct nvenc_data *enc)
 	return true;
 }
 
-static bool get_encoded_packet(struct nvenc_data *enc, bool finalize)
+static bool get_encoded_packet(struct nvenc_data *enc)
 {
 	void *s = enc->session;
 
-	if (finalize && !enc->buffers_queued)
-		return true;
-
-	/* Non-finalizing calls are made by the completion worker for one slot. */
-	size_t count = finalize ? enc->buffers_queued : 1;
-
-	for (size_t i = 0; i < count; i++) {
+	{
 		size_t cur_bs_idx = enc->cur_bitstream;
 		struct nv_bitstream *bs = &enc->bitstreams.array[cur_bs_idx];
 #ifdef _WIN32
@@ -2299,7 +2298,7 @@ static void *nvenc_output_thread(void *data)
 #endif
 
 		/* Completion has been signalled (or synchronous mode is active). */
-		if (!get_encoded_packet(enc, false)) {
+		if (!get_encoded_packet(enc)) {
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->output_failed = true;
 			enc->output_stop = true;

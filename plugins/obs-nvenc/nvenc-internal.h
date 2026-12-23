@@ -117,7 +117,6 @@ struct nvenc_data {
 	NV_ENC_INITIALIZE_PARAMS params;
 	NV_ENC_CONFIG config;
 	uint32_t buf_count;
-	int output_delay;
 	int buffers_queued;
 	size_t next_bitstream;
 	size_t cur_bitstream;
