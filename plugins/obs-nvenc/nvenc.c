@@ -2161,6 +2161,13 @@ static void nvenc_destroy(void *data)
 		enc->session = NULL;
 	}
 
+#ifdef _WIN32
+	/* A previous Unmap/Unregister failure kept the COM texture alive. The
+	 * destroyed session has now discarded its registrations, so release those
+	 * retained texture references in this second cleanup pass. */
+	d3d11_free_textures(enc);
+#endif
+
 	/* Retry CUDA resource release after NVENC has dropped all registrations. */
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);

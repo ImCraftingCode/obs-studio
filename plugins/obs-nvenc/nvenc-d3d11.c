@@ -184,27 +184,32 @@ static void d3d11_texture_free(struct nvenc_data *enc, struct nv_texture *nvtex)
 	if (enc->session && nvtex->res) {
 		if (nvtex->mapped_res) {
 			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
-			if (NV_FAILED(status))
+			if (NV_FAILED(status)) {
 				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource");
+				/* Keep both the registration and COM texture alive. The
+				 * post-session cleanup pass will release them safely. */
+				return;
+			}
+			nvtex->mapped_res = NULL;
 		}
-		nvtex->mapped_res = NULL;
 
 		NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvtex->res);
-		if (NV_FAILED(status))
+		if (NV_FAILED(status)) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource");
+			/* Do not release a resource still registered with NVENC. */
+			return;
+		}
+		nvtex->res = NULL;
+	} else if (!enc->session) {
+		/* Session destruction implicitly discarded any remaining registrations. */
+		nvtex->res = NULL;
+		nvtex->mapped_res = NULL;
 	}
 
-	/*
-	 * Whether registrations were explicitly released or implicitly discarded
-	 * with the NVENC session, the COM reference owned by this structure must
-	 * be released exactly once.
-	 */
 	if (nvtex->tex) {
 		nvtex->tex->lpVtbl->Release(nvtex->tex);
 		nvtex->tex = NULL;
 	}
-	nvtex->res = NULL;
-	nvtex->mapped_res = NULL;
 }
 
 void d3d11_free_textures(struct nvenc_data *enc)
