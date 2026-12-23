@@ -1513,6 +1513,19 @@ static void encoder_failure_task(void *param)
 
 	full_stop_internal(encoder, true, generation);
 
+	/* A fatal asynchronous failure leaves the backend unusable. Once the old
+	 * connection has been stopped, destroy it so worker resources and any
+	 * deferred external texture registrations are released before restart. */
+	if (os_atomic_load_long(&encoder->connection_generation) == generation && !encoder_active(encoder)) {
+		const char *last_error = obs_encoder_get_last_error(encoder);
+		char *saved_error = last_error ? bstrdup(last_error) : NULL;
+		obs_encoder_shutdown(encoder);
+		if (saved_error) {
+			obs_encoder_set_last_error(encoder, saved_error);
+			bfree(saved_error);
+		}
+	}
+
 	/* Do not clear a newer failure queued for a later connection lifetime. */
 	os_atomic_compare_swap_long(&encoder->failure_stop_generation, generation, -1);
 	obs_encoder_release(encoder);

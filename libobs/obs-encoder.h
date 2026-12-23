@@ -369,6 +369,13 @@ struct obs_encoder_info {
 	 * @return                       true on success, false on failure.
 	 */
 	bool (*flush)(void *data, struct encoder_packet *packet, bool *received_packet);
+
+	/**
+	 * Called after this encoder has stopped receiving shared-texture callbacks,
+	 * before libobs can destroy the producer texture pool. Release any external
+	 * API registrations that still reference those textures.
+	 */
+	bool (*stop_texture_encode)(void *data);
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);

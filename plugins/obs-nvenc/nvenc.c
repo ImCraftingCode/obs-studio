@@ -4659,6 +4659,18 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	return true;
 }
 
+static bool nvenc_stop_texture_encode(void *data)
+{
+	struct nvenc_data *enc = data;
+	if (!enc)
+		return false;
+#ifdef _WIN32
+	return true;
+#else
+	return enc->non_texture || cuda_opengl_free(enc);
+#endif
+}
+
 static void nvenc_soft_video_info(void *data, struct video_scale_info *info)
 {
 	struct nvenc_data *enc = data;
@@ -4707,6 +4719,7 @@ struct obs_encoder_info h264_nvenc_info = {
 #else
 	.encode_texture2 = cuda_opengl_encode,
 #endif
+	.stop_texture_encode = nvenc_stop_texture_encode,
 	.get_defaults = h264_nvenc_defaults,
 	.get_properties = h264_nvenc_properties,
 	.get_extra_data = nvenc_extra_data,
@@ -4730,6 +4743,7 @@ struct obs_encoder_info hevc_nvenc_info = {
 #else
 	.encode_texture2 = cuda_opengl_encode,
 #endif
+	.stop_texture_encode = nvenc_stop_texture_encode,
 	.get_defaults = hevc_nvenc_defaults,
 	.get_properties = hevc_nvenc_properties,
 	.get_extra_data = nvenc_extra_data,
@@ -4753,6 +4767,7 @@ struct obs_encoder_info av1_nvenc_info = {
 #else
 	.encode_texture2 = cuda_opengl_encode,
 #endif
+	.stop_texture_encode = nvenc_stop_texture_encode,
 	.get_defaults = av1_nvenc_defaults,
 	.get_properties = av1_nvenc_properties,
 	.get_extra_data = nvenc_extra_data,

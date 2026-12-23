@@ -13,15 +13,43 @@ bool cuda_opengl_free(struct nvenc_data *enc)
 		return true;
 	if (!enc->cu_ctx)
 		return false;
-	for (size_t i = 0; i < enc->surfaces.num; i++) {
-		if (enc->surfaces.array[i].stream) {
-			warn("Deferring OpenGL resource unregistration until CUDA staging streams are drained.");
-			return false;
-		}
+
+	bool has_registrations = false;
+	for (size_t i = 0; i < enc->input_textures.num; i++) {
+		const struct handle_tex *texture = &enc->input_textures.array[i];
+		has_registrations = has_registrations || texture->res_y || texture->res_uv;
 	}
+	if (!has_registrations)
+		return true;
+
+	/* Drain CUDA interop work before unregistering resources or allowing
+	 * libobs to destroy the producer textures. This wait is on a stop path,
+	 * after the shared GPU worker has stopped invoking this encoder. */
 	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
 		return false;
 	bool success = true;
+	for (size_t i = 0; i < enc->surfaces.num; i++) {
+		CUstream stream = enc->surfaces.array[i].stream;
+		if (stream && !cuda_error_check(enc, cu->cuStreamSynchronize(stream), __FUNCTION__,
+					       "cuStreamSynchronize(OpenGL source release)")) {
+			success = false;
+			break;
+		}
+	}
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
+	if (!success)
+		return false;
+
+	/* CUDA/OpenGL registration operations require the producer graphics
+	 * context. The stream wait above deliberately happens before taking it. */
+	obs_enter_graphics();
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+			      "cuCtxPushCurrent(unregister)")) {
+		obs_leave_graphics();
+		return false;
+	}
+
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *texture = &enc->input_textures.array[i];
 		if (texture->res_y) {
@@ -39,9 +67,11 @@ bool cuda_opengl_free(struct nvenc_data *enc)
 				success = false;
 		}
 	}
+
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
-	/* The common encoder destructor owns input_textures storage. */
+	obs_leave_graphics();
+	/* input_textures storage remains owned by nvenc_destroy(). */
 	return success;
 }
 

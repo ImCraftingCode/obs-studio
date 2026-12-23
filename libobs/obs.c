@@ -828,6 +828,14 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 
 void obs_free_video_mix(struct obs_core_video_mix *video)
 {
+	/* A failed external registration release means producer textures may still
+	 * be referenced by a driver context. Retain the entire mix rather than
+	 * destroy the backing GL objects or their owning synchronization state. */
+	if (video && video->gpu_encoder_cleanup_failed) {
+		blog(LOG_ERROR, "Retaining a video mix because GPU encoder texture cleanup failed.");
+		return;
+	}
+
 	if (video->video) {
 		video_output_close(video->video);
 		video->video = NULL;
@@ -3239,19 +3247,25 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	bool success = true;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
-	obs_enter_graphics();
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (video->gpu_encoder_cleanup_failed) {
+		obs_encoder_set_last_error(encoder,
+				   "The previous GPU encoder could not release its shared texture resources safely.");
+		blog(LOG_ERROR, "Refusing GPU texture encoder restart because the prior shared texture cleanup failed.");
+		success = false;
+	} else {
+		obs_enter_graphics();
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
 
-	if (!video->gpu_encoders.num)
-		success = init_gpu_encoding(video);
-	if (success)
-		da_push_back(video->gpu_encoders, &encoder);
-	else
-		free_gpu_encoding(video);
+		if (!video->gpu_encoders.num)
+			success = init_gpu_encoding(video);
+		if (success)
+			da_push_back(video->gpu_encoders, &encoder);
+		else
+			free_gpu_encoding(video);
 
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	obs_leave_graphics();
-
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		obs_leave_graphics();
+	}
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	return success;
 }
@@ -3284,11 +3298,27 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		call_free = true;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
+	/* The producer worker must finish the current callback before its
+	 * backend releases external registrations against the shared textures. */
 	os_event_wait(video->gpu_encode_inactive);
 
-	if (call_free) {
+	/* Stop the producer first on the final encoder. This guarantees no later
+	 * callback can begin while the backend drains its external API work. */
+	if (call_free)
 		stop_gpu_encoding_thread(video);
 
+	bool cleanup_success = true;
+	if (encoder->info.stop_texture_encode && encoder->context.data)
+		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data);
+
+	if (!cleanup_success) {
+		video->gpu_encoder_cleanup_failed = true;
+		blog(LOG_ERROR,
+		     "Encoder '%s' failed to release external GPU texture registrations; retaining the shared texture pool.",
+		     encoder->context.name);
+	}
+
+	if (call_free && !video->gpu_encoder_cleanup_failed) {
 		obs_enter_graphics();
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		free_gpu_encoding(video);
