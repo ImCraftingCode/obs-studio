@@ -360,8 +360,8 @@ static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC
 	NVENCSTATUS status;
 #ifdef _WIN32
 	if (enc->async_enabled && (params->encodePicFlags & NV_ENC_PIC_FLAG_EOS)) {
-		if (!enc->eos_event)
-			return NV_ENC_ERR_INVALID_PARAM;
+		if (!enc->eos_event || !ResetEvent(enc->eos_event))
+			return NV_ENC_ERR_GENERIC;
 		params->completionEvent = enc->eos_event;
 	}
 #endif
