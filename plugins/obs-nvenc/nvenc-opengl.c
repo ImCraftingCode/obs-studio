@@ -10,14 +10,43 @@ void cuda_opengl_free(struct nvenc_data *enc)
 	if (!enc->cu_ctx)
 		return;
 
-	cu->cuCtxPushCurrent(enc->cu_ctx);
-	for (size_t i = 0; i < enc->input_textures.num; i++) {
-		CUgraphicsResource res_y = enc->input_textures.array[i].res_y;
-		CUgraphicsResource res_uv = enc->input_textures.array[i].res_uv;
-		cu->cuGraphicsUnregisterResource(res_y);
-		cu->cuGraphicsUnregisterResource(res_uv);
+	/* A staging surface owns a stream which may still reference a mapped GL
+	 * texture. Keep those registrations alive until every stream is gone. */
+	for (size_t i = 0; i < enc->surfaces.num; i++) {
+		if (enc->surfaces.array[i].stream) {
+			warn("Deferring OpenGL resource unregistration until CUDA staging streams are drained.");
+			return;
+		}
 	}
-	cu->cuCtxPopCurrent(NULL);
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return;
+
+	bool all_unregistered = true;
+	for (size_t i = 0; i < enc->input_textures.num; i++) {
+		struct handle_tex *texture = &enc->input_textures.array[i];
+
+		if (texture->res_y) {
+			if (cuda_error_check(enc, cu->cuGraphicsUnregisterResource(texture->res_y), __FUNCTION__,
+					     "cuGraphicsUnregisterResource(Y)"))
+				texture->res_y = NULL;
+			else
+				all_unregistered = false;
+		}
+		if (texture->res_uv) {
+			if (cuda_error_check(enc, cu->cuGraphicsUnregisterResource(texture->res_uv), __FUNCTION__,
+					     "cuGraphicsUnregisterResource(UV)"))
+				texture->res_uv = NULL;
+			else
+				all_unregistered = false;
+		}
+	}
+
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		all_unregistered = false;
+
+	if (all_unregistered)
+		da_free(enc->input_textures);
 }
 
 /* ------------------------------------------------------------------------- */

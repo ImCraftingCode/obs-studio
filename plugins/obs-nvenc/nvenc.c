@@ -2216,6 +2216,11 @@ static void nvenc_destroy(void *data)
 	/* Retry CUDA resource release after NVENC has dropped all registrations. */
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
+#ifndef _WIN32
+	/* A failed first-pass surface release may have deferred GL unregistration.
+	 * Retry now that the NVENC session no longer owns the CUDA arrays. */
+	cuda_opengl_free(enc);
+#endif
 
 #ifdef _WIN32
 	d3d11_free(enc);
