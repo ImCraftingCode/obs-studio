@@ -4162,7 +4162,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	}
 
 	/*
-	 * Normal encoding always enters the same bounded submission pipeline.
+	 * In normal mode, pic is the registered-resource handle, not a mapped
+	 * NV_ENC_INPUT_PTR. The submission worker maps it immediately before
+	 * encoding and the completion worker releases that mapping. Iterative mode
+	 * uses the mapped-resource path above because its state machine retains the
+	 * surface across candidate submissions.
+	 *
 	 * Keep a private ROI-map snapshot because the next callback may update
 	 * enc->roi_map before this frame reaches the submission worker.
 	 */
