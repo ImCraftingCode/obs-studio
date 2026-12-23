@@ -1,6 +1,8 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
 
+#include <d3d11_4.h>
+
 /*
  * NVENC implementation using Direct3D 11 context and textures
  */
@@ -31,6 +33,7 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	ID3D11Device *obs_device;
 	ID3D11Device *device = NULL;
 	ID3D11DeviceContext *context = NULL;
+	ID3D11Multithread *multithread = NULL;
 	HRESULT hr;
 
 	if (!d3d11)
@@ -92,6 +95,37 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
+	/*
+	 * NVENC's DirectX bitstream lock/unlock path can use the same immediate
+	 * context internally while the GPU-encode worker issues CopyResource.
+	 * D3D11 immediate-context multithread protection is disabled by default;
+	 * enable it before opening the NVENC session so those independent workers
+	 * cannot concurrently enter the same device context.
+	 */
+	hr = context->lpVtbl->QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread);
+	if (FAILED(hr) || !multithread) {
+		if (multithread)
+			multithread->lpVtbl->Release(multithread);
+		context->lpVtbl->Release(context);
+		device->lpVtbl->Release(device);
+		if (FAILED(hr))
+			error_hr("Failed to query D3D11 multithread protection");
+		else
+			error("D3D11 multithread protection query returned no interface");
+		return false;
+	}
+
+	multithread->lpVtbl->SetMultithreadProtected(multithread, TRUE);
+	const BOOL multithread_protected = multithread->lpVtbl->GetMultithreadProtected(multithread);
+	multithread->lpVtbl->Release(multithread);
+	if (!multithread_protected) {
+		context->lpVtbl->Release(context);
+		device->lpVtbl->Release(device);
+		error("D3D11 immediate-context multithread protection could not be enabled");
+		return false;
+	}
+
+	info("Enabled D3D11 immediate-context multithread protection for NVENC worker concurrency.");
 	enc->device = device;
 	enc->context = context;
 	return true;
