@@ -96,75 +96,42 @@ unmap:
 	return success;
 }
 
-bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			struct encoder_packet *packet, bool *received_packet, bool *texture_returned)
+bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key,
+			  uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			  bool *texture_returned)
 {
 	struct nvenc_data *enc = data;
-
 	struct nv_cuda_surface *surf;
-	struct nv_bitstream *bs;
 	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
 	GLuint input_tex[2];
+	size_t input_surface_index = 0;
 
 	*texture_returned = false;
-
-	if (tex == NULL || tex->tex[0] == NULL) {
+	if (!tex || !tex->tex[0]) {
 		error("Encode failed: bad texture handle");
 		*next_key = lock_key;
 		return false;
 	}
-
-	if (!nvenc_output_slot_available(enc)) {
+	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
 		*next_key = lock_key;
 		*texture_returned = true;
-		return true; /* Preserve capture responsiveness when the output ring is full. */
+		return true;
 	}
-
-	bs = &enc->bitstreams.array[enc->next_bitstream];
-	surf = &enc->surfaces.array[enc->next_bitstream];
-
-	/* ------------------------------------ */
-	/* copy to CUDA data                    */
+	surf = &enc->surfaces.array[input_surface_index];
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
 	obs_enter_graphics();
 	input_tex[0] = *(GLuint *)gs_texture_get_obj(tex->tex[0]);
 	input_tex[1] = *(GLuint *)gs_texture_get_obj(tex->tex[1]);
-
 	bool success = copy_tex_data(enc, p010, input_tex, surf);
-
 	obs_leave_graphics();
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 
-	if (!success)
+	if (!success) {
+		nvenc_release_input_slot(enc, input_surface_index);
 		return false;
-
-	/* CUDA has completed the GL resource map/copy/unmap handoff. */
-	*texture_returned = true;
-
-	/* ------------------------------------ */
-	/* map output tex so nvenc can use it   */
-
-	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-	map.registeredResource = surf->res;
-	map.mappedBufferFmt = p010 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
-
-	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
-		return false;
-
-	surf->mapped_res = map.mappedResource;
-
-	/* ------------------------------------ */
-	/* do actual encode call                */
-
-	const bool encoded = nvenc_encode_base(enc, bs, surf->mapped_res, pts, NULL, packet, received_packet, NULL);
-	if (!encoded && surf->mapped_res) {
-		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
-		} else {
-			surf->mapped_res = NULL;
-		}
 	}
-	return encoded;
+
+	*texture_returned = true;
+	return nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
 }

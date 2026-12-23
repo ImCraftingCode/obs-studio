@@ -183,11 +183,11 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 		enc->surface_format = NV_ENC_BUFFER_FORMAT_NV12;
 	}
 
-	da_reserve(enc->surfaces, enc->buf_count);
+	da_reserve(enc->surfaces, enc->input_surface_count);
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
 	bool success = true;
-	for (uint32_t i = 0; i < enc->buf_count; i++) {
+	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
 		struct nv_cuda_surface buf = {0};
 		if (!cuda_surface_init(enc, &buf)) {
 			success = false;
@@ -573,7 +573,7 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 {
 	struct nvenc_data *enc = data;
 	struct nv_cuda_surface *surf = NULL;
-	struct nv_bitstream *bs = NULL;
+	size_t input_surface_index = SIZE_MAX;
 
 	if (enc->iterative_enabled) {
 		if (!enc->surfaces.num)
@@ -589,60 +589,39 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 			enc->iterative_next_surface = (index + 1) % enc->surfaces.num;
 			break;
 		}
-
 		if (!surf) {
 			error("No free CUDA input surface is available for iterative encoding.");
 			return false;
 		}
 	} else {
-		if (!nvenc_output_slot_available(enc))
-			return true; /* Drop this frame rather than stall the shared GPU encode thread. */
-		bs = &enc->bitstreams.array[enc->next_bitstream];
-		surf = &enc->surfaces.array[enc->next_bitstream];
+		if (!nvenc_acquire_input_slot(enc, &input_surface_index))
+			return true;
+		surf = &enc->surfaces.array[input_surface_index];
 	}
-
-	/* ------------------------------------ */
-	/* copy to CUDA surface                 */
 
 	if (!copy_frame(enc, frame, surf)) {
-		surf->iterative_busy = false;
+		if (enc->iterative_enabled)
+			surf->iterative_busy = false;
+		else
+			nvenc_release_input_slot(enc, input_surface_index);
 		return false;
 	}
-
-	/* ------------------------------------ */
-	/* map input surface so NVENC can use it */
-
-	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-	map.registeredResource = surf->res;
-	map.mappedBufferFmt = enc->surface_format;
-
-	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
-		surf->iterative_busy = false;
-		return false;
-	}
-
-	surf->mapped_res = map.mappedResource;
-
-	/* ------------------------------------ */
-	/* do actual encode call                */
 
 	if (enc->iterative_enabled) {
+		NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+		map.registeredResource = surf->res;
+		map.mappedBufferFmt = enc->surface_format;
+		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+			surf->iterative_busy = false;
+			return false;
+		}
+		surf->mapped_res = map.mappedResource;
+
 		const bool success = nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
-		/* A retained surface remains busy while mapped. Once it is unmapped,
-		 * release it even when the encode attempt failed. */
 		if (!surf->mapped_res)
 			surf->iterative_busy = false;
 		return success;
 	}
 
-	const bool success = nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, NULL, packet, received_packet, NULL);
-	if (!success && surf->mapped_res) {
-		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
-		} else {
-			surf->mapped_res = NULL;
-		}
-	}
-	return success;
+	return nvenc_queue_input(enc, input_surface_index, frame->pts, packet, received_packet);
 }

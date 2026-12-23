@@ -160,8 +160,8 @@ static bool d3d11_texture_init(struct nvenc_data *enc, struct nv_texture *nvtex)
 bool d3d11_init_textures(struct nvenc_data *enc)
 {
 	//blog(LOG_DEBUG, "buf count: %d", enc->buf_count);
-	da_reserve(enc->textures, enc->buf_count);
-	for (uint32_t i = 0; i < enc->buf_count; i++) {
+	da_reserve(enc->textures, enc->input_surface_count);
+	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
 		struct nv_texture texture;
 		if (!d3d11_texture_init(enc, &texture)) {
 			return false;
@@ -268,103 +268,59 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	ID3D11Texture2D *output_tex;
 	IDXGIKeyedMutex *km;
 	struct nv_texture *nvtex;
-	struct nv_bitstream *bs;
 	HRESULT hr;
+	size_t input_surface_index = 0;
 
 	*texture_returned = false;
-
 	if (texture->handle == GS_INVALID_HANDLE) {
 		error("Encode failed: bad texture handle");
 		*next_key = lock_key;
 		return false;
 	}
-
-	if (!nvenc_output_slot_available(enc)) {
-		/* The output ring is genuinely full. Do not stall the shared OBS
-		 * GPU encoder thread; return the untouched shared texture and skip
-		 * this frame. The next frame can use the newly freed ring slot. */
+	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
+		/* A finite staging pool absorbs transient pressure. If it is full,
+		 * return this shared source texture immediately instead of stalling
+		 * the common OBS GPU encoder worker. */
 		*next_key = lock_key;
 		*texture_returned = true;
 		return true;
 	}
 
-	bs = &enc->bitstreams.array[enc->next_bitstream];
-	nvtex = &enc->textures.array[enc->next_bitstream];
-
+	nvtex = &enc->textures.array[input_surface_index];
 	input_tex = get_tex_from_handle(enc, texture->handle, &km);
 	output_tex = nvtex->tex;
-
 	if (!input_tex) {
+		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		return false;
 	}
 
-	/* ------------------------------------ */
-	/* copy to output tex                   */
-
-	/*
-	 * The producer has already released this key before queueing. Never
-	 * wait on the shared OBS GPU encoder thread for a delayed hand-off.
-	 * A timeout is transient: leave the key unchanged and retry with a
-	 * later frame rather than stopping the encoder.
-	 */
 	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
 	if (hr == WAIT_TIMEOUT) {
+		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		*texture_returned = true;
 		return true;
 	}
 	if (hr != S_OK) {
-		if (hr == WAIT_ABANDONED) {
-			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
-			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAbandoned"));
-		} else if (hr == WAIT_TIMEOUT) {
-			error("AcquireSync timed out while waiting for the shared-texture mutex.");
-			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
-		} else {
-			error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
-			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
-		}
+		error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
+		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
+		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		return false;
 	}
 
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
-
 	hr = km->lpVtbl->ReleaseSync(km, *next_key);
 	if (hr != S_OK) {
-		error("ReleaseSync failed (HRESULT 0x%08lX); the shared-texture key could not be handed back.",
+		error("ReleaseSync failed (HRESULT 0x%08lX); shared texture ownership was not returned.",
 		      (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
-		/* The handoff is unconfirmed; the worker must retire this texture. */
+		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		return false;
 	}
 
 	*texture_returned = true;
-
-	/* ------------------------------------ */
-	/* map output tex so nvenc can use it   */
-
-	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-	map.registeredResource = nvtex->res;
-	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
-		return false;
-	}
-
-	nvtex->mapped_res = map.mappedResource;
-
-	/* ------------------------------------ */
-	/* do actual encode call                */
-
-	const bool success = nvenc_encode_base(enc, bs, nvtex->mapped_res, pts, NULL, packet, received_packet, NULL);
-	if (!success && nvtex->mapped_res) {
-		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
-		} else {
-			nvtex->mapped_res = NULL;
-		}
-	}
-	return success;
+	return nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
 }

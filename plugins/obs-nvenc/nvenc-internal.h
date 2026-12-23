@@ -126,6 +126,13 @@ struct nvenc_iterative_work {
 	double psnr;
 };
 
+struct nvenc_input_request {
+	size_t input_surface_index;
+	int64_t pts;
+	int32_t timebase_num;
+	int32_t timebase_den;
+};
+
 struct nvenc_data {
 	obs_encoder_t *encoder;
 	enum codec_type codec;
@@ -135,7 +142,13 @@ struct nvenc_data {
 	NV_ENC_INITIALIZE_PARAMS params;
 	NV_ENC_CONFIG config;
 	uint32_t buf_count;
+	uint32_t input_surface_count;
 	int buffers_queued;
+	bool submit_thread_started;
+	bool submit_stop;
+	bool submit_processing;
+	pthread_t submit_thread;
+	DARRAY(struct nvenc_input_request) submit_queue;
 	size_t next_bitstream;
 	size_t cur_bitstream;
 	bool encode_started;
@@ -252,6 +265,7 @@ struct handle_tex {
 /* Bitstream buffer */
 struct nv_bitstream {
 	void *ptr;
+	size_t input_surface_index;
 #ifdef _WIN32
 	HANDLE completion_event;
 	bool event_registered;
@@ -265,6 +279,7 @@ struct nv_cuda_surface {
 	NV_ENC_REGISTERED_PTR res;
 	NV_ENC_INPUT_PTR mapped_res;
 	bool iterative_busy;
+	bool busy;
 };
 
 struct nv_cuda_recon_surface {
@@ -281,6 +296,7 @@ struct nv_texture {
 	void *res;
 	ID3D11Texture2D *tex;
 	void *mapped_res;
+	bool busy;
 };
 #endif
 
@@ -288,8 +304,12 @@ struct nv_texture {
 /* Shared functions                                                          */
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
-		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
-		       bool *received_packet, bool *submitted);
+		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
+		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
+bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
+void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
+bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
+		       struct encoder_packet *packet, bool *received_packet);
 bool nvenc_wait_for_output_slot(struct nvenc_data *enc);
 bool nvenc_output_slot_available(struct nvenc_data *enc);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,

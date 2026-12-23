@@ -790,7 +790,8 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		buf_count = max(buf_count, config->frameIntervalP + rc_lookahead + EXTRA_BUFFERS);
 
 	buf_count = min(64, buf_count);
-	enc->buf_count = buf_count;
+	enc->buf_count = (uint32_t)buf_count;
+	enc->input_surface_count = enc->buf_count + (enc->iterative_enabled ? 0U : EXTRA_BUFFERS);
 
 	if (lookahead) {
 		if (!enc->uhq_tuning) {
@@ -1573,6 +1574,10 @@ static void nvenc_destroy(void *data);
 static bool nvenc_get_sequence_header(struct nvenc_data *enc);
 static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
+static void *nvenc_submission_thread(void *data);
+static bool nvenc_stop_submission_thread(struct nvenc_data *enc);
+static bool nvenc_map_input_surface(struct nvenc_data *enc, size_t input_surface_index);
+static bool nvenc_unmap_input_surface(struct nvenc_data *enc, size_t input_surface_index);
 static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 static bool nvenc_send_eos(struct nvenc_data *enc);
@@ -1837,6 +1842,11 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 			goto fail;
 		}
 		enc->output_thread_started = true;
+		if (pthread_create(&enc->submit_thread, NULL, nvenc_submission_thread, enc) != 0) {
+			NV_FAIL("Failed to create the NVENC submission worker.");
+			goto fail;
+		}
+		enc->submit_thread_started = true;
 	}
 
 	enc->codec = codec;
@@ -2049,6 +2059,12 @@ static void nvenc_destroy(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
+	/* Drain the queued submissions before stopping the completion worker. */
+	if (!nvenc_stop_submission_thread(enc)) {
+		error("Unable to join the NVENC submission worker; retaining encoder resources.");
+		return;
+	}
+
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	if (!nvenc_stop_output_thread(enc)) {
 		error("Unable to join the NVENC completion worker; retaining encoder resources to avoid use-after-free.");
@@ -2256,12 +2272,13 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 	void *s = enc->session;
 
 	size_t cur_bs_idx = enc->cur_bitstream;
-		struct nv_bitstream *bs = &enc->bitstreams.array[cur_bs_idx];
+	struct nv_bitstream *bs = &enc->bitstreams.array[cur_bs_idx];
+	const size_t input_surface_index = bs->input_surface_index;
 #ifdef _WIN32
-		struct nv_texture *nvtex = enc->non_texture ? NULL : &enc->textures.array[cur_bs_idx];
-		struct nv_cuda_surface *surf = enc->non_texture ? &enc->surfaces.array[cur_bs_idx] : NULL;
+	struct nv_texture *nvtex = enc->non_texture ? NULL : &enc->textures.array[input_surface_index];
+	struct nv_cuda_surface *surf = enc->non_texture ? &enc->surfaces.array[input_surface_index] : NULL;
 #else
-		struct nv_cuda_surface *surf = &enc->surfaces.array[cur_bs_idx];
+	struct nv_cuda_surface *surf = &enc->surfaces.array[input_surface_index];
 #endif
 
 		/* ---------------- */
@@ -2370,10 +2387,259 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		if (++enc->cur_bitstream == enc->buf_count)
 			enc->cur_bitstream = 0;
 		enc->buffers_queued--;
+#ifdef _WIN32
+		if (nvtex)
+			nvtex->busy = false;
+		else
+#endif
+			if (surf)
+				surf->busy = false;
 		enc->output_processing = false;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 
+	return true;
+}
+
+bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
+{
+	if (!enc || !input_surface_index || enc->iterative_enabled)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->submit_stop || enc->output_stop || enc->output_failed) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return false;
+	}
+
+	bool found = false;
+	for (size_t i = 0; i < enc->input_surface_count; i++) {
+#ifdef _WIN32
+		if (!enc->non_texture) {
+			if (enc->textures.array[i].busy)
+				continue;
+			enc->textures.array[i].busy = true;
+		} else
+#endif
+		{
+			if (enc->surfaces.array[i].busy)
+				continue;
+			enc->surfaces.array[i].busy = true;
+		}
+		*input_surface_index = i;
+		found = true;
+		break;
+	}
+
+	pthread_mutex_unlock(&enc->output_mutex);
+	return found;
+}
+
+void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index)
+{
+	if (!enc || input_surface_index >= enc->input_surface_count)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+#ifdef _WIN32
+	if (!enc->non_texture)
+		enc->textures.array[input_surface_index].busy = false;
+	else
+#endif
+		enc->surfaces.array[input_surface_index].busy = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+}
+
+bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
+		       struct encoder_packet *packet, bool *received_packet)
+{
+	if (!enc || !packet || !received_packet || enc->iterative_enabled ||
+	    input_surface_index >= enc->input_surface_count)
+		return false;
+
+	struct nvenc_input_request request = {
+		.input_surface_index = input_surface_index,
+		.pts = pts,
+		.timebase_num = packet->timebase_num,
+		.timebase_den = packet->timebase_den,
+	};
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->submit_stop || enc->output_stop || enc->output_failed) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		nvenc_release_input_slot(enc, input_surface_index);
+		return false;
+	}
+	da_push_back(enc->submit_queue, &request);
+	pthread_cond_signal(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	nvenc_take_packet(enc, packet, received_packet);
+	return true;
+}
+
+static bool nvenc_map_input_surface(struct nvenc_data *enc, size_t input_surface_index)
+{
+	if (!enc || input_surface_index >= enc->input_surface_count)
+		return false;
+
+	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+#ifdef _WIN32
+	if (!enc->non_texture) {
+		struct nv_texture *texture = &enc->textures.array[input_surface_index];
+		if (texture->mapped_res || !texture->res)
+			return false;
+		map.registeredResource = texture->res;
+		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+			nv_failed(enc->encoder, NV_ENC_ERR_MAP_FAILED, __FUNCTION__, "nvEncMapInputResource(D3D11)");
+			return false;
+		}
+		texture->mapped_res = map.mappedResource;
+		return true;
+	}
+#endif
+	struct nv_cuda_surface *surface = &enc->surfaces.array[input_surface_index];
+	if (surface->mapped_res || !surface->res)
+		return false;
+	map.registeredResource = surface->res;
+	map.mappedBufferFmt = enc->surface_format;
+	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+		nv_failed(enc->encoder, NV_ENC_ERR_MAP_FAILED, __FUNCTION__, "nvEncMapInputResource(CUDA)");
+		return false;
+	}
+	surface->mapped_res = map.mappedResource;
+	return true;
+}
+
+static bool nvenc_unmap_input_surface(struct nvenc_data *enc, size_t input_surface_index)
+{
+	if (!enc || input_surface_index >= enc->input_surface_count)
+		return false;
+
+	void **mapped = NULL;
+#ifdef _WIN32
+	if (!enc->non_texture)
+		mapped = &enc->textures.array[input_surface_index].mapped_res;
+	else
+#endif
+		mapped = (void **)&enc->surfaces.array[input_surface_index].mapped_res;
+
+	if (!*mapped)
+		return true;
+
+	NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, *mapped);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(submission)");
+		return false;
+	}
+	*mapped = NULL;
+	return true;
+}
+
+static void *nvenc_submission_thread(void *data)
+{
+	struct nvenc_data *enc = data;
+
+	for (;;) {
+		pthread_mutex_lock(&enc->output_mutex);
+		while ((!enc->submit_queue.num || enc->buffers_queued >= (int)enc->buf_count) &&
+		       !enc->submit_stop && !enc->output_failed)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+
+		if ((enc->submit_stop || enc->output_failed) && !enc->submit_queue.num) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+		if (enc->output_failed || enc->submit_stop) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+
+		const struct nvenc_input_request request = enc->submit_queue.array[0];
+		const size_t output_index = enc->next_bitstream;
+		enc->submit_processing = true;
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		bool success = nvenc_map_input_surface(enc, request.input_surface_index);
+		bool submitted = false;
+		struct encoder_packet request_packet = {0};
+		request_packet.timebase_num = request.timebase_num;
+		request_packet.timebase_den = request.timebase_den;
+		bool received_packet = false;
+
+		if (success) {
+			void *mapped = NULL;
+#ifdef _WIN32
+			if (!enc->non_texture)
+				mapped = enc->textures.array[request.input_surface_index].mapped_res;
+			else
+#endif
+				mapped = enc->surfaces.array[request.input_surface_index].mapped_res;
+
+			success = nvenc_encode_base(enc, &enc->bitstreams.array[output_index], mapped, request.pts,
+						    NULL, request.input_surface_index, &request_packet,
+						    &received_packet, &submitted, false);
+		}
+
+		if (!success) {
+			nvenc_unmap_input_surface(enc, request.input_surface_index);
+			nvenc_release_input_slot(enc, request.input_surface_index);
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->submit_processing = false;
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+
+		pthread_mutex_lock(&enc->output_mutex);
+		if (submitted) {
+			da_erase(enc->submit_queue, 0);
+			enc->submit_processing = false;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			continue;
+		}
+
+		/* NVENC returned ENCODER_BUSY without taking ownership. The base
+		 * routine has unmapped this surface; keep its request queued and retry
+		 * after the completion worker frees output capacity. */
+		const int queued_before = enc->buffers_queued;
+		enc->submit_processing = false;
+		if (queued_before > 0) {
+			while (enc->buffers_queued >= queued_before && !enc->output_failed &&
+			       !enc->submit_stop)
+				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+			pthread_mutex_unlock(&enc->output_mutex);
+		} else {
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			os_sleep_ms(1);
+		}
+	}
+
+	return NULL;
+}
+
+static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
+{
+	if (!enc || !enc->submit_thread_started)
+		return true;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	enc->submit_stop = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	int ret = pthread_join(enc->submit_thread, NULL);
+	if (ret != 0) {
+		error("Unable to join NVENC submission worker: %s", strerror(ret));
+		return false;
+	}
+	enc->submit_thread_started = false;
 	return true;
 }
 
@@ -2523,7 +2789,20 @@ static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
 
 static bool nvenc_send_eos(struct nvenc_data *enc)
 {
-	if (!enc || enc->eos_sent || !enc->encode_started)
+	if (!enc || enc->iterative_enabled)
+		return true;
+
+	/* Submission is decoupled from the OBS GPU callback. Do not send EOS
+	 * until every accepted callback request has either been submitted or
+	 * failed explicitly. */
+	pthread_mutex_lock(&enc->output_mutex);
+	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	const bool submission_failed = enc->output_failed;
+	pthread_mutex_unlock(&enc->output_mutex);
+	if (submission_failed)
+		return false;
+	if (enc->eos_sent || !enc->encode_started)
 		return true;
 
 	/*
@@ -3766,7 +4045,7 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 				return false;
 			bool submitted = false;
 			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, frame,
-					       packet, received_packet, &submitted))
+					       frame->input_surface_idx, packet, received_packet, &submitted, true))
 				return false;
 			if (!submitted)
 				return true;
@@ -4095,12 +4374,13 @@ static bool nvenc_unmap_rejected_input(struct nvenc_data *enc, void *mapped_reso
 }
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
-		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
-		       bool *received_packet, bool *submitted)
+		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
+		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet)
 {
 	if (submitted)
 		*submitted = false;
 	if (!enc || !bs || !pic || !packet || !received_packet ||
+	    input_surface_index >= enc->input_surface_count ||
 	    (enc->iterative_enabled && (!iterative_seed || !iterative_seed->seed)) ||
 	    (!enc->iterative_enabled && iterative_seed))
 		return false;
@@ -4197,13 +4477,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	}
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY && !enc->iterative_enabled) {
-		/*
-		 * NVENC did not accept this picture. Release its mapped input and
-		 * return a successful no-packet result so libobs keeps recording.
-		 * This is overload shedding, not an encoder failure; never wait on
-		 * the shared GPU encode thread for the hardware queue to drain.
-		 */
-		if (!nvenc_unmap_rejected_input(enc, pic))
+		/* The submission worker keeps this staged frame queued. NVENC did
+		 * not accept the picture, so release only its transient map and let
+		 * the worker retry after output progress. */
+		if (!nvenc_unmap_input_surface(enc, input_surface_index))
 			return false;
 		return true;
 	}
@@ -4236,6 +4513,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		if (err == NV_ENC_SUCCESS)
 			enc->iterative_ready_outputs++;
 	} else {
+		bs->input_surface_index = input_surface_index;
 		int64_t dts = pts;
 		if (enc->codec != CODEC_AV1)
 			dts -= enc->props.bf * packet->timebase_num;
@@ -4260,8 +4538,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (enc->iterative_enabled)
 		return true;
 
-	/* Packet retrieval is performed by the independent completion worker. */
-	nvenc_take_packet(enc, packet, received_packet);
+	/* The submission worker never transfers packets to libobs. The callback
+	 * polls and returns completed packets after queuing its input request. */
+	if (take_packet)
+		nvenc_take_packet(enc, packet, received_packet);
 	return true;
 }
 
