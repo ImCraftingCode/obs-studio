@@ -304,18 +304,29 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	}
 
 	/* Keep pinned host memory bounded independently of the NVENC input ring.
-	 * The video callback drops frames when these short-lived copy slots are
-	 * occupied; retained iterative frames continue to own their CUDA surfaces. */
+	 * The pool is capped at 64 MiB in total (or one frame when a single source
+	 * frame itself exceeds that budget), with at most three queue slots. */
 	if (success && enc->non_texture) {
-		enc->staging_surface_count = enc->input_surface_count < 3U ? enc->input_surface_count : 3U;
-		da_reserve(enc->staging_surfaces, enc->staging_surface_count);
-		for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
-			struct nvenc_staging_surface staging = {0};
-			if (!cuda_staging_surface_init(enc, &staging)) {
-				success = false;
-				break;
+		const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+		const bool yuv444 = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
+		struct nvenc_frame_staging_layout layout = {0};
+		if (!nvenc_frame_staging_layout_init(enc->cx, enc->cy, ten_bit ? 2U : 1U, yuv444, &layout)) {
+			NV_FAIL("Invalid dimensions for the CUDA input staging pool.");
+			success = false;
+		} else {
+			const size_t pinned_memory_budget = 64U * 1024U * 1024U;
+			enc->staging_surface_count =
+				nvenc_frame_staging_slot_count(layout.total_size, enc->input_surface_count,
+						       pinned_memory_budget);
+			da_reserve(enc->staging_surfaces, enc->staging_surface_count);
+			for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
+				struct nvenc_staging_surface staging = {0};
+				if (!cuda_staging_surface_init(enc, &staging)) {
+					success = false;
+					break;
+				}
+				da_push_back(enc->staging_surfaces, &staging);
 			}
-			da_push_back(enc->staging_surfaces, &staging);
 		}
 	}
 
