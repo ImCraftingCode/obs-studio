@@ -1994,21 +1994,12 @@ static void nvenc_destroy(void *data)
 		}
 	}
 
-	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent) {
-		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
-		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
-			force_session_teardown = true;
-			pthread_mutex_lock(&enc->output_mutex);
-			enc->output_failed = true;
-			pthread_cond_broadcast(&enc->output_cond);
-			pthread_mutex_unlock(&enc->output_mutex);
-		} else {
-			enc->eos_sent = true;
-			nvenc_mark_sync_outputs_ready(enc);
-		}
+	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent && !nvenc_send_eos(enc)) {
+		force_session_teardown = true;
+		pthread_mutex_lock(&enc->output_mutex);
+		enc->output_failed = true;
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
 	if (!enc->iterative_enabled && enc->output_thread_started) {
@@ -2020,6 +2011,10 @@ static void nvenc_destroy(void *data)
 			force_session_teardown = true;
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
+		if (!force_session_teardown && !nvenc_wait_for_eos_event(enc)) {
+			force_session_teardown = true;
+			error("NVENC EOS completion was not signalled before encoder destruction.");
+		}
 	}
 
 	/* Join the completion worker before releasing NVENC-owned resources. */
@@ -2220,8 +2215,10 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		lock.doNotWait = false;
 
 		NVENCSTATUS lock_status = nv.nvEncLockBitstream(s, &lock);
-		if (NV_FAILED(lock_status))
+		if (NV_FAILED(lock_status)) {
+			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream");
 			return false;
+		}
 
 		struct nvenc_packet output = {0};
 		if (lock.bitstreamSizeInBytes) {
@@ -2255,7 +2252,9 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			output.priority = OBS_NAL_PRIORITY_DISPOSABLE;
 		}
 
-		if (NV_FAILED(nv.nvEncUnlockBitstream(s, bs->ptr))) {
+		NVENCSTATUS unlock_status = nv.nvEncUnlockBitstream(s, bs->ptr);
+		if (NV_FAILED(unlock_status)) {
+			nv_failed(enc->encoder, unlock_status, __FUNCTION__, "nvEncUnlockBitstream");
 			bfree(output.data);
 			return false;
 		}
@@ -2439,6 +2438,71 @@ static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
 	pthread_mutex_unlock(&enc->output_mutex);
 }
 
+static bool nvenc_send_eos(struct nvenc_data *enc)
+{
+	if (!enc || enc->eos_sent || !enc->encode_started)
+		return true;
+
+	/*
+	 * EOS uses a completion event in asynchronous mode. Reserve a free ring
+	 * slot for that event; the EOS command itself does not consume a bitstream
+	 * buffer. This mirrors the SDK sample's EndEncode() ordering.
+	 */
+	if (!nvenc_wait_for_output_slot(enc))
+		return false;
+
+	NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+	params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+#ifdef _WIN32
+	if (enc->async_enabled) {
+		const size_t index = enc->next_bitstream;
+		if (index >= enc->bitstreams.num || !enc->bitstreams.array[index].completion_event) {
+			error("NVENC asynchronous EOS has no free registered completion event.");
+			return false;
+		}
+		enc->eos_bitstream_index = index;
+		enc->eos_event_pending = true;
+		params.completionEvent = enc->bitstreams.array[index].completion_event;
+	}
+#endif
+
+	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
+	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
+#ifdef _WIN32
+		enc->eos_event_pending = false;
+#endif
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+		return false;
+	}
+
+	enc->eos_sent = true;
+	nvenc_mark_sync_outputs_ready(enc);
+	return true;
+}
+
+static bool nvenc_wait_for_eos_event(struct nvenc_data *enc)
+{
+#ifdef _WIN32
+	if (enc->async_enabled && enc->eos_event_pending) {
+		if (enc->eos_bitstream_index >= enc->bitstreams.num)
+			return false;
+		HANDLE event = enc->bitstreams.array[enc->eos_bitstream_index].completion_event;
+		DWORD result = WaitForSingleObject(event, 20000);
+		if (result != WAIT_OBJECT_0) {
+			if (result == WAIT_TIMEOUT)
+				error("NVENC EOS completion event timed out after 20 seconds.");
+			else
+				error("Waiting for NVENC EOS completion event failed (Windows error %lu).", GetLastError());
+			return false;
+		}
+		enc->eos_event_pending = false;
+	}
+#else
+	UNUSED_PARAMETER(enc);
+#endif
+	return true;
+}
+
 static void nvenc_release_current_packet(struct nvenc_data *enc)
 {
 	if (!enc->current_packet_valid)
@@ -2481,22 +2545,8 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 	if (enc->iterative_enabled)
 		return nvenc_iterative_flush_frames(enc, packet, received_packet);
 
-	if (!enc->eos_sent && enc->encode_started) {
-		/*
-		 * EOS is a drain notification, not an output-buffer submission. Keep
-		 * every member except the required version and EOS flag zero. The
-		 * output worker drains accepted frames through their per-buffer events.
-		 */
-		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
-		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
-			return false;
-		}
-		enc->eos_sent = true;
-		nvenc_mark_sync_outputs_ready(enc);
-	}
+	if (!enc->eos_sent && enc->encode_started && !nvenc_send_eos(enc))
+		return false;
 
 	pthread_mutex_lock(&enc->output_mutex);
 	while (!enc->packets.num && enc->buffers_queued && !enc->output_failed)
@@ -2507,6 +2557,13 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 		return false;
 
 	nvenc_take_packet(enc, packet, received_packet);
+	if (!*received_packet) {
+		pthread_mutex_lock(&enc->output_mutex);
+		const bool drained = enc->buffers_queued == 0 && enc->packets.num == 0;
+		pthread_mutex_unlock(&enc->output_mutex);
+		if (drained && !nvenc_wait_for_eos_event(enc))
+			return false;
+	}
 	return true;
 }
 
