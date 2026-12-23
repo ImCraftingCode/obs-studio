@@ -54,7 +54,8 @@ static inline uint32_t nvenc_frame_staging_slot_count(size_t frame_bytes, uint32
 static inline bool nvenc_frame_staging_layout_init(uint32_t width, uint32_t height, size_t bytes_per_sample,
 					   bool yuv444, struct nvenc_frame_staging_layout *layout)
 {
-	if (!width || !height || !bytes_per_sample || !layout || (!yuv444 && (height & 1U)))
+	if (!width || !height || !bytes_per_sample || !layout ||
+	    (!yuv444 && ((width & 1U) || (height & 1U))))
 		return false;
 	if ((size_t)width > SIZE_MAX / bytes_per_sample)
 		return false;
