@@ -346,19 +346,14 @@ struct obs_encoder_info {
 	 * encoder has completed the input-texture handoff and the producer may
 	 * safely acquire the next key. It is independent of encode success:
 	 * encoding may fail after the texture has been returned.
-	 *
-	 * For encode_texture2, frame_submitted reports whether this input frame
-	 * was accepted into the encoder's bounded input queue. A callback may
-	 * successfully return texture ownership without submitting a frame when
-	 * backpressure prevents another input from being queued. The core must
-	 * not create encode timing data for such a dropped input frame.
 	 */
 	bool (*encode_texture)(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
 			       struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 
+	/* Legacy shared-texture callback with the same ownership contract. */
 	bool (*encode_texture2)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
 				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
-				bool *texture_returned, bool *frame_submitted);
+				bool *texture_returned);
 
 	/** Audio encoder only: Returns padding, in samples, that must be skipped at the start of the stream. */
 	uint32_t (*get_priming_samples)(void *data);
@@ -382,6 +377,17 @@ struct obs_encoder_info {
 	 * API registrations that still reference those textures.
 	 */
 	bool (*stop_texture_encode)(void *data);
+
+	/**
+	 * Extended shared-texture callback. frame_submitted is true only when
+	 * the current input was accepted into the encoder's bounded input queue.
+	 * A successful callback may return texture ownership without submitting
+	 * a frame when temporary backpressure prevents accepting more input.
+	 * This extension is appended to preserve existing encoder-info layouts.
+	 */
+	bool (*encode_texture3)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
+				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+				bool *texture_returned, bool *frame_submitted);
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
