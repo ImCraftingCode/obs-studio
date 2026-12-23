@@ -2224,13 +2224,17 @@ static void nvenc_destroy(void *data)
 		error("CUDA input surfaces could not be fully released after NVENC session teardown; retaining encoder resources.");
 		return;
 	}
-	if (!cuda_opengl_free(enc)) {
-		error("OpenGL source registrations could not be released after CUDA staging teardown; retaining encoder resources.");
-		return;
-	}
-	if (enc->texture_cleanup_failed) {
-		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
-		enc->texture_cleanup_failed = false;
+	if (cuda_opengl_free(enc)) {
+		if (enc->texture_cleanup_failed) {
+			obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+			enc->texture_cleanup_failed = false;
+		}
+	} else {
+		/* Explicit unregister failed, but the staging streams and NVENC
+		 * registrations have already been drained. Keep the source pool alive
+		 * until cuda_ctx_free() destroys the context and its CUgraphicsResource
+		 * objects as a final driver-supported release path. */
+		warn("OpenGL source unregister failed; deferring release to CUDA context destruction.");
 	}
 #endif
 
@@ -2246,6 +2250,14 @@ static void nvenc_destroy(void *data)
 		error("CUDA context or pinned input registrations could not be released; retaining encoder resources.");
 		return;
 	}
+#ifndef _WIN32
+	/* A successful context destruction also destroys any GL interop
+	 * registrations which could not be explicitly unregistered above. */
+	if (enc->texture_cleanup_failed) {
+		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+		enc->texture_cleanup_failed = false;
+	}
+#endif
 
 	bfree(enc->header);
 	bfree(enc->sei);
