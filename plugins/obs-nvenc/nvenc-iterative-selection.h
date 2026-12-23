@@ -20,6 +20,60 @@
  */
 
 /*
+ * Pinned host staging layout shared by the CUDA backend and hardware-free
+ * layout tests. The staging pool is deliberately independent of the much
+ * larger NVENC input-surface ring so pinned RAM stays bounded.
+ */
+struct nvenc_frame_staging_layout {
+	size_t plane_offset[3];
+	size_t plane_pitch[3];
+	size_t plane_row_bytes[3];
+	size_t plane_rows[3];
+	size_t total_size;
+	uint32_t plane_count;
+};
+
+static inline bool nvenc_frame_staging_layout_init(uint32_t width, uint32_t height, size_t bytes_per_sample,
+					   bool yuv444, struct nvenc_frame_staging_layout *layout)
+{
+	if (!width || !height || !bytes_per_sample || !layout || (!yuv444 && (height & 1U)))
+		return false;
+	if ((size_t)width > SIZE_MAX / bytes_per_sample)
+		return false;
+
+	const size_t row_bytes = (size_t)width * bytes_per_sample;
+	if (row_bytes > SIZE_MAX - 63U)
+		return false;
+	const size_t pitch = (row_bytes + 63U) & ~(size_t)63U;
+	const uint32_t plane_count = yuv444 ? 3U : 2U;
+	struct nvenc_frame_staging_layout result = {0};
+	result.plane_count = plane_count;
+
+	for (uint32_t plane = 0; plane < plane_count; plane++) {
+		const size_t rows = yuv444 || plane == 0 ? (size_t)height : (size_t)height / 2U;
+		if (!rows || pitch > SIZE_MAX / rows)
+			return false;
+
+		if (result.total_size > SIZE_MAX - 63U)
+			return false;
+		const size_t offset = (result.total_size + 63U) & ~(size_t)63U;
+		const size_t plane_size = pitch * rows;
+		if (offset > SIZE_MAX - plane_size)
+			return false;
+
+		result.plane_offset[plane] = offset;
+		result.plane_pitch[plane] = pitch;
+		result.plane_row_bytes[plane] = row_bytes;
+		result.plane_rows[plane] = rows;
+		result.total_size = offset + plane_size;
+	}
+
+	*layout = result;
+	return true;
+}
+
+
+/*
  * State-buffer ownership is session-wide, not per-frame. Candidate states
  * remain occupied until a selected state is restored for that source frame.
  */
