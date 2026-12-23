@@ -112,6 +112,9 @@ struct nvenc_submission {
 	NV_ENC_PIC_PARAMS params;
 	int64_t dts;
 	int8_t *roi_map;
+	NVENCSTATUS status;
+	bool wait_for_result;
+	bool completed;
 };
 
 struct nvenc_data {
@@ -144,7 +147,7 @@ struct nvenc_data {
 	bool output_failed;
 	bool output_processing;
 	uint32_t output_pending;
-	struct nvenc_submission *submission_queue;
+	struct nvenc_submission **submission_queue;
 	uint32_t submission_capacity;
 	uint32_t submission_head;
 	uint32_t submission_tail;
