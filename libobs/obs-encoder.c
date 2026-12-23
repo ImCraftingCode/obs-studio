@@ -1503,22 +1503,19 @@ void full_stop(struct obs_encoder *encoder)
 	full_stop_internal(encoder, false, 0);
 }
 
-struct gpu_encoder_failure_task {
-	obs_encoder_t *encoder;
-	long generation;
-};
-
 static void gpu_encoder_failure_task(void *param)
 {
-	struct gpu_encoder_failure_task *task = param;
-	obs_encoder_t *encoder = task->encoder;
+	/* The queued reference owns the encoder until deferred shutdown finishes.
+	 * The generation marker is published before queueing and prevents a new
+	 * connection from replacing it while this task is pending. */
+	obs_encoder_t *encoder = param;
+	const long generation = os_atomic_load_long(&encoder->gpu_failure_stop_generation);
 
-	full_stop_internal(encoder, true, task->generation);
+	full_stop_internal(encoder, true, generation);
 
 	/* Do not clear a newer failure queued for a later connection lifetime. */
-	os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, task->generation, -1);
+	os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, generation, -1);
 	obs_encoder_release(encoder);
-	bfree(task);
 }
 
 void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
@@ -1534,25 +1531,22 @@ void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool rece
 	if (!ref)
 		return;
 
-	struct gpu_encoder_failure_task *task = bzalloc(sizeof(*task));
-	task->encoder = ref;
-	task->generation = os_atomic_load_long(&encoder->connection_generation);
-
+	const long generation = os_atomic_load_long(&encoder->connection_generation);
 	for (;;) {
 		long pending = os_atomic_load_long(&encoder->gpu_failure_stop_generation);
-		if (pending == task->generation) {
+		if (pending == generation) {
 			obs_encoder_release(ref);
-			bfree(task);
 			return;
 		}
-		if (os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, pending,
-						task->generation))
+		if (os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, pending, generation))
 			break;
 	}
 
 	/* stop_gpu_encode waits for gpu_encode_inactive. The GPU worker must
-	 * return from this callback before the deferred task can disconnect it. */
-	obs_queue_task(OBS_TASK_DESTROY, gpu_encoder_failure_task, task, false);
+	 * return from this callback before the deferred task can disconnect it.
+	 * Queue the retained encoder reference directly: failure handling must
+	 * not depend on a second heap allocation succeeding. */
+	obs_queue_task(OBS_TASK_DESTROY, gpu_encoder_failure_task, ref, false);
 }
 
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
