@@ -2048,6 +2048,11 @@ static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_i
 static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_surface *surface,
 					const char *operation);
 
+static uint64_t nvenc_timing_average_us(uint64_t total_ns, uint64_t samples)
+{
+	return samples ? total_ns / samples / 1000 : 0;
+}
+
 static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 {
 	if (!enc || !enc->output_sync_initialized)
@@ -2075,7 +2080,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
-	     "output_failed=%s",
+	     "output_failed=%s timing_us(avg/max): d3d11_copy_call=%llu/%llu(%llu) "
+	     "queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
+	     "submit_to_completion=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
+	     "output_processing=%llu/%llu(%llu)",
 	     async_enabled ? "true" : "false",
 	     (unsigned long long)stats.input_callbacks,
 	     (unsigned long long)stats.texture_callback_failures,
@@ -2098,7 +2106,31 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.bytes_produced,
 	     (unsigned long long)stats.packets_delivered,
 	     (unsigned long long)stats.bytes_delivered,
-	     buffers_queued, queued_requests, output_pending, output_failed ? "true" : "false");
+	     buffers_queued, queued_requests, output_pending, output_failed ? "true" : "false",
+	     (unsigned long long)nvenc_timing_average_us(stats.d3d11_copy_call_ns_total,
+							 stats.d3d11_copy_call_samples),
+	     (unsigned long long)(stats.d3d11_copy_call_ns_max / 1000),
+	     (unsigned long long)stats.d3d11_copy_call_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.queue_to_submit_ns_total,
+							 stats.queue_to_submit_samples),
+	     (unsigned long long)(stats.queue_to_submit_ns_max / 1000),
+	     (unsigned long long)stats.queue_to_submit_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.encode_picture_call_ns_total,
+							 stats.encode_picture_call_samples),
+	     (unsigned long long)(stats.encode_picture_call_ns_max / 1000),
+	     (unsigned long long)stats.encode_picture_call_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.submit_to_completion_ns_total,
+							 stats.submit_to_completion_samples),
+	     (unsigned long long)(stats.submit_to_completion_ns_max / 1000),
+	     (unsigned long long)stats.submit_to_completion_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.bitstream_lock_call_ns_total,
+							 stats.bitstream_lock_call_samples),
+	     (unsigned long long)(stats.bitstream_lock_call_ns_max / 1000),
+	     (unsigned long long)stats.bitstream_lock_call_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.output_processing_ns_total,
+							 stats.output_processing_samples),
+	     (unsigned long long)(stats.output_processing_ns_max / 1000),
+	     (unsigned long long)stats.output_processing_samples);
 }
 
 static void nvenc_destroy(void *data)
@@ -2661,7 +2693,7 @@ void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_i
 }
 
 static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surface_index,
-				       size_t staging_surface_index, int64_t pts,
+				       size_t staging_surface_index, int64_t pts, uint64_t d3d11_copy_call_ns,
 				       struct encoder_packet *packet, bool *received_packet)
 {
 	if (!enc || !packet || !received_packet || input_surface_index >= enc->input_surface_count ||
@@ -2684,8 +2716,15 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 			nvenc_release_staging_slot(enc, staging_surface_index);
 		return false;
 	}
+	request.queued_ns = os_gettime_ns();
 	da_push_back(enc->submit_queue, &request);
 	enc->pipeline_stats.requests_queued++;
+	if (d3d11_copy_call_ns) {
+		enc->pipeline_stats.d3d11_copy_call_ns_total += d3d11_copy_call_ns;
+		if (d3d11_copy_call_ns > enc->pipeline_stats.d3d11_copy_call_ns_max)
+			enc->pipeline_stats.d3d11_copy_call_ns_max = d3d11_copy_call_ns;
+		enc->pipeline_stats.d3d11_copy_call_samples++;
+	}
 	pthread_cond_signal(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
@@ -2694,15 +2733,16 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 }
 
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
-		       struct encoder_packet *packet, bool *received_packet)
+		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, pts, packet, received_packet);
+	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, pts, d3d11_copy_call_ns,
+				  packet, received_packet);
 }
 
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, pts, packet,
+	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, pts, 0, packet,
 				  received_packet);
 }
 
@@ -3023,6 +3063,13 @@ static void *nvenc_submission_thread(void *data)
 		pthread_mutex_lock(&enc->output_mutex);
 		if (submitted || enc->iterative_enabled) {
 			busy_retries = 0;
+			if (submitted && request.queued_ns) {
+				const uint64_t queue_to_submit_ns = os_gettime_ns() - request.queued_ns;
+				enc->pipeline_stats.queue_to_submit_ns_total += queue_to_submit_ns;
+				if (queue_to_submit_ns > enc->pipeline_stats.queue_to_submit_ns_max)
+					enc->pipeline_stats.queue_to_submit_ns_max = queue_to_submit_ns;
+				enc->pipeline_stats.queue_to_submit_samples++;
+			}
 			da_erase(enc->submit_queue, 0);
 			enc->submit_processing = false;
 			pthread_cond_broadcast(&enc->output_cond);
@@ -4986,9 +5033,11 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * iterative state machine. nvenc_output_thread owns completion waits and
 	 * bitstream locks. All input backends share this common entry point.
 	 */
+	const uint64_t encode_picture_start_ns = os_gettime_ns();
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)
 				 : nvenc_encode_picture_once(enc, &params);
+	const uint64_t encode_picture_call_ns = os_gettime_ns() - encode_picture_start_ns;
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_busy);
@@ -5050,6 +5099,11 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			dts -= enc->props.bf * packet->timebase_num;
 
 		pthread_mutex_lock(&enc->output_mutex);
+		bs->submitted_ns = os_gettime_ns();
+		enc->pipeline_stats.encode_picture_call_ns_total += encode_picture_call_ns;
+		if (encode_picture_call_ns > enc->pipeline_stats.encode_picture_call_ns_max)
+			enc->pipeline_stats.encode_picture_call_ns_max = encode_picture_call_ns;
+		enc->pipeline_stats.encode_picture_call_samples++;
 		enc->pipeline_stats.submissions_accepted++;
 		if (err == NV_ENC_ERR_NEED_MORE_INPUT)
 			enc->pipeline_stats.submissions_need_more_input++;
