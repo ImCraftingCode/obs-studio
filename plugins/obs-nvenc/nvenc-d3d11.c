@@ -296,14 +296,11 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	/* The producer releases this key before queueing the frame. A missing key
-	 * must not leave the GPU encoder thread blocked indefinitely. */
 	/*
 	 * The graphics thread releases the keyed mutex before queueing this
-	 * frame, but the GPU may not have completed the hand-off when this
-	 * worker is scheduled. A zero-timeout acquire turns that normal
-	 * scheduling race into a permanent texture retirement. Keep the wait
-	 * bounded, but allow the producer/GPU queue time to make the key available.
+	 * frame, but GPU completion may lag CPU scheduling. Allow a bounded
+	 * wait for the hand-off instead of retiring the texture on transient
+	 * contention; a lost key still cannot block this worker indefinitely.
 	 */
 	hr = km->lpVtbl->AcquireSync(km, lock_key, 1000);
 	if (hr != S_OK) {
