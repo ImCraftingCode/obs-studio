@@ -162,7 +162,8 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 	//blog(LOG_DEBUG, "buf count: %d", enc->buf_count);
 	da_reserve(enc->textures, enc->input_surface_count);
 	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
-		struct nv_texture texture;
+		/* Match the CUDA surface pool: every ownership flag starts clear. */
+		struct nv_texture texture = {0};
 		if (!d3d11_texture_init(enc, &texture)) {
 			return false;
 		}
