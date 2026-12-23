@@ -2573,6 +2573,8 @@ static bool nvenc_unmap_input_surface(struct nvenc_data *enc, size_t input_surfa
 static void *nvenc_submission_thread(void *data)
 {
 	struct nvenc_data *enc = data;
+	uint32_t busy_retries = 0;
+	uint32_t eos_busy_retries = 0;
 
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
@@ -2628,6 +2630,7 @@ static void *nvenc_submission_thread(void *data)
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
 			if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+				eos_busy_retries = 0;
 				enc->eos_sent = true;
 				enc->submit_eos_requested = false;
 				pthread_cond_broadcast(&enc->output_cond);
@@ -2644,10 +2647,25 @@ static void *nvenc_submission_thread(void *data)
 				break;
 			}
 
-			pthread_cond_broadcast(&enc->output_cond);
-			pthread_mutex_unlock(&enc->output_mutex);
-			/* EOS retries are isolated to this worker, never the UI or OBS GPU thread. */
-			os_sleep_ms(1);
+			const int queued_before = enc->buffers_queued;
+			if (++eos_busy_retries > 100) {
+				enc->output_failed = true;
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
+				error("NVENC remained busy while submitting EOS after 100 worker retries.");
+				break;
+			}
+			if (queued_before > 0) {
+				while (enc->buffers_queued >= queued_before && !enc->output_failed &&
+				       !enc->submit_stop)
+					pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				pthread_mutex_unlock(&enc->output_mutex);
+			} else {
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
+				/* No completion is outstanding; brief worker backoff avoids a CPU spin. */
+				os_sleep_ms(1);
+			}
 			continue;
 		}
 
@@ -2685,6 +2703,7 @@ static void *nvenc_submission_thread(void *data)
 
 		pthread_mutex_lock(&enc->output_mutex);
 		if (submitted) {
+			busy_retries = 0;
 			da_erase(enc->submit_queue, 0);
 			enc->submit_processing = false;
 			pthread_cond_broadcast(&enc->output_cond);
@@ -2694,6 +2713,13 @@ static void *nvenc_submission_thread(void *data)
 
 		const int queued_before = enc->buffers_queued;
 		enc->submit_processing = false;
+		if (++busy_retries > 100) {
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			error("NVENC remained busy while submitting an input frame after 100 worker retries.");
+			break;
+		}
 		if (queued_before > 0) {
 			while (enc->buffers_queued >= queued_before && !enc->output_failed &&
 			       !enc->submit_stop)
@@ -2727,6 +2753,12 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 		return false;
 	}
 	enc->submit_thread_started = false;
+
+	/* Failed submissions may leave requests staged but never accepted by NVENC.
+	 * Release those producer-owned surfaces after the worker has stopped. */
+	for (size_t i = 0; i < enc->submit_queue.num; i++)
+		nvenc_release_input_slot(enc, enc->submit_queue.array[i].input_surface_index);
+	da_free(enc->submit_queue);
 	return true;
 }
 
