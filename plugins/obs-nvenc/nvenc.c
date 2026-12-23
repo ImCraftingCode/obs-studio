@@ -1674,9 +1674,6 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	nvenc_properties_read(&enc->props, settings);
 	enc->iterative_enabled = nvenc_iterative_enabled_for(codec, enc->props.iterative_encoding);
-#ifdef _WIN32
-	enc->async_enabled = !enc->iterative_enabled;
-#endif
 	const uint32_t max_iterative_iterations = codec == CODEC_AV1 ? 32U : 16U;
 	const int64_t configured_iterations = enc->props.iterative_max_iterations;
 	enc->iterative_max_iterations =
@@ -1719,6 +1716,13 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	if (!init_session(enc)) {
 		goto fail;
 	}
+#ifdef _WIN32
+	/* Query the driver capability rather than assuming every Windows device
+	 * is WDDM; TCC and unsupported drivers remain synchronous. */
+	enc->async_enabled = !enc->iterative_enabled && nv_has_cap(enc, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT);
+	if (enc->async_enabled)
+		info("NVENC asynchronous output mode is supported; enabling completion events.");
+#endif
 	if (!init_encoder(enc, codec, settings, encoder)) {
 		goto fail;
 	}
@@ -2140,8 +2144,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 {
 	void *s = enc->session;
 
-	{
-		size_t cur_bs_idx = enc->cur_bitstream;
+	size_t cur_bs_idx = enc->cur_bitstream;
 		struct nv_bitstream *bs = &enc->bitstreams.array[cur_bs_idx];
 #ifdef _WIN32
 		struct nv_texture *nvtex = enc->non_texture ? NULL : &enc->textures.array[cur_bs_idx];
@@ -2157,7 +2160,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bs->ptr;
-		lock.doNotWait = false;
+		lock.doNotWait = enc->async_enabled && enc->non_texture;
 
 		if (NV_FAILED(nv.nvEncLockBitstream(s, &lock))) {
 			return false;
@@ -2244,7 +2247,6 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		enc->buffers_queued--;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
-	}
 
 	return true;
 }
