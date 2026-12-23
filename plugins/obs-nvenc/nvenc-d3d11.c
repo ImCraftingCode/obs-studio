@@ -257,7 +257,7 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 }
 
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned)
+		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned, bool *frame_submitted)
 {
 	struct nvenc_data *enc = data;
 	ID3D11DeviceContext *context = enc->context;
@@ -269,17 +269,20 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	size_t input_surface_index = 0;
 
 	*texture_returned = false;
+	*frame_submitted = false;
+	nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callbacks);
 	if (texture->handle == GS_INVALID_HANDLE) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("Encode failed: bad texture handle");
 		*next_key = lock_key;
 		return false;
 	}
 	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		/* A finite staging pool absorbs transient pressure. If it is full,
-		 * return this shared source texture immediately instead of stalling
-		 * the common OBS GPU encoder worker. */
+		/* A finite input pool absorbs transient pressure. Return texture
+		 * ownership and poll completed output without blocking the producer. */
 		*next_key = lock_key;
 		*texture_returned = true;
+		nvenc_poll_packet(enc, packet, received_packet);
 		return true;
 	}
 
@@ -287,19 +290,30 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	input_tex = get_tex_from_handle(enc, texture->handle, &km);
 	output_tex = nvtex->tex;
 	if (!input_tex) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		return false;
 	}
 
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
+	/*
+	 * This callback runs on OBS's GPU-encode worker, not the render thread.
+	 * Allow a short bounded wait for cross-device keyed-mutex handoff so a
+	 * transient scheduling delay does not immediately discard an input frame.
+	 * The render thread remains strictly nonblocking.
+	 */
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 2);
 	if (hr == WAIT_TIMEOUT) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_timeouts);
 		nvenc_release_input_slot(enc, input_surface_index);
 		*next_key = lock_key;
 		*texture_returned = true;
+		nvenc_poll_packet(enc, packet, received_packet);
 		return true;
 	}
 	if (hr != S_OK) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
 		nvenc_release_input_slot(enc, input_surface_index);
@@ -307,9 +321,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
+	nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_acquires);
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 	hr = km->lpVtbl->ReleaseSync(km, *next_key);
 	if (hr != S_OK) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("ReleaseSync failed (HRESULT 0x%08lX); shared texture ownership was not returned.",
 		      (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
@@ -319,5 +336,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	}
 
 	*texture_returned = true;
-	return nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	*frame_submitted = queued;
+	if (!queued)
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+	return queued;
 }
