@@ -2192,8 +2192,8 @@ static void nvenc_destroy(void *data)
 	}
 	da_free(enc->iterative_frames);
 	cuda_free_recon_surfaces(enc);
-	const bool cuda_surfaces_released = cuda_free_surfaces(enc);
 #ifndef _WIN32
+	const bool cuda_surfaces_released = cuda_free_surfaces(enc);
 	/* Retry an earlier stop-hook failure only after destination arrays and
 	 * staging streams were successfully released. If they remain, retain the
 	 * OpenGL source registrations until the post-session retry below. */
@@ -2201,6 +2201,8 @@ static void nvenc_destroy(void *data)
 		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
 		enc->texture_cleanup_failed = false;
 	}
+#else
+	cuda_free_surfaces(enc);
 #endif
 
 	if (enc->session) {
