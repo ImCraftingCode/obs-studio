@@ -2285,6 +2285,7 @@ static void nvenc_destroy(void *data)
 	da_free(enc->packets);
 
 	da_free(enc->recon_surfaces);
+	da_free(enc->staging_surfaces);
 	da_free(enc->surfaces);
 	da_free(enc->input_textures);
 	da_free(enc->bitstreams);
@@ -3130,6 +3131,16 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 {
 	if (!enc || enc->iterative_enabled)
 		return true;
+
+	/* Encoder initialisation can fail after creating the completion worker
+	 * but before the submission worker exists. No input can have been accepted
+	 * before create returns, so there is nothing to drain or send EOS for. */
+	if (!enc->submit_thread_started) {
+		if (!enc->encode_started && !enc->submit_queue.num)
+			return true;
+		error("NVENC cannot drain accepted frames because its submission worker was not created.");
+		return false;
+	}
 
 	/*
 	 * EOS is submitted by the same worker that owns normal NVENC submissions.
