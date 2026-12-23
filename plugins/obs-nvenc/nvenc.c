@@ -2486,6 +2486,11 @@ static void *nvenc_submission_thread(void *data)
 			enc->submission_processing = false;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+			/* Interrupt a completion worker waiting on a per-bitstream event. */
+			if (enc->output_stop_event)
+				SetEvent(enc->output_stop_event);
+#endif
 			break;
 		}
 
