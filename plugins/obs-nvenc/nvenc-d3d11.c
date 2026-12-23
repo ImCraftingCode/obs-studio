@@ -173,50 +173,47 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 	return true;
 }
 
-static void d3d11_texture_free(struct nvenc_data *enc, struct nv_texture *nvtex)
+static bool d3d11_texture_free(struct nvenc_data *enc, struct nv_texture *nvtex)
 {
-	/*
-	 * A forced NVENC teardown destroys the session before releasing the
-	 * application-side D3D11 texture objects. In that case the session has
-	 * already discarded its registrations; calling Unmap/Unregister with a
-	 * null or destroyed session is invalid.
-	 */
+	if (!enc || !nvtex)
+		return false;
 	if (enc->session && nvtex->res) {
 		if (nvtex->mapped_res) {
 			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
 			if (NV_FAILED(status)) {
 				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource");
-				/* Keep both the registration and COM texture alive. The
-				 * post-session cleanup pass will release them safely. */
-				return;
+				return false;
 			}
 			nvtex->mapped_res = NULL;
 		}
-
 		NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvtex->res);
 		if (NV_FAILED(status)) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource");
-			/* Do not release a resource still registered with NVENC. */
-			return;
+			return false;
 		}
 		nvtex->res = NULL;
 	} else if (!enc->session) {
-		/* Session destruction implicitly discarded any remaining registrations. */
 		nvtex->res = NULL;
 		nvtex->mapped_res = NULL;
+	} else if (nvtex->mapped_res) {
+		return false;
 	}
-
 	if (nvtex->tex) {
 		nvtex->tex->lpVtbl->Release(nvtex->tex);
 		nvtex->tex = NULL;
 	}
+	return true;
 }
 
-void d3d11_free_textures(struct nvenc_data *enc)
+bool d3d11_free_textures(struct nvenc_data *enc)
 {
-	for (size_t i = 0; i < enc->textures.num; i++) {
-		d3d11_texture_free(enc, &enc->textures.array[i]);
-	}
+	if (!enc)
+		return false;
+	bool success = true;
+	for (size_t i = 0; i < enc->textures.num; i++)
+		if (!d3d11_texture_free(enc, &enc->textures.array[i]))
+			success = false;
+	return success;
 }
 
 /* ------------------------------------------------------------------------- */

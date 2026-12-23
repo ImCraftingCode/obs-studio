@@ -2207,25 +2207,38 @@ static void nvenc_destroy(void *data)
 	}
 
 #ifdef _WIN32
-	/* A previous Unmap/Unregister failure kept the COM texture alive. The
-	 * destroyed session has now discarded its registrations, so release those
-	 * retained texture references in this second cleanup pass. */
-	d3d11_free_textures(enc);
+	/* Do not release the device/context or texture array while NVENC still
+	 * owns a registration or mapped resource. */
+	if (!d3d11_free_textures(enc)) {
+		error("D3D11 input textures remain registered after NVENC session teardown; retaining encoder resources.");
+		return;
+	}
+#else
+	/* Retry CUDA surfaces after NVENC has dropped every remaining registration.
+	 * OpenGL source registrations are released only after staging streams and
+	 * destination arrays have been destroyed successfully. */
+	if (!cuda_free_surfaces(enc)) {
+		error("CUDA input surfaces could not be fully released after NVENC session teardown; retaining encoder resources.");
+		return;
+	}
+	if (!cuda_opengl_free(enc)) {
+		error("OpenGL source registrations could not be released after CUDA staging teardown; retaining encoder resources.");
+		return;
+	}
 #endif
 
-	/* Retry CUDA resource release after NVENC has dropped all registrations. */
-	cuda_free_recon_surfaces(enc);
-	cuda_free_surfaces(enc);
-#ifndef _WIN32
-	/* A failed first-pass surface release may have deferred GL unregistration.
-	 * Retry now that the NVENC session no longer owns the CUDA arrays. */
-	cuda_opengl_free(enc);
-#endif
+	if (!cuda_free_recon_surfaces(enc)) {
+		error("CUDA reconstructed-frame resources remain registered or allocated after NVENC session teardown; retaining encoder resources.");
+		return;
+	}
 
 #ifdef _WIN32
 	d3d11_free(enc);
 #endif
-	cuda_ctx_free(enc);
+	if (!cuda_ctx_free(enc)) {
+		error("CUDA context or pinned input registrations could not be released; retaining encoder resources.");
+		return;
+	}
 
 	bfree(enc->header);
 	bfree(enc->sei);

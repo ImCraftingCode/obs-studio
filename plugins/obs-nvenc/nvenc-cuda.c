@@ -98,42 +98,45 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	return true;
 }
 
-static void cuda_free_host_registrations(struct nvenc_data *enc)
+static bool cuda_free_host_registrations(struct nvenc_data *enc)
 {
+	bool success = true;
 	for (size_t i = 0; i < enc->host_registrations.num; i++) {
 		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
 		if (!registration->ptr)
 			continue;
-
 		if (cuda_error_check(enc, cu->cuMemHostUnregister(registration->ptr), __FUNCTION__,
 				     "cuMemHostUnregister(cached frame)"))
 			registration->ptr = NULL;
+		else
+			success = false;
 	}
+	return success;
 }
 
-void cuda_ctx_free(struct nvenc_data *enc)
+bool cuda_ctx_free(struct nvenc_data *enc)
 {
-	if (enc->cu_ctx) {
-		/* Host registrations outlive individual frames and are released once
-		 * all input transfers and NVENC surface registrations have drained. */
-		if (enc->host_registrations.num &&
-		    cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
-				     "cuCtxPushCurrent(host registrations)")) {
-			cuda_free_host_registrations(enc);
-			if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
-					      "cuCtxPopCurrent(host registrations)"))
-				warn("Failed to restore the previous CUDA context after releasing cached frame registrations.");
-		}
-
-		/* The context was popped after creation; do not pop another context from this thread. */
-		cu->cuCtxDestroy(enc->cu_ctx);
-		enc->cu_ctx = NULL;
+	if (!enc)
+		return false;
+	if (!enc->cu_ctx)
+		return enc->host_registrations.num == 0;
+	if (enc->host_registrations.num) {
+		if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+				      "cuCtxPushCurrent(host registrations)"))
+			return false;
+		bool success = cuda_free_host_registrations(enc);
+		if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
+				      "cuCtxPopCurrent(host registrations)"))
+			success = false;
+		if (!success)
+			return false;
 	}
-
-	/* Context destruction reclaims any registration the driver refused to
-	 * release explicitly; always release our bookkeeping allocation. */
+	if (!cuda_error_check(enc, cu->cuCtxDestroy(enc->cu_ctx), __FUNCTION__, "cuCtxDestroy"))
+		return false;
+	enc->cu_ctx = NULL;
 	da_free(enc->host_registrations);
 	enc->host_registration_limit = 0;
+	return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -262,59 +265,49 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	return success;
 }
 
-static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
+static bool cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
-	/* Drain queued CUDA writes before NVENC releases its registration of the
-	 * destination array. This also protects failure teardown when the normal
-	 * submission/completion drain did not finish. */
+	if (!enc || !nvsurf)
+		return false;
 	if (nvsurf->stream &&
 	    !cuda_error_check(enc, cu->cuStreamSynchronize(nvsurf->stream), __FUNCTION__,
 			      "cuStreamSynchronize(input surface destroy)"))
-		return;
-
-	/* Keep the CUDA array alive while NVENC still owns a mapped or registered
-	 * handle. nvenc_destroy() calls this again after destroying the session. */
+		return false;
 	if (enc->session) {
 		if (nvsurf->mapped_res) {
 			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvsurf->mapped_res);
 			if (NV_FAILED(status)) {
-				nv_failed(enc->encoder, status, __FUNCTION__,
-					  "nvEncUnmapInputResource(input surface destroy)");
-				return;
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(input surface destroy)");
+				return false;
 			}
 			nvsurf->mapped_res = NULL;
 		}
-
 		if (nvsurf->res) {
 			NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvsurf->res);
 			if (NV_FAILED(status)) {
-				nv_failed(enc->encoder, status, __FUNCTION__,
-					  "nvEncUnregisterResource(input surface destroy)");
-				return;
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(input surface destroy)");
+				return false;
 			}
 			nvsurf->res = NULL;
 		}
 	} else {
-		/* Destroying the NVENC session releases any handles which could not
-		 * be explicitly unregistered before session teardown. */
 		nvsurf->mapped_res = NULL;
 		nvsurf->res = NULL;
 	}
-
 	if (nvsurf->stream) {
 		if (!cuda_error_check(enc, cu->cuStreamDestroy(nvsurf->stream), __FUNCTION__,
 				      "cuStreamDestroy(input surface)"))
-			return;
+			return false;
 		nvsurf->stream = NULL;
 	}
-
 	if (nvsurf->tex) {
 		if (!cuda_error_check(enc, cu->cuArrayDestroy(nvsurf->tex), __FUNCTION__,
 				      "cuArrayDestroy(input surface)"))
-			return;
+			return false;
 		nvsurf->tex = NULL;
 	}
 	nvsurf->iterative_busy = false;
+	return true;
 }
 
 bool cuda_init_recon_surfaces(struct nvenc_data *enc)
@@ -486,55 +479,55 @@ bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *
 	return success;
 }
 
-void cuda_free_recon_surfaces(struct nvenc_data *enc)
+bool cuda_free_recon_surfaces(struct nvenc_data *enc)
 {
-	if (!enc || !enc->recon_surfaces.num)
-		return;
-
+	if (!enc)
+		return false;
+	if (!enc->recon_surfaces.num)
+		return true;
 	const bool can_free_device_memory =
 		enc->cu_ctx && cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent");
-
+	bool success = can_free_device_memory;
 	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
 		struct nv_cuda_recon_surface *surface = &enc->recon_surfaces.array[i];
-
 		if (enc->session) {
-			/* Do not free backing memory until both NVENC operations have
-			 * succeeded. The post-session cleanup pass retries CUDA release. */
 			if (surface->mapped_res) {
 				NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surface->mapped_res);
 				if (NV_FAILED(status)) {
 					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(recon destroy)");
+					success = false;
 					continue;
 				}
 				surface->mapped_res = NULL;
 			}
-
 			if (surface->res) {
 				NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, surface->res);
 				if (NV_FAILED(status)) {
 					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(recon destroy)");
+					success = false;
 					continue;
 				}
 				surface->res = NULL;
 			}
 		} else {
-			/* NvEncDestroyEncoder has dropped registrations which could not
-			 * be explicitly removed before session teardown. */
 			surface->mapped_res = NULL;
 			surface->res = NULL;
 		}
-
-		if (surface->ptr && can_free_device_memory) {
+		if (surface->ptr) {
+			if (!can_free_device_memory) {
+				success = false;
+				continue;
+			}
 			if (!cuda_error_check(enc, cu->cuMemFree(surface->ptr), __FUNCTION__, "cuMemFree(recon destroy)"))
-				error("Failed to free CUDA reconstructed-frame allocation; CUDA context destruction will reclaim it.");
+				success = false;
 			else
 				surface->ptr = 0;
 		}
 	}
-
 	if (can_free_device_memory &&
 	    !cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
-		error("Failed to restore the previous CUDA context while releasing reconstructed-frame surfaces.");
+		success = false;
+	return success;
 }
 
 bool cuda_wait_for_surface(struct nvenc_data *enc, size_t input_surface_index)
@@ -565,18 +558,21 @@ bool cuda_wait_for_surface(struct nvenc_data *enc, size_t input_surface_index)
 	return success;
 }
 
-void cuda_free_surfaces(struct nvenc_data *enc)
+bool cuda_free_surfaces(struct nvenc_data *enc)
 {
-	if (!enc || !enc->cu_ctx || !enc->surfaces.num)
-		return;
-
-	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
-		return;
-
+	if (!enc)
+		return false;
+	if (!enc->surfaces.num)
+		return true;
+	if (!enc->cu_ctx || !cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return false;
+	bool success = true;
 	for (size_t i = 0; i < enc->surfaces.num; i++)
-		cuda_surface_free(enc, &enc->surfaces.array[i]);
-
-	cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent");
+		if (!cuda_surface_free(enc, &enc->surfaces.array[i]))
+			success = false;
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
+	return success;
 }
 
 /* ------------------------------------------------------------------------- */

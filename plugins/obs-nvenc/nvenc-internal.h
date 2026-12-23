@@ -339,7 +339,7 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings);
 void d3d11_free(struct nvenc_data *enc);
 
 bool d3d11_init_textures(struct nvenc_data *enc);
-void d3d11_free_textures(struct nvenc_data *enc);
+bool d3d11_free_textures(struct nvenc_data *enc);
 
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
 		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
@@ -347,12 +347,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 /** CUDA **/
 bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, bool texture);
-void cuda_ctx_free(struct nvenc_data *enc);
+bool cuda_ctx_free(struct nvenc_data *enc);
 
 bool cuda_init_surfaces(struct nvenc_data *enc);
-void cuda_free_surfaces(struct nvenc_data *enc);
+bool cuda_free_surfaces(struct nvenc_data *enc);
 bool cuda_init_recon_surfaces(struct nvenc_data *enc);
-void cuda_free_recon_surfaces(struct nvenc_data *enc);
+bool cuda_free_recon_surfaces(struct nvenc_data *enc);
 bool cuda_map_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
 bool cuda_unmap_recon_surface(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface);
 
@@ -360,7 +360,7 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 
 #ifndef _WIN32
 /** CUDA OpenGL **/
-void cuda_opengl_free(struct nvenc_data *enc);
+bool cuda_opengl_free(struct nvenc_data *enc);
 bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key, uint64_t *next_key,
 			struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 #endif
