@@ -354,6 +354,25 @@ static bool init_session(struct nvenc_data *enc)
 	return true;
 }
 
+static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
+{
+	NVENCSTATUS status;
+	for (uint32_t retries = 0;; retries++) {
+		status = nv.nvEncEncodePicture(enc->session, params);
+		if (status != NV_ENC_ERR_ENCODER_BUSY)
+			return status;
+		if (retries >= 50)
+			return status;
+
+		os_sleep_ms(2);
+		pthread_mutex_lock(&enc->output_mutex);
+		const bool stopping = enc->output_failed || enc->output_stop;
+		pthread_mutex_unlock(&enc->output_mutex);
+		if (stopping)
+			return status;
+	}
+}
+
 static bool nvenc_initialize_encoder(struct nvenc_data *enc)
 {
 	NVENCSTATUS status = nv.nvEncInitializeEncoder(enc->session, &enc->params);
@@ -1962,7 +1981,7 @@ static void nvenc_destroy(void *data)
 	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
 			force_session_teardown = true;
@@ -2419,7 +2438,7 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 	if (!enc->eos_sent && enc->encode_started) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-		NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
 			return false;
@@ -2932,18 +2951,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 	params.qpDeltaMap = candidate_map;
 
-	NVENCSTATUS status;
-	uint32_t busy_retries = 0;
-	do {
-		status = nv.nvEncEncodePicture(enc->session, &params);
-		if (status != NV_ENC_ERR_ENCODER_BUSY)
-			break;
-		if (++busy_retries > 50) {
-			error("NVENC remained busy for 100 ms while submitting iterative frame %u.", frame->frame_idx);
-			break;
-		}
-		os_sleep_ms(2);
-	} while (true);
+	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
 	bfree(candidate_map);
 
 	const uint32_t candidate_index = frame->candidate_submitted;
@@ -3477,7 +3485,7 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 		uint32_t eos_attempts = 0;
 		const uint32_t max_eos_attempts = enc->buf_count ? enc->buf_count : 1;
 		do {
-			status = nv.nvEncEncodePicture(enc->session, &params);
+			status = nvenc_encode_picture_retry(enc, &params);
 			eos_attempts++;
 		} while (nvenc_iterative_eos_should_retry(status, NV_ENC_ERR_NEED_MORE_INPUT, eos_attempts,
 							  max_eos_attempts));
@@ -3715,23 +3723,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		}
 	}
 
-	NVENCSTATUS err;
-	uint32_t busy_retries = 0;
-	do {
-		err = nv.nvEncEncodePicture(enc->session, &params);
-		if (err != NV_ENC_ERR_ENCODER_BUSY)
-			break;
-		if (++busy_retries > 50) {
-			error("NVENC remained busy for 100 ms; aborting the submission.");
-			break;
-		}
-		os_sleep_ms(2);
-		pthread_mutex_lock(&enc->output_mutex);
-		const bool output_failed = enc->output_failed || enc->output_stop;
-		pthread_mutex_unlock(&enc->output_mutex);
-		if (output_failed)
-			return false;
-	} while (true);
+	NVENCSTATUS err = nvenc_encode_picture_retry(enc, &params);
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		if (enc->iterative_enabled)
