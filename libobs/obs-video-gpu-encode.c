@@ -91,6 +91,7 @@ static void *gpu_encode_thread(void *data)
 			bool received = false;
 			bool success = false;
 			bool texture_returned = false;
+			bool frame_submitted = false;
 			uint32_t skip = 0;
 
 			obs_encoder_t *encoder = encoders.array[i];
@@ -171,11 +172,13 @@ static void *gpu_encode_thread(void *data)
 				tex.tex[1] = tf.tex_uv;
 				tex.tex[2] = NULL;
 				success = encoder->info.encode_texture2(encoder->context.data, &tex, encoder->cur_pts,
-									lock_key, &next_key, &pkt, &received, &texture_returned);
+									lock_key, &next_key, &pkt, &received, &texture_returned,
+									&frame_submitted);
 			} else {
 				success = encoder->info.encode_texture(encoder->context.data, tf.handle,
 								       encoder->cur_pts, lock_key, &next_key, &pkt,
 								       &received, &texture_returned);
+				frame_submitted = success;
 			}
 			profile_end(gpu_encode_frame_name);
 
@@ -183,7 +186,7 @@ static void *gpu_encode_thread(void *data)
 			 * the CTS (composition time), FER (frame encode request), FERC
 			 * (frame encode request complete) and current PTS. PTS is used to
 			 * associate the frame timing data with the encode packet. */
-			if (tf.timestamp) {
+			if (tf.timestamp && frame_submitted) {
 				struct encoder_packet_time *ept = da_push_back_new(encoder->encoder_packet_times);
 				// Get the frame encode request complete timestamp
 				if (success) {
