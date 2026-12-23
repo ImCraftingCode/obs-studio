@@ -1569,7 +1569,6 @@ static void *nvenc_output_thread(void *data);
 static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 static bool nvenc_send_eos(struct nvenc_data *enc);
-static bool nvenc_wait_for_eos_event(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
 {
@@ -2453,9 +2452,10 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 		return true;
 
 	/*
-	 * EOS uses a completion event in asynchronous mode. Reserve a free ring
-	 * slot for that event; the EOS command itself does not consume a bitstream
-	 * buffer. This mirrors the SDK sample's EndEncode() ordering.
+	 * EOS has no output bitstream of its own. Ensure the next ring event is
+	 * not still associated with an outstanding picture, then attach it as in
+	 * NVIDIA's SDK EndEncode sample. Completion is established by draining
+	 * the events for all submitted pictures, not by waiting on an EOS event.
 	 */
 	if (!nvenc_wait_for_output_slot(enc))
 		return false;
@@ -2469,46 +2469,18 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 			error("NVENC asynchronous EOS has no free registered completion event.");
 			return false;
 		}
-		enc->eos_bitstream_index = index;
-		enc->eos_event_pending = true;
 		params.completionEvent = enc->bitstreams.array[index].completion_event;
 	}
 #endif
 
 	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
 	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
-#ifdef _WIN32
-		enc->eos_event_pending = false;
-#endif
 		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
 		return false;
 	}
 
 	enc->eos_sent = true;
 	nvenc_mark_sync_outputs_ready(enc);
-	return true;
-}
-
-static bool nvenc_wait_for_eos_event(struct nvenc_data *enc)
-{
-#ifdef _WIN32
-	if (enc->async_enabled && enc->eos_event_pending) {
-		if (enc->eos_bitstream_index >= enc->bitstreams.num)
-			return false;
-		HANDLE event = enc->bitstreams.array[enc->eos_bitstream_index].completion_event;
-		DWORD result = WaitForSingleObject(event, 20000);
-		if (result != WAIT_OBJECT_0) {
-			if (result == WAIT_TIMEOUT)
-				error("NVENC EOS completion event timed out after 20 seconds.");
-			else
-				error("Waiting for NVENC EOS completion event failed (Windows error %lu).", GetLastError());
-			return false;
-		}
-		enc->eos_event_pending = false;
-	}
-#else
-	UNUSED_PARAMETER(enc);
-#endif
 	return true;
 }
 
@@ -2566,13 +2538,6 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 		return false;
 
 	nvenc_take_packet(enc, packet, received_packet);
-	if (!*received_packet) {
-		pthread_mutex_lock(&enc->output_mutex);
-		const bool drained = enc->buffers_queued == 0 && enc->packets.num == 0;
-		pthread_mutex_unlock(&enc->output_mutex);
-		if (drained && !nvenc_wait_for_eos_event(enc))
-			return false;
-	}
 	return true;
 }
 
