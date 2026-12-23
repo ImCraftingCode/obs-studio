@@ -2902,12 +2902,10 @@ static void end_data_capture_work(obs_output_t *output, bool task_queue)
 
 	do_output_signal(output, "deactivate");
 
-	/* A destruction-queue task is not a joinable pthread. Publish that fact
-	 * before clearing active: can_begin_data_capture() must never observe
-	 * active=false while this marker still tells it to pthread_join an
-	 * uninitialized end_data_capture_thread handle. Keep the event as the
-	 * completion boundary. The real pthread retains signal-before-clear
-	 * ordering so a destroyer can still join its actual worker. */
+	/* Keep capture unavailable until both stop-state markers have been
+	 * published. The detached pthread owns an output reference through its
+	 * final access, so destruction needs no join; the event remains the
+	 * externally visible stop-completion boundary. */
 	if (task_queue) {
 		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
 		os_event_signal(output->stopping_event);
