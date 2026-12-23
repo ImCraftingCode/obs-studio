@@ -3932,8 +3932,8 @@ restart_flush:
 	}
 
 	/* Applying a result can submit another candidate and reopen the EOS drain. */
-	if (!enc->eos_sent || enc->iterative_ready_outputs || enc->iterative_lookahead_ready_count ||
-	    enc->iterative_deferred_count || enc->iterative_frames.num)
+	if (enc->iterative_ready_outputs || enc->iterative_lookahead_ready_count ||
+	    (enc->encode_started && !enc->eos_sent))
 		goto restart_flush;
 
 	/* Deliver all already-ready output before reporting a terminal EOS failure. */
