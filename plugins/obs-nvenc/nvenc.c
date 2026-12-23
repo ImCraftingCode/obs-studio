@@ -2646,7 +2646,6 @@ static void *nvenc_submission_thread(void *data)
 					pthread_cond_broadcast(&enc->output_cond);
 					pthread_mutex_unlock(&enc->output_mutex);
 					error("NVENC asynchronous EOS has no free registered completion event.");
-					obs_encoder_signal_failure(enc->encoder);
 					break;
 				}
 				params.completionEvent = enc->bitstreams.array[output_index].completion_event;
@@ -2670,7 +2669,6 @@ static void *nvenc_submission_thread(void *data)
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
-				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
 
@@ -2680,7 +2678,6 @@ static void *nvenc_submission_thread(void *data)
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 				error("NVENC remained busy while submitting EOS after 100 worker retries.");
-				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
 			if (queued_before > 0) {
