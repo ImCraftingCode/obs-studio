@@ -3661,7 +3661,10 @@ static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_s
 		return false;
 
 	if (!surface->mapped_res) {
+		pthread_mutex_lock(&enc->output_mutex);
 		surface->iterative_busy = false;
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
 		return true;
 	}
 
@@ -3672,7 +3675,10 @@ static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_s
 	}
 
 	surface->mapped_res = NULL;
+	pthread_mutex_lock(&enc->output_mutex);
 	surface->iterative_busy = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
 	return true;
 }
 
