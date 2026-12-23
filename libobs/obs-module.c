@@ -1222,11 +1222,18 @@ void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size)
 	CHECK_REQUIRED_VAL_(info, create, obs_register_encoder);
 	CHECK_REQUIRED_VAL_(info, destroy, obs_register_encoder);
 
-	if ((info->caps & OBS_ENCODER_CAP_PASS_TEXTURE) != 0)
-		CHECK_REQUIRED_VAL_EITHER(struct obs_encoder_info, info, encode_texture, encode_texture2,
-					  obs_register_encoder);
-	else
+	if ((info->caps & OBS_ENCODER_CAP_PASS_TEXTURE) != 0) {
+		if (!HAS_VAL(struct obs_encoder_info, info, encode_texture) &&
+		    !HAS_VAL(struct obs_encoder_info, info, encode_texture2) &&
+		    !HAS_VAL(struct obs_encoder_info, info, encode_texture3)) {
+			encoder_warn("Neither 'encode_texture', 'encode_texture2', nor 'encode_texture3' found for '%s'. "
+				     "obs_register_encoder failed.",
+				     info->id);
+			goto error;
+		}
+	} else {
 		CHECK_REQUIRED_VAL_(info, encode, obs_register_encoder);
+	}
 
 	if (info->type == OBS_ENCODER_AUDIO)
 		CHECK_REQUIRED_VAL_(info, get_frame_size, obs_register_encoder);
