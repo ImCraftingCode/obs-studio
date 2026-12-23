@@ -279,8 +279,14 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	if (!nvenc_wait_for_output_slot(enc))
-		return false;
+	if (!nvenc_output_slot_available(enc)) {
+		/* The output ring is genuinely full. Do not stall the shared OBS
+		 * GPU encoder thread; return the untouched shared texture and skip
+		 * this frame. The next frame can use the newly freed ring slot. */
+		*next_key = lock_key;
+		*texture_returned = true;
+		return true;
+	}
 
 	bs = &enc->bitstreams.array[enc->next_bitstream];
 	nvtex = &enc->textures.array[enc->next_bitstream];
@@ -297,12 +303,17 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* copy to output tex                   */
 
 	/*
-	 * The graphics thread releases the keyed mutex before queueing this
-	 * frame, but GPU completion may lag CPU scheduling. Allow a bounded
-	 * wait for the hand-off instead of retiring the texture on transient
-	 * contention; a lost key still cannot block this worker indefinitely.
+	 * The producer has already released this key before queueing. Never
+	 * wait on the shared OBS GPU encoder thread for a delayed hand-off.
+	 * A timeout is transient: leave the key unchanged and retry with a
+	 * later frame rather than stopping the encoder.
 	 */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 1000);
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
+	if (hr == WAIT_TIMEOUT) {
+		*next_key = lock_key;
+		*texture_returned = true;
+		return true;
+	}
 	if (hr != S_OK) {
 		if (hr == WAIT_ABANDONED) {
 			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");

@@ -595,8 +595,8 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 			return false;
 		}
 	} else {
-		if (!nvenc_wait_for_output_slot(enc))
-			return false;
+		if (!nvenc_output_slot_available(enc))
+			return true; /* Drop this frame rather than stall the shared GPU encode thread. */
 		bs = &enc->bitstreams.array[enc->next_bitstream];
 		surf = &enc->surfaces.array[enc->next_bitstream];
 	}

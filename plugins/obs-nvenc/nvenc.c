@@ -2310,6 +2310,18 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 	return true;
 }
 
+bool nvenc_output_slot_available(struct nvenc_data *enc)
+{
+	if (!enc || enc->iterative_enabled)
+		return enc != NULL;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	const bool available = enc->buffers_queued < (int)enc->buf_count &&
+			       !enc->output_failed && !enc->output_stop;
+	pthread_mutex_unlock(&enc->output_mutex);
+	return available;
+}
+
 bool nvenc_wait_for_output_slot(struct nvenc_data *enc)
 {
 	if (!enc || enc->iterative_enabled)
