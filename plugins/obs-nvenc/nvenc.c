@@ -3266,9 +3266,10 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bitstream->ptr;
-		/* A not-yet-ready iterative output must not block OBS's shared GPU
-		 * encoder worker. Its ring ownership remains intact for the next poll. */
-		lock.doNotWait = true;
+		/* Active encode callbacks must never wait for output. During the
+		 * synchronous stop/flush path, however, draining the accepted stream
+		 * is mandatory and no new capture work is being submitted. */
+		lock.doNotWait = !enc->iterative_flushing;
 		NVENCSTATUS lock_status = nv.nvEncLockBitstream(enc->session, &lock);
 		if (lock_status == NV_ENC_ERR_LOCK_BUSY)
 			return true;
@@ -3422,7 +3423,7 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		}
 
 		size_t recon_index = SIZE_MAX;
-				if (!nvenc_iterative_recon_index(enc->codec == CODEC_AV1, frame->candidate_recon_index,
+		if (!nvenc_iterative_recon_index(enc->codec == CODEC_AV1, frame->candidate_recon_index,
 					       frame->candidate_submitted, candidate_index, output_index, &recon_index) ||
 		    recon_index >= enc->recon_surfaces.num) {
 			bfree(output.data);
