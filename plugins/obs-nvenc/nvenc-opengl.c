@@ -41,8 +41,7 @@ bool cuda_opengl_free(struct nvenc_data *enc)
 	}
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
-	if (success)
-		da_free(enc->input_textures);
+	/* The common encoder destructor owns input_textures storage. */
 	return success;
 }
 

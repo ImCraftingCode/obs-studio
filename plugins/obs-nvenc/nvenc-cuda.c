@@ -118,8 +118,13 @@ bool cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (!enc)
 		return false;
-	if (!enc->cu_ctx)
-		return enc->host_registrations.num == 0;
+	if (!enc->cu_ctx) {
+		if (enc->host_registrations.num)
+			return false;
+		da_free(enc->host_registrations);
+		enc->host_registration_limit = 0;
+		return true;
+	}
 	if (enc->host_registrations.num) {
 		if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
 				      "cuCtxPushCurrent(host registrations)"))
@@ -485,9 +490,11 @@ bool cuda_free_recon_surfaces(struct nvenc_data *enc)
 		return false;
 	if (!enc->recon_surfaces.num)
 		return true;
-	const bool can_free_device_memory =
+
+	const bool context_pushed =
 		enc->cu_ctx && cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent");
-	bool success = can_free_device_memory;
+	bool success = !enc->cu_ctx || context_pushed;
+
 	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
 		struct nv_cuda_recon_surface *surface = &enc->recon_surfaces.array[i];
 		if (enc->session) {
@@ -513,8 +520,9 @@ bool cuda_free_recon_surfaces(struct nvenc_data *enc)
 			surface->mapped_res = NULL;
 			surface->res = NULL;
 		}
+
 		if (surface->ptr) {
-			if (!can_free_device_memory) {
+			if (!context_pushed) {
 				success = false;
 				continue;
 			}
@@ -524,7 +532,7 @@ bool cuda_free_recon_surfaces(struct nvenc_data *enc)
 				surface->ptr = 0;
 		}
 	}
-	if (can_free_device_memory &&
+	if (context_pushed &&
 	    !cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
 	return success;
@@ -564,7 +572,15 @@ bool cuda_free_surfaces(struct nvenc_data *enc)
 		return false;
 	if (!enc->surfaces.num)
 		return true;
-	if (!enc->cu_ctx || !cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+	if (!enc->cu_ctx) {
+		for (size_t i = 0; i < enc->surfaces.num; i++) {
+			const struct nv_cuda_surface *surface = &enc->surfaces.array[i];
+			if (surface->stream || surface->tex || surface->res || surface->mapped_res)
+				return false;
+		}
+		return true;
+	}
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
 		return false;
 	bool success = true;
 	for (size_t i = 0; i < enc->surfaces.num; i++)
