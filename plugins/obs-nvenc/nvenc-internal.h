@@ -128,6 +128,7 @@ struct nvenc_data {
 	bool uhq_tuning;
 	bool iterative_enabled;
 	bool iterative_reconfigure_pending;
+	bool iterative_flushing;
 	uint32_t iterative_frame_idx;
 	uint32_t iterative_max_iterations;
 	bool eos_sent;

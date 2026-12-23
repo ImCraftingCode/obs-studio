@@ -3097,7 +3097,8 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 
 	/* Keep active callbacks nonblocking: a busy candidate retains its mapped
 	 * input, but gives back temporary output, reconstruction and state slots. */
-	NVENCSTATUS status = nvenc_encode_picture_once(enc, &params);
+	NVENCSTATUS status = enc->iterative_flushing ? nvenc_encode_picture_retry(enc, &params)
+						 : nvenc_encode_picture_once(enc, &params);
 	if (status == NV_ENC_ERR_ENCODER_BUSY) {
 		if (!cuda_unmap_recon_surface(enc, recon)) {
 			error("Failed to release reconstruction surface after deferred iterative submission.");
@@ -3628,6 +3629,9 @@ static bool nvenc_iterative_surfaces_released(const struct nvenc_data *enc)
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet)
 {
+	/* Flush runs on the encoder's drain path, not OBS's shared GPU worker.
+	 * It may use the bounded retry path to finish work after input stops. */
+	enc->iterative_flushing = true;
 	*received_packet = false;
 
 	if (enc->packets.num) {
@@ -3773,10 +3777,8 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		return false;
 	}
 
-	/* Poll completed outputs and retry pending candidates without blocking
-	 * the shared OBS GPU encoder worker. */
-	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
-		return false;
+	/* Retry a previously deferred candidate once, then poll output without
+	 * blocking the shared OBS GPU encoder worker. */
 	if (!nvenc_iterative_submit_pending_candidates(enc))
 		return false;
 	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
@@ -3963,7 +3965,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * nvenc_output_thread owns all completion waits and bitstream locks.
 	 * This common entry point is shared by the D3D11, CUDA and OpenGL paths.
 	 */
-	NVENCSTATUS err = nvenc_encode_picture_once(enc, &params);
+	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
+				 ? nvenc_encode_picture_retry(enc, &params)
+				 : nvenc_encode_picture_once(enc, &params);
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY && enc->iterative_enabled) {
 		if (!nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
