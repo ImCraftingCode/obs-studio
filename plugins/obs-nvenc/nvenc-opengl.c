@@ -170,7 +170,7 @@ unmap:
 
 bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key,
 			  uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
-			  bool *texture_returned)
+			  bool *texture_returned, bool *frame_submitted)
 {
 	struct nvenc_data *enc = data;
 	struct nv_cuda_surface *surf;
@@ -179,7 +179,10 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	size_t input_surface_index = 0;
 
 	*texture_returned = false;
+	*frame_submitted = false;
+	nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callbacks);
 	if (!tex || !tex->tex[0]) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("Encode failed: bad texture handle");
 		*next_key = lock_key;
 		return false;
@@ -187,6 +190,7 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
 		*next_key = lock_key;
 		*texture_returned = true;
+		nvenc_poll_packet(enc, packet, received_packet);
 		return true;
 	}
 	surf = &enc->surfaces.array[input_surface_index];
@@ -200,10 +204,15 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	CU_FAILED(cu->cuCtxPopCurrent(NULL))
 
 	if (!success) {
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		nvenc_release_input_slot(enc, input_surface_index);
 		return false;
 	}
 
 	*texture_returned = true;
-	return nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	*frame_submitted = queued;
+	if (!queued)
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+	return queued;
 }
