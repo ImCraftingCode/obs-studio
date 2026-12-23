@@ -136,6 +136,7 @@ struct nvenc_data {
 	bool output_thread_started;
 	bool output_stop;
 	bool output_failed;
+	bool output_processing;
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
 	pthread_cond_t output_cond;

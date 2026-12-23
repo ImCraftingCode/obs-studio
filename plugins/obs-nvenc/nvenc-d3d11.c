@@ -268,15 +268,15 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 	*texture_returned = false;
 
-	if (!nvenc_wait_for_output_slot(enc)) {
-		*next_key = lock_key;
-		*texture_returned = true;
-		return false;
-	}
-
 	if (texture->handle == GS_INVALID_HANDLE) {
 		error("Encode failed: bad texture handle");
 		*next_key = lock_key;
+		return false;
+	}
+
+	if (!nvenc_wait_for_output_slot(enc)) {
+		*next_key = lock_key;
+		*texture_returned = true;
 		return false;
 	}
 
