@@ -1242,6 +1242,7 @@ struct obs_output {
 	volatile bool data_active;
 	volatile bool draining; /* final encoder drain in progress; still deliver packets */
 	volatile bool end_data_capture_thread_active;
+	bool end_data_capture_thread_joinable;
 	int64_t video_offsets[MAX_OUTPUT_VIDEO_ENCODERS];
 	int64_t audio_offsets[MAX_OUTPUT_AUDIO_ENCODERS];
 	int64_t highest_audio_ts;
