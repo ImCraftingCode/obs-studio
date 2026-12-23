@@ -352,10 +352,9 @@ static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_it
 	const bool discarded_audio = item->packet_ref_owned && !item->packet_muxed &&
 		item->packet.type == OBS_ENCODER_AUDIO;
 	const size_t audio_bytes = item->packet.size;
-	if (item->packet_ref_owned) {
-		obs_encoder_packet_release(&item->packet);
-		item->packet_ref_owned = false;
-	}
+
+	/* Queue completion reads packet type and size; do it before releasing the
+	 * encoder packet reference, which may invalidate those fields. */
 	if (discarded_audio) {
 		pthread_mutex_lock(&out->record_queue_mutex);
 		out->audio_packets_discarded++;
@@ -363,6 +362,11 @@ static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_it
 		pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 	mp4_record_queue_complete(out, item);
+
+	if (item->packet_ref_owned) {
+		obs_encoder_packet_release(&item->packet);
+		item->packet_ref_owned = false;
+	}
 }
 
 static void mp4_record_schedule_shutdown(struct mp4_output *out, int code)

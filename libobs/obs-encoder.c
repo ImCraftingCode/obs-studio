@@ -226,8 +226,7 @@ static inline void get_video_info(struct obs_encoder *encoder, struct video_scal
 	}
 }
 
-static inline bool gpu_encode_available(const struct obs_encoder *encoder)
-{static uint64_t audio_buffered_samples(const struct obs_encoder *encoder)
+static uint64_t audio_buffered_samples(const struct obs_encoder *encoder)
 {
 	if (!encoder || !encoder->blocksize || !encoder->planes)
 		return 0;
