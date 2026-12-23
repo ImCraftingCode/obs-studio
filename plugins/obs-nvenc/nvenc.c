@@ -4693,10 +4693,14 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	/* Retry a previously deferred candidate once, then poll output without
 	 * blocking the shared OBS GPU encoder worker. */
-	if (!nvenc_iterative_submit_pending_candidates(enc))
+	if (!nvenc_iterative_submit_pending_candidates(enc)) {
+		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative pending-candidate failure");
 		return false;
-	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+	}
+	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc)) {
+		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative ready-output drain failure");
 		return false;
+	}
 
 	struct nvenc_iterative_frame *queued = bzalloc(sizeof(*queued));
 	if (!queued) {
