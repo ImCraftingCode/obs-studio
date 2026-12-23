@@ -1612,6 +1612,7 @@ static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nve
 					      struct nvenc_packet *output, uint32_t candidate_index,
 					      size_t recon_index, bool skipped_output);
 static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc);
+static bool nvenc_iterative_worker_progress(struct nvenc_data *enc);
 static bool nvenc_iterative_wait_for_measurements(struct nvenc_data *enc);
 static struct nvenc_iterative_frame *nvenc_iterative_find_frame(struct nvenc_data *enc, uint32_t frame_idx);
 static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
@@ -2677,6 +2678,23 @@ static bool nvenc_unmap_input_surface(struct nvenc_data *enc, size_t input_surfa
 	return true;
 }
 
+static void nvenc_submission_release_staging(struct nvenc_data *enc, struct nvenc_input_request *request)
+{
+	if (!enc || !request || request->staging_surface_index == SIZE_MAX)
+		return;
+
+	const size_t staging_index = request->staging_surface_index;
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->submit_queue.num &&
+	    enc->submit_queue.array[0].input_surface_index == request->input_surface_index &&
+	    enc->submit_queue.array[0].staging_surface_index == staging_index)
+		enc->submit_queue.array[0].staging_surface_index = SIZE_MAX;
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	request->staging_surface_index = SIZE_MAX;
+	nvenc_release_staging_slot(enc, staging_index);
+}
+
 static void *nvenc_submission_thread(void *data)
 {
 	struct nvenc_data *enc = data;
@@ -2685,35 +2703,92 @@ static void *nvenc_submission_thread(void *data)
 
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
-		while (((!enc->submit_queue.num && !enc->submit_eos_requested) ||
-			(enc->submit_queue.num && enc->buffers_queued >= (int)enc->buf_count) ||
-			(!enc->submit_queue.num && enc->submit_eos_requested && enc->async_enabled &&
-			 enc->buffers_queued >= (int)enc->buf_count)) &&
-		       !enc->submit_stop && !enc->output_failed)
-			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+		bool iterative_progress = false;
+		bool send_eos = false;
+		struct nvenc_input_request request = {0};
+		size_t output_index = 0;
+
+		for (;;) {
+			if (enc->submit_stop || enc->output_failed)
+				break;
+
+			if (enc->iterative_enabled) {
+				/* Flush owns the iterative state machine after it has waited
+				 * for queued requests and this worker's active request to finish. */
+				if (enc->iterative_flushing) {
+					pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+					continue;
+				}
+
+				if (enc->submit_queue.num) {
+					request = enc->submit_queue.array[0];
+					output_index = enc->next_bitstream;
+					enc->submit_processing = true;
+					enc->iterative_progress_requested = false;
+					break;
+				}
+
+				if (enc->iterative_progress_requested || enc->iterative_ready_outputs) {
+					iterative_progress = true;
+					enc->iterative_progress_requested = false;
+					enc->submit_processing = true;
+					break;
+				}
+
+				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				continue;
+			}
+
+			while (((!enc->submit_queue.num && !enc->submit_eos_requested) ||
+				(enc->submit_queue.num && enc->buffers_queued >= (int)enc->buf_count) ||
+				(!enc->submit_queue.num && enc->submit_eos_requested && enc->async_enabled &&
+				 enc->buffers_queued >= (int)enc->buf_count)) &&
+			       !enc->submit_stop && !enc->output_failed)
+				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+
+			if (enc->submit_stop || enc->output_failed)
+				break;
+
+			send_eos = !enc->submit_queue.num && enc->submit_eos_requested;
+			output_index = enc->next_bitstream;
+			enc->submit_processing = true;
+			if (!send_eos)
+				request = enc->submit_queue.array[0];
+			break;
+		}
 
 		if (enc->output_failed || enc->submit_stop) {
 			pthread_mutex_unlock(&enc->output_mutex);
 			break;
 		}
+		pthread_mutex_unlock(&enc->output_mutex);
 
-		const bool send_eos = !enc->submit_queue.num && enc->submit_eos_requested;
-		const size_t output_index = enc->next_bitstream;
-		enc->submit_processing = true;
+		if (iterative_progress) {
+			const uint32_t ready_before = enc->iterative_ready_outputs;
+			const bool success = nvenc_iterative_worker_progress(enc);
+			const bool output_still_pending = enc->iterative_ready_outputs != 0 &&
+						  enc->iterative_ready_outputs == ready_before;
 
-		if (send_eos && !enc->encode_started) {
-			enc->eos_sent = true;
-			enc->submit_eos_requested = false;
+			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
+			if (!success)
+				enc->output_failed = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
+
+			if (!success) {
+				error("Iterative NVENC worker failed while advancing completed output or measurements.");
+				obs_encoder_signal_failure(enc->encoder);
+				break;
+			}
+
+			/* Iterative mode disables NVENC asynchronous completion events.
+			 * A LOCK_BUSY result therefore needs a small worker-side poll interval;
+			 * this never sleeps the OBS video or UI thread. */
+			if (output_still_pending)
+				os_sleep_ms(1);
 			continue;
 		}
-
-		struct nvenc_input_request request = {0};
-		if (!send_eos)
-			request = enc->submit_queue.array[0];
-		pthread_mutex_unlock(&enc->output_mutex);
 
 		if (send_eos) {
 			NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
@@ -2770,24 +2845,69 @@ static void *nvenc_submission_thread(void *data)
 			} else {
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
-				/* No completion is outstanding; brief worker backoff avoids a CPU spin. */
 				os_sleep_ms(1);
 			}
 			continue;
 		}
 
-		/* Finish deferred CUDA/GL work on the submission worker, not the OBS
-		 * GPU encode thread that owns the shared graphics pipeline. */
-		bool success = cuda_wait_for_surface(enc, request.input_surface_index);
-		if (success)
-			success = nvenc_map_input_surface(enc, request.input_surface_index);
-		bool submitted = false;
+		bool success = true;
+		bool staging_ready = false;
+		if (request.staging_surface_index != SIZE_MAX) {
+			success = cuda_copy_staged_frame(enc, request.input_surface_index,
+						 request.staging_surface_index);
+			if (success)
+				success = cuda_wait_for_staging(enc, request.staging_surface_index);
+			staging_ready = success;
+		}
+
 		struct encoder_packet request_packet = {0};
 		request_packet.timebase_num = request.timebase_num;
 		request_packet.timebase_den = request.timebase_den;
 		bool received_packet = false;
 
-		if (success) {
+		if (success && !enc->iterative_enabled && staging_ready) {
+			/* The CUDA copy is complete. Release the short-lived pinned staging
+			 * slot before NVENC mapping/submit; the GPU input surface has its own
+			 * ownership until encoder completion. */
+			nvenc_submission_release_staging(enc, &request);
+			staging_ready = false;
+		}
+
+		if (success)
+			success = cuda_wait_for_surface(enc, request.input_surface_index);
+		if (success)
+			success = nvenc_map_input_surface(enc, request.input_surface_index);
+
+		bool submitted = false;
+		if (success && enc->iterative_enabled) {
+			if (!staging_ready || request.staging_surface_index == SIZE_MAX) {
+				error("Iterative NVENC input request lost its retained source staging buffer.");
+				success = false;
+			} else {
+				struct nvenc_staging_surface *staging =
+					&enc->staging_surfaces.array[request.staging_surface_index];
+				struct encoder_frame staged_frame = {0};
+				staged_frame.pts = request.pts;
+				for (uint32_t plane = 0; plane < staging->plane_count; plane++) {
+					if (staging->plane_pitch[plane] > UINT32_MAX) {
+						success = false;
+						break;
+					}
+					staged_frame.data[plane] = staging->host_buffer + staging->plane_offset[plane];
+					staged_frame.linesize[plane] = (uint32_t)staging->plane_pitch[plane];
+				}
+				if (success)
+					success = nvenc_encode_iterative(enc, &staged_frame,
+									&enc->surfaces.array[request.input_surface_index],
+									&request_packet, &received_packet);
+			}
+			/* nvenc_encode_iterative has copied the retained source luma before
+			 * returning, so the pinned staging slot can now be reused. */
+			if (staging_ready) {
+				nvenc_submission_release_staging(enc, &request);
+				staging_ready = false;
+			}
+		} else if (success) {
 			void *mapped = NULL;
 #ifdef _WIN32
 			if (!enc->non_texture)
@@ -2802,11 +2922,8 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		if (!success) {
-			nvenc_unmap_input_surface(enc, request.input_surface_index);
-			/* The request remains at the head of submit_queue until shutdown
-			 * joins this worker. Let nvenc_stop_submission_thread() release
-			 * every queued slot exactly once; freeing this one here would let a
-			 * concurrent callback reacquire it before queue cleanup. */
+			if (!enc->iterative_enabled)
+				nvenc_unmap_input_surface(enc, request.input_surface_index);
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
 			enc->output_failed = true;
@@ -2817,7 +2934,7 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		pthread_mutex_lock(&enc->output_mutex);
-		if (submitted) {
+		if (submitted || enc->iterative_enabled) {
 			busy_retries = 0;
 			da_erase(enc->submit_queue, 0);
 			enc->submit_processing = false;
