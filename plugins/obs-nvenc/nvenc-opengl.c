@@ -180,7 +180,6 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 
 	*texture_returned = false;
 	*frame_submitted = false;
-	nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callbacks);
 	if (!tex || !tex->tex[0]) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("Encode failed: bad texture handle");
