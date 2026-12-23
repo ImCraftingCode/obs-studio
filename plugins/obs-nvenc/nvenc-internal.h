@@ -145,6 +145,31 @@ struct nvenc_staging_surface {
 	bool busy; /* Protected by output_mutex. */
 };
 
+struct nvenc_pipeline_stats {
+	uint64_t texture_callbacks;
+	uint64_t texture_callback_failures;
+	uint64_t input_slots_unavailable;
+	uint64_t keyed_mutex_acquires;
+	uint64_t keyed_mutex_timeouts;
+	uint64_t keyed_mutex_failures;
+	uint64_t requests_queued;
+	uint64_t submissions_accepted;
+	uint64_t submissions_need_more_input;
+	uint64_t submissions_busy;
+	uint64_t submission_errors;
+	uint64_t input_pipeline_errors;
+	uint64_t completion_event_waits;
+	uint64_t completion_events_signalled;
+	uint64_t completion_timeouts;
+	uint64_t completion_errors;
+	uint64_t bitstream_locks;
+	uint64_t empty_outputs;
+	uint64_t packets_produced;
+	uint64_t bytes_produced;
+	uint64_t packets_delivered;
+	uint64_t bytes_delivered;
+};
+
 struct nvenc_data {
 	obs_encoder_t *encoder;
 	enum codec_type codec;
@@ -201,6 +226,7 @@ struct nvenc_data {
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
 	pthread_cond_t output_cond;
+	struct nvenc_pipeline_stats pipeline_stats; /* Protected by output_mutex. */
 	pthread_t output_thread;
 #ifdef _WIN32
 	HANDLE output_stop_event;
@@ -327,6 +353,8 @@ struct nv_texture {
 /* ------------------------------------------------------------------------- */
 /* Shared functions                                                          */
 
+void nvenc_stat_increment(struct nvenc_data *enc, uint64_t *counter);
+
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
 		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
@@ -357,7 +385,7 @@ bool d3d11_init_textures(struct nvenc_data *enc);
 bool d3d11_free_textures(struct nvenc_data *enc);
 
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
+		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned, bool *frame_submitted);
 #endif
 
 /** CUDA **/
@@ -380,7 +408,7 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 /** CUDA OpenGL **/
 bool cuda_opengl_free(struct nvenc_data *enc);
 bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
+			struct encoder_packet *packet, bool *received_packet, bool *texture_returned, bool *frame_submitted);
 #endif
 
 /* ------------------------------------------------------------------------- */
