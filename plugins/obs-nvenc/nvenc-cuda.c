@@ -307,7 +307,7 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	 * The video callback drops frames when these short-lived copy slots are
 	 * occupied; retained iterative frames continue to own their CUDA surfaces. */
 	if (success && enc->non_texture) {
-		enc->staging_surface_count = min(enc->input_surface_count, 3U);
+		enc->staging_surface_count = enc->input_surface_count < 3U ? enc->input_surface_count : 3U;
 		da_reserve(enc->staging_surfaces, enc->staging_surface_count);
 		for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
 			struct nvenc_staging_surface staging = {0};
@@ -754,13 +754,20 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 	size_t input_surface_index = SIZE_MAX;
 	size_t staging_surface_index = SIZE_MAX;
 
+	if (!enc || !frame || !packet || !received_packet)
+		return false;
+	*received_packet = false;
+
 	/* This callback runs on the video-IO producer. It may copy the transient
 	 * source frame into a bounded pinned slot, but it must not perform CUDA
 	 * transfers, map NVENC resources, or wait for GPU progress. */
-	if (!nvenc_acquire_input_slot(enc, &input_surface_index))
+	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
+		nvenc_take_packet(enc, packet, received_packet);
 		return true;
+	}
 	if (!nvenc_acquire_staging_slot(enc, &staging_surface_index)) {
 		nvenc_release_input_slot(enc, input_surface_index);
+		nvenc_take_packet(enc, packet, received_packet);
 		return true;
 	}
 
