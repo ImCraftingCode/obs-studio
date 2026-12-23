@@ -2703,7 +2703,10 @@ static void *nvenc_submission_thread(void *data)
 
 		if (!success) {
 			nvenc_unmap_input_surface(enc, request.input_surface_index);
-			nvenc_release_input_slot(enc, request.input_surface_index);
+			/* The request remains at the head of submit_queue until shutdown
+			 * joins this worker. Let nvenc_stop_submission_thread() release
+			 * every queued slot exactly once; freeing this one here would let a
+			 * concurrent callback reacquire it before queue cleanup. */
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
 			enc->output_failed = true;
