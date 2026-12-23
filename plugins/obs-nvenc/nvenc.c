@@ -2252,24 +2252,14 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bs->ptr;
-		lock.doNotWait = enc->async_enabled && enc->non_texture;
+		/*
+		 * The completion event has already signalled for this output buffer.
+		 * Let NVENC perform its normal lock wait on this dedicated worker,
+		 * rather than polling LOCK_BUSY and imposing an arbitrary 100 ms limit.
+		 */
+		lock.doNotWait = false;
 
-		NVENCSTATUS lock_status;
-		uint32_t lock_busy_retries = 0;
-		do {
-			lock_status = nv.nvEncLockBitstream(s, &lock);
-			if (lock_status != NV_ENC_ERR_LOCK_BUSY || !enc->async_enabled || !enc->non_texture)
-				break;
-			if (++lock_busy_retries > 50)
-				break;
-			pthread_mutex_lock(&enc->output_mutex);
-			const bool stopping = enc->output_stop || enc->output_failed;
-			pthread_mutex_unlock(&enc->output_mutex);
-			if (stopping)
-				break;
-			os_sleep_ms(2);
-		} while (true);
-
+		NVENCSTATUS lock_status = nv.nvEncLockBitstream(s, &lock);
 		if (NV_FAILED(lock_status))
 			return false;
 
