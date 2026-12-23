@@ -2012,10 +2012,6 @@ static void nvenc_destroy(void *data)
 			force_session_teardown = true;
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
-		if (!force_session_teardown && !nvenc_wait_for_eos_event(enc)) {
-			force_session_teardown = true;
-			error("NVENC EOS completion was not signalled before encoder destruction.");
-		}
 	}
 
 	/* Join the completion worker before releasing NVENC-owned resources. */
