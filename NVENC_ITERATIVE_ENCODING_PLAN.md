@@ -72,6 +72,11 @@
 
 - [x] Establish PR, branch, base and local-environment boundaries.
 - [x] Keep the render/video thread non-blocking on the shared GPU-encoder queue; account for every frame dropped when the queue mutex is contended.
+- [x] Move normal and iterative NVENC picture submission onto the dedicated submission worker; backend callbacks only reserve bounded input/staging slots, copy the transient CPU frame into pinned staging memory, enqueue the request and poll already-ready packets.
+- [x] Keep CUDA staged copies, NVENC input mapping, iterative candidate/state-machine progression, and driver-busy retries on the submission worker. Keep bitstream completion/locking and packet publication on the completion worker for non-iterative encoding; iterative reconstruction readback and PSNR measurement run on the measurement worker.
+- [x] Bound pinned staging memory to 64 MiB total, at most three slots and no more than the NVENC input ring; a single frame larger than the budget gets one irreducible slot. Reserve the submission queue before capture so callback enqueue does not grow its backing array.
+- [x] Synchronise iterative input-surface reservation/release with the same output mutex, validate staged source row spans and reject odd-width 4:2:0 layouts.
+- [x] Retain partially initialized CUDA staging resources when cleanup fails, retry cleanup after NVENC session destruction on Windows soft-encoder and non-Windows paths, and defer OpenGL source unregister until destination/staging resources are released.
 - [x] Defer the output drain to OBS's destruction worker if end-data-capture thread creation fails; keep synchronous draining only as the last resort when the worker hand-off cannot be established.
 - [x] Inspect OBS encoder registration, flush/stop callback ordering and shutdown paths.
 - [x] Correct iterative destruction-drain packet ownership.
@@ -90,6 +95,8 @@
 - [x] Add visible top-level section navigation, responsive selectors at narrower widths, a shared contextual inspector and safe value summaries.
 - [x] Increase the first-run Settings dialog size based on available screen dimensions and persist the user's selected width/height in the OBS user config.
 - [ ] Review and improve section-specific and focused-control help text where existing OBS tooltips/What's This content is incomplete; generic fallback copy is intentionally used where no source description exists.
+- [ ] Add a recording-specific three-pane workspace to Advanced Recording FFmpeg mode. The specialised nested workspace currently covers Standard recording mode only.
+- [ ] Continue the broader disabled-state reason review across other encoder property views (AMD AMF, Intel QSV, software and other available backends) without introducing false hardware restrictions.
 - [x] Add the first responsive workspace prototype for Advanced > Recording > Standard: resizable section navigation, independently scrollable centre content, section-aware context inspector, compact section selector at narrow widths, and responsive inspector collapse. Existing control widgets are moved rather than recreated; the dialog action area remains in its existing fixed position.
 - [x] Keep shared section navigation available in Simple Output and Advanced Streaming/Audio/Replay Buffer. The outer Settings workspace rebuilds its section rail from the visible top-level groups after page, tab and stacked-page changes; inactive tab content is excluded.
 - [ ] Add a recording-specific three-pane workspace to Advanced Recording FFmpeg mode. The specialised nested workspace currently covers Standard recording mode only.
@@ -103,6 +110,8 @@
 
 - Source was inspected through GitHub file/commit APIs; no local checkout/build environment was available.
 - The render-path lock removal and asynchronous end-data-capture fallback were re-read from the committed branch after editing. These are source inspections only; no local compile or test was run.
+- The latest asynchronous staging/submission follow-up was re-read from the branch: input requests are bounded by the input-surface ring; pinned host staging is byte-budgeted; the video callback does not wait for CUDA copies or NVENC submission; CUDA transfer completion is waited on only by the dedicated submission worker; iterative measurements remain on their own worker. This is source inspection only, not a compile or runtime result.
+- The teardown follow-up was re-read for partial staging initialisation, post-session CUDA cleanup retry, Windows soft-encoder cleanup and OpenGL unregister ordering. This is source inspection only.
 - The deferred task completion ordering was re-read after a follow-up race correction: task-queue drains clear `end_data_capture_thread_active` before signalling `stopping_event`, while the joinable pthread path preserves signal-before-clear ordering. Source-level invariant checks confirmed this ordering and the render-path try-lock/skip-counter changes; no local compile or test was run.
 - SDK 13.1 Programming Guide sections 8.18, 8.19 and 8.22, the SDK 13.1 Read Me's AppEncQual description, and the vendored `nvEncodeAPI.h` have been checked for state-buffer limits, PTD frame association, AV1 non-displayable/overlay behavior, external lookahead, temporal filtering, UHQ and rate-control semantics.
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
