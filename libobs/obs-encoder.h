@@ -346,13 +346,19 @@ struct obs_encoder_info {
 	 * encoder has completed the input-texture handoff and the producer may
 	 * safely acquire the next key. It is independent of encode success:
 	 * encoding may fail after the texture has been returned.
+	 *
+	 * For encode_texture2, frame_submitted reports whether this input frame
+	 * was accepted into the encoder's bounded input queue. A callback may
+	 * successfully return texture ownership without submitting a frame when
+	 * backpressure prevents another input from being queued. The core must
+	 * not create encode timing data for such a dropped input frame.
 	 */
 	bool (*encode_texture)(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
 			       struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 
 	bool (*encode_texture2)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
 				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
-				bool *texture_returned);
+				bool *texture_returned, bool *frame_submitted);
 
 	/** Audio encoder only: Returns padding, in samples, that must be skipped at the start of the stream. */
 	uint32_t (*get_priming_samples)(void *data);
