@@ -181,8 +181,6 @@ struct nvenc_data {
 	uint32_t iterative_state_buffer_count;
 	int8_t *iterative_candidate_map;
 	size_t iterative_candidate_map_size;
-	uint8_t *iterative_recon_readback;
-	size_t iterative_recon_readback_size;
 	uint32_t iterative_ready_outputs;
 	uint32_t iterative_deferred_count;
 	uint32_t iterative_lookahead_ready_count;

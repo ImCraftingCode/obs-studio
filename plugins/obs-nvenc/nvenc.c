@@ -2173,7 +2173,6 @@ static void nvenc_destroy(void *data)
 	bfree(enc->sei);
 	bfree(enc->roi_map);
 	bfree(enc->iterative_candidate_map);
-	bfree(enc->iterative_recon_readback);
 
 #ifdef NVENC_13_0_OR_LATER
 	if (enc->mdi)
@@ -3710,103 +3709,11 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			return false;
 		}
 
-		if (!enc->iterative_flushing) {
-			if (!nvenc_iterative_queue_measurement(enc, frame, &output, candidate_index, recon_index,
-							       skipped_output)) {
-				bfree(output.data);
-				error("Failed to queue iterative reconstruction measurement for frame %u candidate %u.",
-				      frame->frame_idx, candidate_index);
-				return false;
-			}
-			continue;
-		}
-
-		struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[recon_index];
-		const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
-		const size_t bytes_per_sample = ten_bit ? sizeof(uint16_t) : sizeof(uint8_t);
-		if ((size_t)enc->cx > SIZE_MAX / bytes_per_sample) {
+		if (!nvenc_iterative_queue_measurement(enc, frame, &output, candidate_index, recon_index,
+						       skipped_output)) {
 			bfree(output.data);
-			error("Invalid dimensions for iterative reconstruction readback.");
-			return false;
-		}
-		const size_t reconstructed_pitch = (size_t)enc->cx * bytes_per_sample;
-		if ((size_t)enc->cy > SIZE_MAX / reconstructed_pitch) {
-			bfree(output.data);
-			error("Iterative reconstruction readback size overflows size_t.");
-			return false;
-		}
-
-		const size_t reconstructed_size = reconstructed_pitch * (size_t)enc->cy;
-		if (reconstructed_size > enc->iterative_recon_readback_size) {
-			uint8_t *readback = brealloc(enc->iterative_recon_readback, reconstructed_size);
-			if (!readback) {
-				bfree(output.data);
-				error("Failed to grow the reusable iterative reconstructed-frame readback buffer.");
-				return false;
-			}
-			enc->iterative_recon_readback = readback;
-			enc->iterative_recon_readback_size = reconstructed_size;
-		}
-		uint8_t *reconstructed = enc->iterative_recon_readback;
-
-		double psnr = 0.0;
-		if (!cuda_unmap_recon_surface(enc, recon)) {
-			bfree(output.data);
-			error("Failed to unmap reconstructed luma for display frame %u.", frame->frame_idx);
-			return false;
-		}
-		if (!skipped_output) {
-			if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
-				bfree(output.data);
-					error("Failed to read reconstructed luma for display frame %u.", frame->frame_idx);
-				return false;
-			}
-
-			struct encoder_frame source = {0};
-			source.data[0] = frame->source_luma;
-			source.linesize[0] = frame->source_luma_pitch;
-			source.pts = frame->pts;
-			psnr = nvenc_measure_luma_psnr(&source, reconstructed, reconstructed_pitch,
-						       enc->cx, enc->cy, ten_bit);
-		}
-
-		if (!skipped_output && psnr < 0.0) {
-			bfree(output.data);
-			error("Unable to calculate luma PSNR for display frame %u candidate %u.",
+			error("Failed to queue iterative reconstruction measurement for frame %u candidate %u.",
 			      frame->frame_idx, candidate_index);
-			return false;
-		}
-
-		struct nvenc_iterative_measurement measurement = {
-			.luma_psnr = psnr,
-			.bitstream_size = output.size,
-			.qp_delta = frame->candidate_qp_delta[candidate_index],
-			.state_buffer_idx = frame->candidate_state_idx[candidate_index],
-			.valid = !skipped_output,
-			.attempted = true,
-		};
-		frame->measurements[candidate_index] = measurement;
-		frame->candidate_completed++;
-
-		if (nvenc_iterative_candidate_better(&measurement, &frame->best_measurement,
-						     enc->props.iterative_target_psnr)) {
-			bfree(frame->best_packet.data);
-			frame->best_packet = output;
-			memset(&output, 0, sizeof(output));
-			frame->best_measurement = measurement;
-		}
-		bfree(output.data);
-
-		if (frame->candidate_completed < frame->candidate_submitted)
-			continue;
-
-		if (frame->candidate_submitted < enc->iterative_max_iterations) {
-			bool submitted = false;
-			if (!nvenc_iterative_submit_candidate(enc, frame, &submitted))
-				return false;
-			/* A transient busy/ring-full result leaves the next candidate
-			 * pending; the following encode callback retries it. */
-		} else if (!nvenc_iterative_restore_frame(enc, frame)) {
 			return false;
 		}
 	}
@@ -3910,7 +3817,7 @@ static bool nvenc_iterative_surfaces_released(const struct nvenc_data *enc)
 	}
 
 	for (size_t i = 0; i < enc->recon_surfaces.num; i++) {
-		if (enc->recon_surfaces.array[i].mapped_res)
+		if (enc->recon_surfaces.array[i].mapped_res || enc->recon_surfaces.array[i].readback_pending)
 			return false;
 	}
 
@@ -3925,6 +3832,8 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	enc->iterative_flushing = true;
 	if (!nvenc_iterative_wait_for_measurements(enc))
 		return false;
+
+restart_flush:
 	*received_packet = false;
 
 	if (enc->packets.num) {
@@ -4011,10 +3920,21 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
 		return false;
 
+	/* All reconstruction and quality analysis stays on the measurement worker,
+	 * including stop-time outputs. Waiting here is required by libobs's
+	 * synchronous flush contract, but does not execute CUDA copies/PSNR inline. */
+	if (!nvenc_iterative_wait_for_measurements(enc))
+		return false;
+
 	if (enc->packets.num) {
 		nvenc_take_packet(enc, packet, received_packet);
 		return true;
 	}
+
+	/* Applying a result can submit another candidate and reopen the EOS drain. */
+	if (!enc->eos_sent || enc->iterative_ready_outputs || enc->iterative_lookahead_ready_count ||
+	    enc->iterative_deferred_count || enc->iterative_frames.num)
+		goto restart_flush;
 
 	/* Deliver all already-ready output before reporting a terminal EOS failure. */
 	if (enc->eos_sent &&
