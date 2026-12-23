@@ -130,6 +130,7 @@ struct nvenc_input_request {
 	int64_t pts;
 	int32_t timebase_num;
 	int32_t timebase_den;
+	uint64_t queued_ns;
 };
 
 struct nvenc_staging_surface {
@@ -146,6 +147,24 @@ struct nvenc_staging_surface {
 };
 
 struct nvenc_pipeline_stats {
+	uint64_t d3d11_copy_call_ns_total;
+	uint64_t d3d11_copy_call_ns_max;
+	uint64_t d3d11_copy_call_samples;
+	uint64_t queue_to_submit_ns_total;
+	uint64_t queue_to_submit_ns_max;
+	uint64_t queue_to_submit_samples;
+	uint64_t encode_picture_call_ns_total;
+	uint64_t encode_picture_call_ns_max;
+	uint64_t encode_picture_call_samples;
+	uint64_t submit_to_completion_ns_total;
+	uint64_t submit_to_completion_ns_max;
+	uint64_t submit_to_completion_samples;
+	uint64_t bitstream_lock_call_ns_total;
+	uint64_t bitstream_lock_call_ns_max;
+	uint64_t bitstream_lock_call_samples;
+	uint64_t output_processing_ns_total;
+	uint64_t output_processing_ns_max;
+	uint64_t output_processing_samples;
 	uint64_t input_callbacks;
 	uint64_t texture_callback_failures;
 	uint64_t input_slots_unavailable;
@@ -314,6 +333,7 @@ struct handle_tex {
 struct nv_bitstream {
 	void *ptr;
 	size_t input_surface_index;
+	uint64_t submitted_ns;
 #ifdef _WIN32
 	HANDLE completion_event;
 	bool event_registered;
@@ -362,7 +382,7 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
 void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
-		       struct encoder_packet *packet, bool *received_packet);
+		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet);
 void nvenc_poll_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet);
