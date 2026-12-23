@@ -131,9 +131,23 @@ struct nvenc_iterative_work {
 
 struct nvenc_input_request {
 	size_t input_surface_index;
+	size_t staging_surface_index; /* SIZE_MAX when input comes from a shared texture. */
 	int64_t pts;
 	int32_t timebase_num;
 	int32_t timebase_den;
+};
+
+struct nvenc_staging_surface {
+	uint8_t *host_buffer;
+	size_t host_buffer_size;
+	size_t plane_offset[3];
+	size_t plane_pitch[3];
+	size_t plane_row_bytes[3];
+	size_t plane_rows[3];
+	uint32_t plane_count;
+	CUstream stream;
+	bool host_registered;
+	bool busy; /* Protected by output_mutex. */
 };
 
 struct nvenc_data {
@@ -222,8 +236,9 @@ struct nvenc_data {
 	bool current_packet_valid;
 	DARRAY(struct nv_cuda_surface) surfaces;
 	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
-	DARRAY(struct nvenc_host_registration) host_registrations;
-	uint32_t host_registration_limit;
+	DARRAY(struct nvenc_staging_surface) staging_surfaces;
+	uint32_t staging_surface_count;
+	bool iterative_progress_requested;
 	bool texture_cleanup_failed;
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
@@ -290,7 +305,7 @@ struct nv_bitstream {
 /* CUDA Arrays */
 struct nv_cuda_surface {
 	CUarray tex;
-	CUstream stream;
+	CUstream stream; /* OpenGL interop stream; CPU staging uses its own stream. */
 	NV_ENC_REGISTERED_PTR res;
 	NV_ENC_INPUT_PTR mapped_res;
 	bool iterative_busy;
