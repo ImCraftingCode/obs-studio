@@ -101,6 +101,7 @@ struct nvenc_iterative_frame {
 	struct nvenc_iterative_measurement best_measurement;
 	struct nvenc_packet best_packet;
 	bool seed;
+	bool frame_idx_assigned;
 	bool encode_submitted;
 	bool state_restored;
 	bool deferred;
@@ -262,7 +263,7 @@ struct nv_texture {
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
-		       bool *received_packet);
+		       bool *received_packet, bool *submitted);
 bool nvenc_wait_for_output_slot(struct nvenc_data *enc);
 bool nvenc_output_slot_available(struct nvenc_data *enc);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,

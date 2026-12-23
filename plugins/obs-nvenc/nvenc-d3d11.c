@@ -357,7 +357,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	/* ------------------------------------ */
 	/* do actual encode call                */
 
-	const bool success = nvenc_encode_base(enc, bs, nvtex->mapped_res, pts, NULL, packet, received_packet);
+	const bool success = nvenc_encode_base(enc, bs, nvtex->mapped_res, pts, NULL, packet, received_packet, NULL);
 	if (!success && nvtex->mapped_res) {
 		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
 		if (NV_FAILED(status)) {

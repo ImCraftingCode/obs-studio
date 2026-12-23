@@ -635,7 +635,7 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 		return success;
 	}
 
-	const bool success = nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, NULL, packet, received_packet);
+	const bool success = nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, NULL, packet, received_packet, NULL);
 	if (!success && surf->mapped_res) {
 		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
 		if (NV_FAILED(status)) {

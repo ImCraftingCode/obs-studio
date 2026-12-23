@@ -157,7 +157,7 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	/* ------------------------------------ */
 	/* do actual encode call                */
 
-	const bool encoded = nvenc_encode_base(enc, bs, surf->mapped_res, pts, NULL, packet, received_packet);
+	const bool encoded = nvenc_encode_base(enc, bs, surf->mapped_res, pts, NULL, packet, received_packet, NULL);
 	if (!encoded && surf->mapped_res) {
 		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
 		if (NV_FAILED(status)) {

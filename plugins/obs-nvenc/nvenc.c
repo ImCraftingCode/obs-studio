@@ -2958,8 +2958,13 @@ static bool nvenc_iterative_apply_pending_reconfigure(struct nvenc_data *enc)
 	return nvenc_apply_reconfigure(enc, true);
 }
 
-static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
+static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
+					     bool *submitted)
 {
+	if (!submitted)
+		return false;
+	*submitted = false;
+
 	if (!enc || !frame || frame->state_restored || !frame->source_luma ||
 	    frame->input_surface_idx >= enc->surfaces.num)
 		return false;
@@ -2975,10 +2980,9 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	/* Multiple candidates may be outstanding. Completion is tracked
 	 * separately via candidate_completed and frameIdxDisplay. */
 
-	if (!nvenc_iterative_ring_can_claim((uint32_t)enc->buffers_queued, enc->buf_count)) {
-		error("Iterative NVENC bitstream ring is full while submitting frame %u.", frame->frame_idx);
-		return false;
-	}
+	/* Ring pressure is transient; retain the frame and retry after completion. */
+	if (!nvenc_iterative_ring_can_claim((uint32_t)enc->buffers_queued, enc->buf_count))
+		return true;
 
 	const int qp_min = enc->codec == CODEC_AV1 ? -128 : -51;
 	const int qp_max = enc->codec == CODEC_AV1 ? 127 : 51;
@@ -2993,11 +2997,8 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 
 	uint32_t state_slot = UINT32_MAX;
 	if (!nvenc_iterative_state_slot_acquire(enc->iterative_state_slots,
-						enc->iterative_state_buffer_count, &state_slot)) {
-		error("No NVENC state-buffer slot is available for frame %u candidate %u.",
-		      frame->frame_idx, frame->candidate_submitted);
-		return false;
-	}
+						enc->iterative_state_buffer_count, &state_slot))
+		return true;
 
 	struct nv_cuda_surface *input = &enc->surfaces.array[frame->input_surface_idx];
 	if (!input->mapped_res) {
@@ -3008,12 +3009,16 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 
 	const size_t output_index = enc->next_bitstream;
-	if (output_index >= enc->bitstreams.num || output_index >= enc->recon_surfaces.num ||
-	    !nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index)) {
+	if (output_index >= enc->bitstreams.num || output_index >= enc->recon_surfaces.num) {
 		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
 						   state_slot);
-		error("Iterative output index %zu is unavailable or already owned by NVENC.", output_index);
+		error("Iterative output index %zu is outside the allocated output ring.", output_index);
 		return false;
+	}
+	if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index)) {
+		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
+						   state_slot);
+		return true;
 	}
 
 	struct nv_cuda_recon_surface *recon = &enc->recon_surfaces.array[output_index];
@@ -3090,7 +3095,23 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 	params.qpDeltaMap = candidate_map;
 
-	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
+	/* Keep active callbacks nonblocking: a busy candidate retains its mapped
+	 * input, but gives back temporary output, reconstruction and state slots. */
+	NVENCSTATUS status = nvenc_encode_picture_once(enc, &params);
+	if (status == NV_ENC_ERR_ENCODER_BUSY) {
+		if (!cuda_unmap_recon_surface(enc, recon)) {
+			error("Failed to release reconstruction surface after deferred iterative submission.");
+			return false;
+		}
+		if (!nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
+						  (uint32_t)output_index) ||
+		    !nvenc_iterative_state_slot_release(enc->iterative_state_slots,
+							enc->iterative_state_buffer_count, state_slot)) {
+			error("Failed to release iterative reservations after deferred submission.");
+			return false;
+		}
+		return true;
+	}
 
 	const uint32_t candidate_index = frame->candidate_submitted;
 	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
@@ -3121,6 +3142,7 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	if (status == NV_ENC_SUCCESS)
 		enc->iterative_ready_outputs += nvenc_iterative_outputs_ready_after_encode(true);
 
+	*submitted = true;
 	return true;
 }
 
@@ -3243,9 +3265,14 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 
 		NV_ENC_LOCK_BITSTREAM lock = {NV_ENC_LOCK_BITSTREAM_VER};
 		lock.outputBitstream = bitstream->ptr;
-		lock.doNotWait = false;
-		if (NV_FAILED(nv.nvEncLockBitstream(enc->session, &lock))) {
-			error("Failed to lock iterative NVENC bitstream buffer %zu.", output_index);
+		/* A not-yet-ready iterative output must not block OBS's shared GPU
+		 * encoder worker. Its ring ownership remains intact for the next poll. */
+		lock.doNotWait = true;
+		NVENCSTATUS lock_status = nv.nvEncLockBitstream(enc->session, &lock);
+		if (lock_status == NV_ENC_ERR_LOCK_BUSY)
+			return true;
+		if (NV_FAILED(lock_status)) {
+			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream(iterative)");
 			return false;
 		}
 
@@ -3483,11 +3510,33 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			continue;
 
 		if (frame->candidate_submitted < enc->iterative_max_iterations) {
-			if (!nvenc_iterative_submit_candidate(enc, frame))
+			bool submitted = false;
+			if (!nvenc_iterative_submit_candidate(enc, frame, &submitted))
 				return false;
+			/* A transient busy/ring-full result leaves the next candidate
+			 * pending; the following encode callback retries it. */
 		} else if (!nvenc_iterative_restore_frame(enc, frame)) {
 			return false;
 		}
+	}
+
+	return true;
+}
+
+static bool nvenc_iterative_submit_pending_candidates(struct nvenc_data *enc)
+{
+	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
+		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
+		if (!frame || frame->seed || !frame->encode_submitted || frame->state_restored ||
+		    !frame->candidate_submitted || frame->candidate_completed != frame->candidate_submitted ||
+		    frame->candidate_submitted >= enc->iterative_max_iterations)
+			continue;
+
+		bool submitted = false;
+		if (!nvenc_iterative_submit_candidate(enc, frame, &submitted))
+			return false;
+		if (!submitted)
+			return true;
 	}
 
 	return true;
@@ -3505,9 +3554,6 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			return false;
 		}
 
-		enc->iterative_lookahead_ready_count--;
-		frame->encode_submitted = true;
-
 		if (frame->seed) {
 			/* SDK table: the first picture is submitted without
 			 * DISABLE_ENC_STATE_ADVANCE (F1=0). It establishes
@@ -3519,9 +3565,14 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			struct nv_bitstream *bitstream = &enc->bitstreams.array[enc->next_bitstream];
 			if (!nvenc_get_sequence_header(enc))
 				return false;
+			bool submitted = false;
 			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, frame,
-					       packet, received_packet))
+					       packet, received_packet, &submitted))
 				return false;
+			if (!submitted)
+				return true;
+			frame->encode_submitted = true;
+			enc->iterative_lookahead_ready_count--;
 			if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
 				return false;
 			if (enc->packets.num) {
@@ -3531,13 +3582,22 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			continue;
 		}
 
-		if (!nvenc_iterative_take_frame_index(&enc->iterative_frame_idx, &frame->frame_idx)) {
-			error("NVENC iterative frame index exhausted; refusing to wrap the monotonic frame index.");
-			return false;
+		if (!frame->frame_idx_assigned) {
+			if (!nvenc_iterative_take_frame_index(&enc->iterative_frame_idx, &frame->frame_idx)) {
+				error("NVENC iterative frame index exhausted; refusing to wrap the monotonic frame index.");
+				return false;
+			}
+			frame->frame_idx_assigned = true;
 		}
 
-		if (!nvenc_iterative_submit_candidate(enc, frame))
+		bool submitted = false;
+		if (!nvenc_iterative_submit_candidate(enc, frame, &submitted))
 			return false;
+		if (!submitted)
+			return true;
+
+		frame->encode_submitted = true;
+		enc->iterative_lookahead_ready_count--;
 		if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
 			return false;
 		if (enc->packets.num) {
@@ -3713,6 +3773,15 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 		return false;
 	}
 
+	/* Poll completed outputs and retry pending candidates without blocking
+	 * the shared OBS GPU encoder worker. */
+	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+		return false;
+	if (!nvenc_iterative_submit_pending_candidates(enc))
+		return false;
+	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+		return false;
+
 	struct nvenc_iterative_frame *queued = bzalloc(sizeof(*queued));
 	if (!queued) {
 		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative frame allocation failure");
@@ -3807,8 +3876,10 @@ static bool nvenc_unmap_rejected_input(struct nvenc_data *enc, void *mapped_reso
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
-		       bool *received_packet)
+		       bool *received_packet, bool *submitted)
 {
+	if (submitted)
+		*submitted = false;
 	if (!enc || !bs || !pic || !packet || !received_packet ||
 	    (enc->iterative_enabled && (!iterative_seed || !iterative_seed->seed)) ||
 	    (!enc->iterative_enabled && iterative_seed))
@@ -3882,10 +3953,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		}
 
 		seed_index = enc->next_bitstream;
-		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index)) {
-			error("Iterative seed could not claim output ring slot %zu.", seed_index);
-			return false;
-		}
+		if (!nvenc_iterative_ring_claim(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)seed_index))
+			return true;
 	}
 
 	/*
@@ -3894,8 +3963,16 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * nvenc_output_thread owns all completion waits and bitstream locks.
 	 * This common entry point is shared by the D3D11, CUDA and OpenGL paths.
 	 */
-	NVENCSTATUS err = enc->iterative_enabled ? nvenc_encode_picture_retry(enc, &params)
-							 : nvenc_encode_picture_once(enc, &params);
+	NVENCSTATUS err = nvenc_encode_picture_once(enc, &params);
+
+	if (err == NV_ENC_ERR_ENCODER_BUSY && enc->iterative_enabled) {
+		if (!nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count,
+						  (uint32_t)seed_index)) {
+			error("Iterative seed could not release its output ring slot after deferred submission.");
+			return false;
+		}
+		return true;
+	}
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY && !enc->iterative_enabled) {
 		/*
@@ -3918,6 +3995,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	/* Track only frames accepted by NVENC; input setup can fail before this point. */
 	enc->encode_started = true;
+	if (submitted)
+		*submitted = true;
 	if (enc->iterative_enabled) {
 		enc->buffers_queued++;
 		enc->iterative_frame_idx++;
