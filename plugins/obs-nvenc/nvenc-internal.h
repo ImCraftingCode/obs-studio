@@ -146,7 +146,7 @@ struct nvenc_staging_surface {
 };
 
 struct nvenc_pipeline_stats {
-	uint64_t texture_callbacks;
+	uint64_t input_callbacks;
 	uint64_t texture_callback_failures;
 	uint64_t input_slots_unavailable;
 	uint64_t keyed_mutex_acquires;
