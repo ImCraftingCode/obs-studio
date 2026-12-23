@@ -99,10 +99,8 @@
 - [ ] Continue the broader disabled-state reason review across other encoder property views (AMD AMF, Intel QSV, software and other available backends) without introducing false hardware restrictions.
 - [x] Add the first responsive workspace prototype for Advanced > Recording > Standard: resizable section navigation, independently scrollable centre content, section-aware context inspector, compact section selector at narrow widths, and responsive inspector collapse. Existing control widgets are moved rather than recreated; the dialog action area remains in its existing fixed position.
 - [x] Keep shared section navigation available in Simple Output and Advanced Streaming/Audio/Replay Buffer. The outer Settings workspace rebuilds its section rail from the visible top-level groups after page, tab and stacked-page changes; inactive tab content is excluded.
-- [ ] Add a recording-specific three-pane workspace to Advanced Recording FFmpeg mode. The specialised nested workspace currently covers Standard recording mode only.
 - [x] Improve the inspector from section-level context to focused-control context where property descriptions/tooltips are available. The shared focus-change handler resolves the focused widget, title/label, What's This/tooltip description and a non-sensitive current value summary; line-edit contents are not exposed.
 - [x] Add an NVENC B-frame-reference availability explanation for the common zero-B-frame, unsupported-device and UHQ-owned states.
-- [ ] Continue the broader disabled-state reason review across other encoder property views (AMD AMF, Intel QSV, software and other available backends) without introducing false hardware restrictions.
 - [x] Review the complete PR diff for omissions, stale code paths and unrelated changes; remove superseded paths. No remaining iterative TODOs or single-packet scratch; legacy option migration is intentional and separate.
 - [ ] Keep PR #3 draft and recheck PR #2, the SDK base, `master`, and PR-head CI/status before final report.
 
