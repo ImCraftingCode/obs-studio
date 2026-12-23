@@ -363,13 +363,6 @@ static bool init_session(struct nvenc_data *enc)
 static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 {
 	NVENCSTATUS status;
-#ifdef _WIN32
-	if (enc->async_enabled && (params->encodePicFlags & NV_ENC_PIC_FLAG_EOS)) {
-		if (!enc->eos_event || !enc->eos_event_registered || !ResetEvent(enc->eos_event))
-			return NV_ENC_ERR_GENERIC;
-		params->completionEvent = enc->eos_event;
-	}
-#endif
 	for (uint32_t retries = 0;; retries++) {
 		status = nv.nvEncEncodePicture(enc->session, params);
 		if (status != NV_ENC_ERR_ENCODER_BUSY)
@@ -1667,22 +1660,6 @@ static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec
 	if (!enc || !enc->async_enabled)
 		return false;
 
-#ifdef _WIN32
-	if (enc->eos_event_registered) {
-		NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
-		event_params.completionEvent = enc->eos_event;
-		NVENCSTATUS unregister_status = nv.nvEncUnregisterAsyncEvent(enc->session, &event_params);
-		if (NV_FAILED(unregister_status)) {
-			nv_failed(encoder, unregister_status, __FUNCTION__, "nvEncUnregisterAsyncEvent(EOS fallback)");
-			return false;
-		}
-		enc->eos_event_registered = false;
-	}
-	if (enc->eos_event) {
-		CloseHandle(enc->eos_event);
-		enc->eos_event = NULL;
-	}
-#endif
 
 	for (size_t i = 0; i < enc->bitstreams.num; i++) {
 		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i]))
@@ -1792,27 +1769,6 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		enc->output_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 		if (!enc->output_stop_event) {
 			enc->async_event_failed = true;
-		} else if (!nv.nvEncRegisterAsyncEvent || !nv.nvEncUnregisterAsyncEvent) {
-			enc->async_event_failed = true;
-		} else {
-			enc->eos_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-			if (!enc->eos_event) {
-				enc->async_event_failed = true;
-			} else {
-				NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
-				event_params.completionEvent = enc->eos_event;
-				NVENCSTATUS event_status = nv.nvEncRegisterAsyncEvent(enc->session, &event_params);
-				if (NV_FAILED(event_status)) {
-					warn("Could not register NVENC EOS completion event (status %s); synchronous fallback will be used.",
-					     nv_error_name(event_status));
-					CloseHandle(enc->eos_event);
-					enc->eos_event = NULL;
-					enc->async_event_failed = true;
-				} else {
-					enc->eos_event_registered = true;
-				}
-			}
-		}
 
 		if (enc->async_event_failed && !nvenc_fallback_to_sync(enc, codec, settings, encoder))
 			goto fail;
@@ -2069,23 +2025,6 @@ static void nvenc_destroy(void *data)
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	nvenc_stop_output_thread(enc);
 
-#ifdef _WIN32
-	if (!force_session_teardown && enc->eos_event_registered) {
-		NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
-		event_params.completionEvent = enc->eos_event;
-		NVENCSTATUS status = nv.nvEncUnregisterAsyncEvent(enc->session, &event_params);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterAsyncEvent(EOS)");
-			force_session_teardown = true;
-		} else {
-			enc->eos_event_registered = false;
-		}
-	}
-	if (!force_session_teardown && enc->eos_event) {
-		CloseHandle(enc->eos_event);
-		enc->eos_event = NULL;
-	}
-#endif
 
 	if (!force_session_teardown) {
 		for (size_t i = 0; i < enc->bitstreams.num; i++) {
@@ -2110,11 +2049,6 @@ static void nvenc_destroy(void *data)
 
 		/* The destroyed session owns any output buffers or registrations that
 		 * could not be released through their individual API calls. */
-		if (enc->eos_event) {
-			CloseHandle(enc->eos_event);
-			enc->eos_event = NULL;
-		}
-		enc->eos_event_registered = false;
 		for (size_t i = 0; i < enc->bitstreams.num; i++) {
 			enc->bitstreams.array[i].ptr = NULL;
 #ifdef _WIN32
