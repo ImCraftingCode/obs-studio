@@ -771,7 +771,16 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	int buf_count = max(4, config->frameIntervalP * 2 * 2);
+	/*
+	 * The output worker now waits for completion independently of the OBS GPU
+	 * encode thread, so the old four-times-frameIntervalP cushion is no longer
+	 * needed to hide synchronous bitstream-lock latency. NVIDIA's SDK sample
+	 * sizes its asynchronous ring as frameIntervalP + lookahead + 3 extra
+	 * buffers. Keep the larger legacy ring for iterative state search, whose
+	 * candidate/reconstruction pipeline has separate ownership constraints.
+	 */
+	int buf_count = enc->iterative_enabled ? max(4, config->frameIntervalP * 4)
+					       : max(4, config->frameIntervalP + 3);
 	if (lookahead)
 		buf_count = max(buf_count, config->frameIntervalP + rc_lookahead + EXTRA_BUFFERS);
 
