@@ -3193,6 +3193,13 @@ static void nvenc_take_packet(struct nvenc_data *enc, struct encoder_packet *pac
 	*received_packet = true;
 }
 
+/* Cross-file backend callback wrapper. The packet owner remains enc->current_packet
+ * until the next poll, preserving the existing OBS callback lifetime contract. */
+void nvenc_poll_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet)
+{
+	nvenc_take_packet(enc, packet, received_packet);
+}
+
 static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *received_packet)
 {
 	struct nvenc_data *enc = data;
