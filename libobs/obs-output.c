@@ -2900,17 +2900,22 @@ static void end_data_capture_work(obs_output_t *output, bool task_queue)
 		obs_output_cleanup_delay(output);
 
 	do_output_signal(output, "deactivate");
-	os_atomic_set_bool(&output->active, false);
 
-	/* A destruction-queue task is not a joinable pthread. Clear its active
-	 * marker before waking restart/stop callers so they cannot try to join the
-	 * uninitialized end_data_capture_thread handle. A real pthread retains
-	 * signal-before-clear ordering so a destroyer can still join it. */
-	if (task_queue)
+	/* A destruction-queue task is not a joinable pthread. Publish that fact
+	 * before clearing active: can_begin_data_capture() must never observe
+	 * active=false while this marker still tells it to pthread_join an
+	 * uninitialized end_data_capture_thread handle. Keep the event as the
+	 * completion boundary. The real pthread retains signal-before-clear
+	 * ordering so a destroyer can still join its actual worker. */
+	if (task_queue) {
 		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
-	os_event_signal(output->stopping_event);
-	if (!task_queue)
+		os_event_signal(output->stopping_event);
+		os_atomic_set_bool(&output->active, false);
+	} else {
+		os_atomic_set_bool(&output->active, false);
+		os_event_signal(output->stopping_event);
 		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
+	}
 }
 
 static void *end_data_capture_thread(void *data)
