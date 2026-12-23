@@ -360,6 +360,12 @@ static bool init_session(struct nvenc_data *enc)
 	return true;
 }
 
+static NVENCSTATUS nvenc_encode_picture_once(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
+{
+	/* Normal frame submission must never sleep or retry on the OBS GPU thread. */
+	return nv.nvEncEncodePicture(enc->session, params);
+}
+
 static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 {
 	NVENCSTATUS status;
@@ -370,6 +376,7 @@ static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC
 		if (retries >= 50)
 			return status;
 
+		/* Retained only for iterative state-machine control operations. */
 		os_sleep_ms(2);
 		pthread_mutex_lock(&enc->output_mutex);
 		const bool stopping = enc->output_failed || enc->output_stop;
@@ -3774,6 +3781,30 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	return true;
 }
 
+static bool nvenc_unmap_rejected_input(struct nvenc_data *enc, void *mapped_resource)
+{
+	if (!mapped_resource)
+		return true;
+
+	NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, mapped_resource);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(encoder busy)");
+		return false;
+	}
+
+	if (enc->next_bitstream >= enc->buf_count)
+		return false;
+#ifdef _WIN32
+	if (!enc->non_texture)
+		enc->textures.array[enc->next_bitstream].mapped_res = NULL;
+	else
+		enc->surfaces.array[enc->next_bitstream].mapped_res = NULL;
+#else
+	enc->surfaces.array[enc->next_bitstream].mapped_res = NULL;
+#endif
+	return true;
+}
+
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, struct encoder_packet *packet,
 		       bool *received_packet)
@@ -3863,7 +3894,20 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * nvenc_output_thread owns all completion waits and bitstream locks.
 	 * This common entry point is shared by the D3D11, CUDA and OpenGL paths.
 	 */
-	NVENCSTATUS err = nvenc_encode_picture_retry(enc, &params);
+	NVENCSTATUS err = enc->iterative_enabled ? nvenc_encode_picture_retry(enc, &params)
+							 : nvenc_encode_picture_once(enc, &params);
+
+	if (err == NV_ENC_ERR_ENCODER_BUSY && !enc->iterative_enabled) {
+		/*
+		 * NVENC did not accept this picture. Release its mapped input and
+		 * return a successful no-packet result so libobs keeps recording.
+		 * This is overload shedding, not an encoder failure; never wait on
+		 * the shared GPU encode thread for the hardware queue to drain.
+		 */
+		if (!nvenc_unmap_rejected_input(enc, pic))
+			return false;
+		return true;
+	}
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		if (enc->iterative_enabled)
