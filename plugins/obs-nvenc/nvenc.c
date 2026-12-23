@@ -2480,28 +2480,34 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 
 bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
 {
-	if (!enc || !input_surface_index || enc->iterative_enabled)
+	if (!enc || !input_surface_index)
 		return false;
 
 	pthread_mutex_lock(&enc->output_mutex);
-	if (enc->submit_stop || enc->output_stop || enc->output_failed) {
+	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
 		pthread_mutex_unlock(&enc->output_mutex);
 		return false;
 	}
 
 	bool found = false;
 	for (size_t i = 0; i < enc->input_surface_count; i++) {
+		if (enc->iterative_enabled) {
+			if (enc->surfaces.array[i].iterative_busy)
+				continue;
+			enc->surfaces.array[i].iterative_busy = true;
+		} else {
 #ifdef _WIN32
-		if (!enc->non_texture) {
-			if (enc->textures.array[i].busy)
-				continue;
-			enc->textures.array[i].busy = true;
-		} else
+			if (!enc->non_texture) {
+				if (enc->textures.array[i].busy)
+					continue;
+				enc->textures.array[i].busy = true;
+			} else
 #endif
-		{
-			if (enc->surfaces.array[i].busy)
-				continue;
-			enc->surfaces.array[i].busy = true;
+			{
+				if (enc->surfaces.array[i].busy)
+					continue;
+				enc->surfaces.array[i].busy = true;
+			}
 		}
 		*input_surface_index = i;
 		found = true;
@@ -2518,34 +2524,78 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 		return;
 
 	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->iterative_enabled) {
+		enc->surfaces.array[input_surface_index].iterative_busy = false;
+	} else {
 #ifdef _WIN32
-	if (!enc->non_texture)
-		enc->textures.array[input_surface_index].busy = false;
-	else
+		if (!enc->non_texture)
+			enc->textures.array[input_surface_index].busy = false;
+		else
 #endif
-		enc->surfaces.array[input_surface_index].busy = false;
+			enc->surfaces.array[input_surface_index].busy = false;
+	}
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
 
-bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
-		       struct encoder_packet *packet, bool *received_packet)
+bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index)
 {
-	if (!enc || !packet || !received_packet || enc->iterative_enabled ||
-	    input_surface_index >= enc->input_surface_count)
+	if (!enc || !staging_surface_index || !enc->non_texture)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return false;
+	}
+
+	bool found = false;
+	for (size_t i = 0; i < enc->staging_surfaces.num; i++) {
+		if (enc->staging_surfaces.array[i].busy)
+			continue;
+		enc->staging_surfaces.array[i].busy = true;
+		*staging_surface_index = i;
+		found = true;
+		break;
+	}
+
+	pthread_mutex_unlock(&enc->output_mutex);
+	return found;
+}
+
+void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index)
+{
+	if (!enc || staging_surface_index >= enc->staging_surfaces.num)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->staging_surfaces.array[staging_surface_index].busy = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+}
+
+static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surface_index,
+				       size_t staging_surface_index, int64_t pts,
+				       struct encoder_packet *packet, bool *received_packet)
+{
+	if (!enc || !packet || !received_packet || input_surface_index >= enc->input_surface_count ||
+	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num))
 		return false;
 
 	struct nvenc_input_request request = {
 		.input_surface_index = input_surface_index,
+		.staging_surface_index = staging_surface_index,
 		.pts = pts,
 		.timebase_num = packet->timebase_num,
 		.timebase_den = packet->timebase_den,
 	};
 
 	pthread_mutex_lock(&enc->output_mutex);
-	if (enc->submit_stop || enc->output_stop || enc->output_failed) {
+	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
 		pthread_mutex_unlock(&enc->output_mutex);
 		nvenc_release_input_slot(enc, input_surface_index);
+		if (staging_surface_index != SIZE_MAX)
+			nvenc_release_staging_slot(enc, staging_surface_index);
 		return false;
 	}
 	da_push_back(enc->submit_queue, &request);
@@ -2554,6 +2604,19 @@ bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64
 
 	nvenc_take_packet(enc, packet, received_packet);
 	return true;
+}
+
+bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
+		       struct encoder_packet *packet, bool *received_packet)
+{
+	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, pts, packet, received_packet);
+}
+
+bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
+			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
+{
+	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, pts, packet,
+				  received_packet);
 }
 
 static bool nvenc_map_input_surface(struct nvenc_data *enc, size_t input_surface_index)
