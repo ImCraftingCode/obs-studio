@@ -1878,12 +1878,16 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 			goto fail;
 		}
 		enc->output_thread_started = true;
-		if (pthread_create(&enc->submit_thread, NULL, nvenc_submission_thread, enc) != 0) {
-			NV_FAIL("Failed to create the NVENC submission worker.");
-			goto fail;
-		}
-		enc->submit_thread_started = true;
 	}
+
+	/* Both normal and iterative input paths use the same dedicated submission
+	 * worker. Iterative state/measurement processing must never run in the
+	 * shared OBS video-IO callback. */
+	if (pthread_create(&enc->submit_thread, NULL, nvenc_submission_thread, enc) != 0) {
+		NV_FAIL("Failed to create the NVENC submission worker.");
+		goto fail;
+	}
+	enc->submit_thread_started = true;
 
 	enc->codec = codec;
 
@@ -2988,9 +2992,14 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	enc->submit_thread_started = false;
 
 	/* Failed submissions may leave requests staged but never accepted by NVENC.
-	 * Release those producer-owned surfaces after the worker has stopped. */
-	for (size_t i = 0; i < enc->submit_queue.num; i++)
-		nvenc_release_input_slot(enc, enc->submit_queue.array[i].input_surface_index);
+	 * Release producer-owned pinned staging and input surfaces only after the
+	 * worker has stopped, so no queued copy can still be reading either slot. */
+	for (size_t i = 0; i < enc->submit_queue.num; i++) {
+		struct nvenc_input_request *request = &enc->submit_queue.array[i];
+		if (request->staging_surface_index != SIZE_MAX)
+			nvenc_release_staging_slot(enc, request->staging_surface_index);
+		nvenc_release_input_slot(enc, request->input_surface_index);
+	}
 	da_free(enc->submit_queue);
 	return true;
 }
@@ -3466,6 +3475,16 @@ static void *nvenc_iterative_measure_thread(void *data)
 		da_push_back(enc->iterative_result_queue, &work);
 		pthread_cond_broadcast(&enc->iterative_work_cond);
 		pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+		/* PSNR work has completed. Wake the submit worker to apply the result
+		 * and advance the next candidate; never run state-machine work on this
+		 * measurement thread or on the video callback. */
+		pthread_mutex_lock(&enc->output_mutex);
+		if (!enc->iterative_flushing && !enc->submit_stop && !enc->output_failed) {
+			enc->iterative_progress_requested = true;
+			pthread_cond_signal(&enc->output_cond);
+		}
+		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
 	return NULL;
@@ -3749,8 +3768,11 @@ static void nvenc_iterative_queue_packet(struct nvenc_data *enc, struct nvenc_pa
 		return;
 	}
 
+	pthread_mutex_lock(&enc->output_mutex);
 	da_push_back(enc->packets, packet);
 	memset(packet, 0, sizeof(*packet));
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
 }
 
 static bool nvenc_iterative_bframes_may_be_references(const struct nvenc_data *enc)
@@ -4354,6 +4376,23 @@ static bool nvenc_iterative_submit_pending_candidates(struct nvenc_data *enc)
 	return true;
 }
 
+static bool nvenc_iterative_worker_progress(struct nvenc_data *enc)
+{
+	if (!enc || !enc->iterative_enabled || enc->iterative_flushing)
+		return false;
+
+	if (!nvenc_iterative_apply_completed_measurements(enc))
+		return false;
+	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+		return false;
+	if (!nvenc_iterative_submit_pending_candidates(enc))
+		return false;
+	if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
+		return false;
+
+	return true;
+}
+
 static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct encoder_packet *packet,
 						 bool *received_packet)
 {
@@ -4387,7 +4426,7 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 			enc->iterative_lookahead_ready_count--;
 			if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
 				return false;
-			if (enc->packets.num) {
+			if (enc->iterative_flushing && enc->packets.num) {
 				nvenc_take_packet(enc, packet, received_packet);
 				return true;
 			}
@@ -4412,7 +4451,7 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 		enc->iterative_lookahead_ready_count--;
 		if (enc->iterative_ready_outputs && !nvenc_iterative_drain_ready_outputs(enc))
 			return false;
-		if (enc->packets.num) {
+		if (enc->iterative_flushing && enc->packets.num) {
 			nvenc_take_packet(enc, packet, received_packet);
 			return true;
 		}
@@ -4440,9 +4479,24 @@ static bool nvenc_iterative_surfaces_released(const struct nvenc_data *enc)
 static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_packet *packet,
 					 bool *received_packet)
 {
+	/* Input has been disconnected by libobs before flush. First let the
+	 * submission worker finish every frame already accepted by the bounded
+	 * queue, then close that queue atomically so no producer can race the
+	 * transfer of iterative-state ownership to this synchronous drain path. */
+	pthread_mutex_lock(&enc->output_mutex);
+	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	if (enc->output_failed) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return false;
+	}
+	enc->iterative_flushing = true;
+	enc->iterative_progress_requested = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+
 	/* Flush is synchronous in libobs. Finish queued quality measurements
 	 * before entering the final drain so no worker retains frame resources. */
-	enc->iterative_flushing = true;
 	if (!nvenc_iterative_wait_for_measurements(enc))
 		return false;
 
@@ -4677,7 +4731,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	if (*received_packet)
 		return true;
 
-	if (enc->packets.num)
+	if (enc->iterative_flushing && enc->packets.num)
 		nvenc_take_packet(enc, packet, received_packet);
 
 	return true;
