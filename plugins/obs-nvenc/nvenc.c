@@ -811,11 +811,11 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	enc->buf_count = (uint32_t)buf_count;
 	/*
 	 * Each accepted NVENC picture retains its input surface until completion.
-	 * Size normal-mode staging for the full configured lookahead/reorder depth,
-	 * plus a small independent queue allowance, rather than silently capping
-	 * the whole encoder to five in-flight inputs.
+	 * Match the normal-mode staging pool to the configured bitstream ring:
+	 * this supports the full lookahead/reorder depth without allocating a
+	 * second, redundant set of full-resolution GPU surfaces.
 	 */
-	enc->input_surface_count = enc->iterative_enabled ? enc->buf_count : enc->buf_count + EXTRA_BUFFERS;
+	enc->input_surface_count = enc->buf_count;
 	if (!enc->iterative_enabled)
 		da_reserve(enc->submit_queue, enc->input_surface_count);
 
