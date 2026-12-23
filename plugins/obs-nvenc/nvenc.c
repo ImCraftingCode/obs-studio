@@ -809,9 +809,13 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 
 	buf_count = min(64, buf_count);
 	enc->buf_count = (uint32_t)buf_count;
-	/* Accepted frames already own bitstream-ring slots. Keep only a small
-	 * independent staging pool for transient submission pressure. */
-	enc->input_surface_count = enc->iterative_enabled ? enc->buf_count : EXTRA_BUFFERS;
+	/*
+	 * Each accepted NVENC picture retains its input surface until completion.
+	 * Size normal-mode staging for the full configured lookahead/reorder depth,
+	 * plus a small independent queue allowance, rather than silently capping
+	 * the whole encoder to five in-flight inputs.
+	 */
+	enc->input_surface_count = enc->iterative_enabled ? enc->buf_count : enc->buf_count + EXTRA_BUFFERS;
 	if (!enc->iterative_enabled)
 		da_reserve(enc->submit_queue, enc->input_surface_count);
 
