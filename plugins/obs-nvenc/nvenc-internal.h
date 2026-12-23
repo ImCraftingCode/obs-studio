@@ -143,6 +143,8 @@ struct nvenc_data {
 	pthread_t output_thread;
 #ifdef _WIN32
 	HANDLE output_stop_event;
+	HANDLE eos_event;
+	bool eos_event_registered;
 #endif
 	int64_t packet_timebase_num;
 
