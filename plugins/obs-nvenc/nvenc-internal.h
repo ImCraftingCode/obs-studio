@@ -219,7 +219,6 @@ struct nvenc_data {
 	uint32_t iterative_lookahead_ready_count;
 	int64_t iterative_last_dts;
 	bool iterative_has_last_dts;
-	size_t iterative_next_surface;
 	bool iterative_lookahead_started;
 	bool iterative_lookahead_eos_sent;
 	bool iterative_external_lookahead;
