@@ -175,14 +175,36 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 
 static void d3d11_texture_free(struct nvenc_data *enc, struct nv_texture *nvtex)
 {
-
-	if (nvtex->res) {
+	/*
+	 * A forced NVENC teardown destroys the session before releasing the
+	 * application-side D3D11 texture objects. In that case the session has
+	 * already discarded its registrations; calling Unmap/Unregister with a
+	 * null or destroyed session is invalid.
+	 */
+	if (enc->session && nvtex->res) {
 		if (nvtex->mapped_res) {
-			nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
+			if (NV_FAILED(status))
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource");
 		}
-		nv.nvEncUnregisterResource(enc->session, nvtex->res);
-		nvtex->tex->lpVtbl->Release(nvtex->tex);
+		nvtex->mapped_res = NULL;
+
+		NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, nvtex->res);
+		if (NV_FAILED(status))
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource");
 	}
+
+	/*
+	 * Whether registrations were explicitly released or implicitly discarded
+	 * with the NVENC session, the COM reference owned by this structure must
+	 * be released exactly once.
+	 */
+	if (nvtex->tex) {
+		nvtex->tex->lpVtbl->Release(nvtex->tex);
+		nvtex->tex = NULL;
+	}
+	nvtex->res = NULL;
+	nvtex->mapped_res = NULL;
 }
 
 void d3d11_free_textures(struct nvenc_data *enc)
