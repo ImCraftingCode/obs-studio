@@ -1767,7 +1767,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 #ifdef _WIN32
 	if (enc->async_enabled) {
 		enc->output_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-		if (!enc->output_stop_event) {
+		if (!enc->output_stop_event)
 			enc->async_event_failed = true;
 
 		if (enc->async_event_failed && !nvenc_fallback_to_sync(enc, codec, settings, encoder))
