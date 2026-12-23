@@ -802,6 +802,32 @@ int check_thread()
 
 static bool iterative_selection_logic_tests()
 {
+	struct nvenc_frame_staging_layout layout = {0};
+	if (!nvenc_frame_staging_layout_init(3840, 2160, 1, false, &layout) ||
+	    layout.plane_count != 2 || layout.plane_row_bytes[0] != 3840 ||
+	    layout.plane_rows[0] != 2160 || layout.plane_rows[1] != 1080 ||
+	    layout.plane_offset[1] < layout.plane_pitch[0] * layout.plane_rows[0] ||
+	    layout.total_size < layout.plane_offset[1] + layout.plane_pitch[1] * layout.plane_rows[1])
+		return false;
+
+	if (!nvenc_frame_staging_layout_init(3840, 2160, 2, false, &layout) ||
+	    layout.plane_count != 2 || layout.plane_row_bytes[0] != 7680 ||
+	    layout.plane_row_bytes[1] != 7680 || layout.plane_pitch[0] % 64 ||
+	    layout.plane_pitch[1] % 64)
+		return false;
+
+	if (!nvenc_frame_staging_layout_init(2560, 1440, 1, true, &layout) ||
+	    layout.plane_count != 3 || layout.plane_rows[0] != 1440 ||
+	    layout.plane_rows[1] != 1440 || layout.plane_rows[2] != 1440 ||
+	    layout.plane_offset[0] >= layout.plane_offset[1] ||
+	    layout.plane_offset[1] >= layout.plane_offset[2])
+		return false;
+
+	if (nvenc_frame_staging_layout_init(3840, 2161, 1, false, &layout) ||
+	    nvenc_frame_staging_layout_init(0, 1080, 1, false, &layout) ||
+	    nvenc_frame_staging_layout_init(UINT32_MAX, UINT32_MAX, SIZE_MAX, true, &layout))
+		return false;
+
 	const uint32_t profile_capability_mask =
 		NVENC_PROFILE_MAIN | NVENC_PROFILE_HIGH | NVENC_PROFILE_MAIN10;
 	if (!nvenc_profile_mask_supports(profile_capability_mask, NVENC_PROFILE_MAIN) ||
