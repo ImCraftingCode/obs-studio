@@ -828,6 +828,15 @@ static bool iterative_selection_logic_tests()
 	    nvenc_frame_staging_layout_init(UINT32_MAX, UINT32_MAX, SIZE_MAX, true, &layout))
 		return false;
 
+	const size_t staging_budget = 64U * 1024U * 1024U;
+	if (nvenc_frame_staging_slot_count(12U * 1024U * 1024U, 64, staging_budget) != 3 ||
+	    nvenc_frame_staging_slot_count(32U * 1024U * 1024U, 64, staging_budget) != 2 ||
+	    nvenc_frame_staging_slot_count(96U * 1024U * 1024U, 64, staging_budget) != 1 ||
+	    nvenc_frame_staging_slot_count(12U * 1024U * 1024U, 2, staging_budget) != 2 ||
+	    nvenc_frame_staging_slot_count(0, 64, staging_budget) != 0 ||
+	    nvenc_frame_staging_slot_count(12U * 1024U * 1024U, 64, 0) != 0)
+		return false;
+
 	const uint32_t profile_capability_mask =
 		NVENC_PROFILE_MAIN | NVENC_PROFILE_HIGH | NVENC_PROFILE_MAIN10;
 	if (!nvenc_profile_mask_supports(profile_capability_mask, NVENC_PROFILE_MAIN) ||
