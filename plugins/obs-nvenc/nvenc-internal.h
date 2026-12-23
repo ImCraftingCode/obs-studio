@@ -149,7 +149,6 @@ struct nvenc_pipeline_stats {
 	uint64_t input_callbacks;
 	uint64_t texture_callback_failures;
 	uint64_t input_slots_unavailable;
-	uint64_t keyed_mutex_acquires;
 	uint64_t keyed_mutex_timeouts;
 	uint64_t keyed_mutex_failures;
 	uint64_t requests_queued;
