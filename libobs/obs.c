@@ -828,14 +828,6 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 
 void obs_free_video_mix(struct obs_core_video_mix *video)
 {
-	/* A failed external registration release means producer textures may still
-	 * be referenced by a driver context. Retain the entire mix rather than
-	 * destroy the backing GL objects or their owning synchronization state. */
-	if (video && video->gpu_encoder_cleanup_failed) {
-		blog(LOG_ERROR, "Retaining a video mix because GPU encoder texture cleanup failed.");
-		return;
-	}
-
 	if (video->video) {
 		video_output_close(video->video);
 		video->video = NULL;
@@ -848,6 +840,15 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		video->texture_rendered = false;
 		memset(video->textures_copied, 0, sizeof(video->textures_copied));
 		video->texture_converted = false;
+
+		/* A failed external registration release means producer textures may
+		 * still be referenced by a driver context. Close the video producer and
+		 * release its render resources, but retain the GPU pool and its owning
+		 * synchronization state rather than destroying backing GL objects. */
+		if (video->gpu_encoder_cleanup_failed) {
+			blog(LOG_ERROR, "Retaining a video mix because GPU encoder texture cleanup failed.");
+			return;
+		}
 
 		if (video->gpu_encoder_lifecycle_mutex_initialized) {
 			pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
