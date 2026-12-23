@@ -20,10 +20,10 @@
 
 ## Current repository snapshot
 
-- Snapshot HEAD before the responsive workspace follow-up: `b8e37a87439eea2121ed3624252c281fbd5bd3d0`.
+- Snapshot HEAD immediately before the current non-blocking render and drain follow-up: `f3db290bb92cd47cb4611dde33576f5c6901965f`.
 - PR #3 is open, draft, and based on `work/nvenc-sdk-13.1`.
 - No local checkout or local build environment is available in this execution session. Repository edits use complete GitHub file contents, Git objects and expected-HEAD updates.
-- The SDK base and PR #2 head both resolve to `07b4d6cef4b0c43d7c6a7ffbf01970d0a036315c`; `master` resolves to `8057a2e642bd3700d3ace9dce987e12d3c99b0b8`. These are recorded read-only reference SHAs; recheck before final reporting.
+- The SDK base currently resolves to `df30093c57d18840b4d55117a8bce264638e457d`; `master` resolves to `8057a2e642bd3700d3ace9dce987e12d3c99b0b8`. Recheck PR #2 and both refs before final reporting.
 - The last checked compare before the responsive workspace follow-up had 234 commits ahead, 0 behind, and 24 changed files. Refresh before final report.
 - The PR head has no associated Actions runs and no combined commit status checks. Absence is not a CI pass.
 
@@ -42,6 +42,7 @@
 
 - The shared GPU encoder render path no longer blocks on `gpu_encoder_mutex`. It uses `pthread_mutex_trylock`; on contention it drops the current `obs_vframe_info` batch and increments the texture-encoder skipped-frame counter for every due frame. The Windows keyed-mutex acquire remains a zero-timeout poll. This keeps encoder queue contention out of the render-frame critical path rather than converting it into frame latency.
 - If OBS cannot create `end_data_capture_thread`, the drain is queued on the existing destruction worker with a strong output reference. The caller executes the drain inline only when no valid output reference or destruction-queue hand-off is available, which is the last-resort path when no worker can accept the work.
+- The iterative measurement wait has only two call sites, both inside `nvenc_iterative_flush_frames()` (before and during final drain). Active iterative frame callbacks do not call this wait; they submit/poll without blocking (`NV_ENC_LOCK_BITSTREAM.doNotWait = true`). The remaining condition waits and bounded retry back-off apply to flush/teardown and the dedicated NVENC workers, not the render-frame callback.
 - Seed frame (first picture, F1=0 per SDK table) is submitted via nvenc_encode_base without DISABLE_ENC_STATE_ADVANCE. It now claims its output-ring slot with the same per-slot ownership used by later candidates, so drain release is uniform.
 
 - The OBS encoder flush callback is appended to the encoder-info structure; registration/copying is size-aware. Stop disconnects input, repeatedly drains delayed packets while output callbacks remain registered, and destroys the encoder context afterward.
@@ -90,8 +91,9 @@
 - [x] Increase the first-run Settings dialog size based on available screen dimensions and persist the user's selected width/height in the OBS user config.
 - [ ] Review and improve section-specific and focused-control help text where existing OBS tooltips/What's This content is incomplete; generic fallback copy is intentionally used where no source description exists.
 - [x] Add the first responsive workspace prototype for Advanced > Recording > Standard: resizable section navigation, independently scrollable centre content, section-aware context inspector, compact section selector at narrow widths, and responsive inspector collapse. Existing control widgets are moved rather than recreated; the dialog action area remains in its existing fixed position.
-- [ ] Extend the workspace pattern to Simple mode, Advanced Streaming/Audio/Replay Buffer and Advanced Recording FFmpeg mode.
-- [ ] Improve the inspector from section-level context to focused-control context where property descriptions/tooltips are available.
+- [x] Keep shared section navigation available in Simple Output and Advanced Streaming/Audio/Replay Buffer. The outer Settings workspace rebuilds its section rail from the visible top-level groups after page, tab and stacked-page changes; inactive tab content is excluded.
+- [ ] Add a recording-specific three-pane workspace to Advanced Recording FFmpeg mode. The specialised nested workspace currently covers Standard recording mode only.
+- [x] Improve the inspector from section-level context to focused-control context where property descriptions/tooltips are available. The shared focus-change handler resolves the focused widget, title/label, What's This/tooltip description and a non-sensitive current value summary; line-edit contents are not exposed.
 - [x] Add an NVENC B-frame-reference availability explanation for the common zero-B-frame, unsupported-device and UHQ-owned states.
 - [ ] Continue the broader disabled-state reason review across other encoder property views (AMD AMF, Intel QSV, software and other available backends) without introducing false hardware restrictions.
 - [x] Review the complete PR diff for omissions, stale code paths and unrelated changes; remove superseded paths. No remaining iterative TODOs or single-packet scratch; legacy option migration is intentional and separate.
@@ -101,10 +103,11 @@
 
 - Source was inspected through GitHub file/commit APIs; no local checkout/build environment was available.
 - The render-path lock removal and asynchronous end-data-capture fallback were re-read from the committed branch after editing. These are source inspections only; no local compile or test was run.
+- The deferred task completion ordering was re-read after a follow-up race correction: task-queue drains clear `end_data_capture_thread_active` before signalling `stopping_event`, while the joinable pthread path preserves signal-before-clear ordering. Source-level invariant checks confirmed this ordering and the render-path try-lock/skip-counter changes; no local compile or test was run.
 - SDK 13.1 Programming Guide sections 8.18, 8.19 and 8.22, the SDK 13.1 Read Me's AppEncQual description, and the vendored `nvEncodeAPI.h` have been checked for state-buffer limits, PTD frame association, AV1 non-displayable/overlay behavior, external lookahead, temporal filtering, UHQ and rate-control semantics.
 - The currently retrievable GitHub sample source was identified as stale relative to the SDK 13.1 Read Me; see the correction above.
 
-- The responsive workspace is currently limited to Advanced Recording with the Standard recording type. Simple mode retains its tabbed presentation, and the FFmpeg recording type retains its previous page layout. The right inspector currently summarizes the selected section; focused-control detail is a follow-up.
+- The specialised nested recording workspace (Files / Tracks / Encoder) is currently limited to Advanced Recording > Standard. Simple Output and Advanced Streaming/Audio/Replay Buffer still participate in the shared outer Settings workspace and its visible-group section navigation. Advanced Recording > FFmpeg does not yet have the specialised nested workspace. The inspector follows the focused control when the control or its section provides source help metadata; the broader help-text coverage remains open.
 - The shared Settings shell and size persistence were added after the previous snapshot. Source-level brace and symbol-presence checks were performed, but Qt `uic`, compilation and runtime validation have not been run for this UI redesign.
 - No local compilation, static analysis, formatter or unit test has run in this session. No PR Actions runs or combined statuses were returned for the current checked PR head. Do not report these as passed.
 - No GPU/gameplay hardware tests have been run; those remain for the repository owner after source work is complete.
