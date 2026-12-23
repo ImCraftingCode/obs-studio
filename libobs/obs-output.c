@@ -2864,14 +2864,6 @@ static inline void stop_raw_audio(obs_output_t *output)
 	}
 }
 
-static void end_data_capture_task(void *data)
-{
-	obs_output_t *output = data;
-
-	end_data_capture_thread(output);
-	obs_output_release(output);
-}
-
 static void *end_data_capture_thread(void *data)
 {
 	encoded_callback_t encoded_callback;
@@ -2914,6 +2906,14 @@ static void *end_data_capture_thread(void *data)
 	os_atomic_set_bool(&output->end_data_capture_thread_active, false);
 
 	return NULL;
+}
+
+static void end_data_capture_task(void *data)
+{
+	obs_output_t *output = data;
+
+	end_data_capture_thread(output);
+	obs_output_release(output);
 }
 
 static void obs_output_end_data_capture_internal(obs_output_t *output, bool signal)
