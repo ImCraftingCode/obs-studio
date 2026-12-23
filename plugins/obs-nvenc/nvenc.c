@@ -3674,6 +3674,11 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 			return true;
 	}
 
+	/* A candidate deferred by ring pressure or ENCODER_BUSY while frames
+	 * were arriving must still be submitted before the EOS drain begins. */
+	if (!nvenc_iterative_submit_pending_candidates(enc))
+		return false;
+
 	if (nvenc_iterative_eos_should_submit(enc->eos_sent, enc->encode_started,
 					       nvenc_iterative_find_unsubmitted(enc) != NULL)) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
