@@ -298,7 +298,14 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 	/* The producer releases this key before queueing the frame. A missing key
 	 * must not leave the GPU encoder thread blocked indefinitely. */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
+	/*
+	 * The graphics thread releases the keyed mutex before queueing this
+	 * frame, but the GPU may not have completed the hand-off when this
+	 * worker is scheduled. A zero-timeout acquire turns that normal
+	 * scheduling race into a permanent texture retirement. Keep the wait
+	 * bounded, but allow the producer/GPU queue time to make the key available.
+	 */
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 1000);
 	if (hr != S_OK) {
 		if (hr == WAIT_ABANDONED) {
 			error("AcquireSync reported an abandoned shared-texture mutex; the shared texture is no longer safe to use.");
