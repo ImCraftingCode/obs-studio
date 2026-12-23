@@ -258,6 +258,8 @@ static void *gpu_encode_thread(void *data)
 bool init_gpu_encoding(struct obs_core_video_mix *video)
 {
 	const struct video_output_info *info = video_output_get_info(video->video);
+	bool semaphore_initialized = false;
+	bool inactive_event_initialized = false;
 
 	video->gpu_encode_stop = false;
 
@@ -293,8 +295,10 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
 		goto fail;
+	semaphore_initialized = true;
 	if (os_event_init(&video->gpu_encode_inactive, OS_EVENT_TYPE_MANUAL) != 0)
 		goto fail;
+	inactive_event_initialized = true;
 	if (pthread_create(&video->gpu_encode_thread, NULL, gpu_encode_thread, video) != 0)
 		goto fail;
 
@@ -307,10 +311,24 @@ fail:
 	/*
 	 * Initialization can fail after allocating any prefix of the texture
 	 * pool or after creating only one synchronization primitive. Roll back
-	 * everything owned by this initialization attempt before returning;
-	 * callers must not need to distinguish partial from complete setup.
+	 * only primitives whose initialization completed successfully.
 	 */
-	free_gpu_encoding(video);
+	if (inactive_event_initialized) {
+		os_event_destroy(video->gpu_encode_inactive);
+		video->gpu_encode_inactive = NULL;
+	}
+	if (semaphore_initialized) {
+		os_sem_destroy(video->gpu_encode_semaphore);
+		video->gpu_encode_semaphore = NULL;
+	}
+
+	while (video->gpu_encoder_avail_queue.size) {
+		struct obs_tex_frame frame;
+		deque_pop_front(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
+		gs_texture_destroy(frame.tex);
+		gs_texture_destroy(frame.tex_uv);
+	}
+	deque_free(&video->gpu_encoder_avail_queue);
 	return false;
 }
 
