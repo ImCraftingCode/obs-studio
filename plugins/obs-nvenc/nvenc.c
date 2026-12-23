@@ -2168,6 +2168,8 @@ static void nvenc_destroy(void *data)
 	bfree(enc->header);
 	bfree(enc->sei);
 	bfree(enc->roi_map);
+	bfree(enc->iterative_candidate_map);
+	bfree(enc->iterative_recon_readback);
 
 #ifdef NVENC_13_0_OR_LATER
 	if (enc->mdi)
@@ -3013,15 +3015,20 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 		return false;
 	}
 
-	int8_t *candidate_map = bmalloc(params.qpDeltaMapSize);
-	if (!candidate_map) {
-		cuda_unmap_recon_surface(enc, recon);
-		nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
-		nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
-						   state_slot);
-		error("Failed to allocate QP delta map for iterative frame %u.", frame->frame_idx);
-		return false;
+	if (params.qpDeltaMapSize > enc->iterative_candidate_map_size) {
+		int8_t *candidate_map = brealloc(enc->iterative_candidate_map, params.qpDeltaMapSize);
+		if (!candidate_map) {
+			cuda_unmap_recon_surface(enc, recon);
+			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
+			nvenc_iterative_state_slot_release(enc->iterative_state_slots, enc->iterative_state_buffer_count,
+							   state_slot);
+			error("Failed to grow the reusable QP delta map for iterative frame %u.", frame->frame_idx);
+			return false;
+		}
+		enc->iterative_candidate_map = candidate_map;
+		enc->iterative_candidate_map_size = params.qpDeltaMapSize;
 	}
+	int8_t *candidate_map = enc->iterative_candidate_map;
 
 	for (uint32_t i = 0; i < params.qpDeltaMapSize; i++) {
 		int value = (int)params.qpDeltaMap[i] + qp_delta;
@@ -3034,7 +3041,6 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	params.qpDeltaMap = candidate_map;
 
 	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
-	bfree(candidate_map);
 
 	const uint32_t candidate_index = frame->candidate_submitted;
 	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
@@ -3362,12 +3368,18 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			return false;
 		}
 
-		uint8_t *reconstructed = bmalloc(reconstructed_pitch * (size_t)enc->cy);
-		if (!reconstructed) {
-			bfree(output.data);
-			error("Failed to allocate iterative reconstructed-frame readback.");
-			return false;
+		const size_t reconstructed_size = reconstructed_pitch * (size_t)enc->cy;
+		if (reconstructed_size > enc->iterative_recon_readback_size) {
+			uint8_t *readback = brealloc(enc->iterative_recon_readback, reconstructed_size);
+			if (!readback) {
+				bfree(output.data);
+				error("Failed to grow the reusable iterative reconstructed-frame readback buffer.");
+				return false;
+			}
+			enc->iterative_recon_readback = readback;
+			enc->iterative_recon_readback_size = reconstructed_size;
 		}
+		uint8_t *reconstructed = enc->iterative_recon_readback;
 
 		double psnr = 0.0;
 		if (!cuda_unmap_recon_surface(enc, recon)) {
@@ -3391,7 +3403,6 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 			psnr = nvenc_measure_luma_psnr(&source, reconstructed, reconstructed_pitch,
 						       enc->cx, enc->cy, ten_bit);
 		}
-		bfree(reconstructed);
 
 		if (!skipped_output && psnr < 0.0) {
 			bfree(output.data);
