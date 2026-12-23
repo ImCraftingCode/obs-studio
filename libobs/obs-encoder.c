@@ -863,10 +863,10 @@ static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	if (!encoder->context.data || !encoder->media)
 		return true;
 
-	/* A queued failure owns shutdown of this connection generation. Do not
-	 * register a fresh callback while its output teardown is in progress. */
-	if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) ==
-	    os_atomic_load_long(&encoder->connection_generation))
+	/* A queued failure task owns shutdown until it has completed. Do not
+	 * allow a stop/restart cycle to advance the connection generation while
+	 * the task still holds only the encoder reference as its payload. */
+	if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) != -1)
 		return true;
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);

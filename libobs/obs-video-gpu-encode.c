@@ -74,8 +74,7 @@ static void *gpu_encode_thread(void *data)
 
 			/* Once a failure task is queued, this encoder must not be
 			 * invoked again while the deferred shutdown is pending. */
-			if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) ==
-			    os_atomic_load_long(&encoder->connection_generation)) {
+			if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) != -1) {
 				obs_encoder_release(encoder);
 				continue;
 			}
