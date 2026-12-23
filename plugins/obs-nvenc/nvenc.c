@@ -2326,6 +2326,13 @@ bool nvenc_wait_for_output_slot(struct nvenc_data *enc)
 	return available;
 }
 
+/*
+ * NVENC asynchronous mode follows the SDK's two-thread model:
+ * the OBS encoder thread submits frames without waiting, while this worker
+ * waits for completion events and performs bitstream retrieval. Keeping
+ * submission on the OBS thread also keeps DirectX resource handling on the
+ * graphics/encoder path instead of introducing another device-owning thread.
+ */
 static void *nvenc_output_thread(void *data)
 {
 	struct nvenc_data *enc = data;
@@ -3875,6 +3882,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		}
 	}
 
+	/*
+	 * NvEncEncodePicture is the non-blocking submission half of NVENC's
+	 * asynchronous pipeline. Keep it on the producer/OBS encoder thread;
+	 * nvenc_output_thread owns all completion waits and bitstream locks.
+	 * This common entry point is shared by the D3D11, CUDA and OpenGL paths.
+	 */
 	NVENCSTATUS err = nvenc_encode_picture_retry(enc, &params);
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
