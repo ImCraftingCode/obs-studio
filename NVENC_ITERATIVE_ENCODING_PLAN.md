@@ -20,11 +20,11 @@
 
 ## Current repository snapshot
 
-- Snapshot HEAD immediately before the current non-blocking render and drain follow-up: `f3db290bb92cd47cb4611dde33576f5c6901965f`.
+- Latest checked branch HEAD after the detached output-drain lifecycle correction: `515d3b7a780b5c29a3be6c8c359b408e472e538c`.
 - PR #3 is open, draft, and based on `work/nvenc-sdk-13.1`.
 - No local checkout or local build environment is available in this execution session. Repository edits use complete GitHub file contents, Git objects and expected-HEAD updates.
 - The SDK base currently resolves to `df30093c57d18840b4d55117a8bce264638e457d`; `master` resolves to `8057a2e642bd3700d3ace9dce987e12d3c99b0b8`. Recheck PR #2 and both refs before final reporting.
-- The last checked compare before the responsive workspace follow-up had 234 commits ahead, 0 behind, and 24 changed files. Refresh before final report.
+- Latest compare against `work/nvenc-sdk-13.1`: 533 commits ahead, 0 behind, and 74 changed files.
 - The PR head has no associated Actions runs and no combined commit status checks. Absence is not a CI pass.
 
 ## Required behavior
