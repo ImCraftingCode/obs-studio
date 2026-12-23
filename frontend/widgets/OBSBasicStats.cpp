@@ -260,9 +260,27 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageProducerWait = new QLabel(storageGroup);
 	storageProducerWait->setWordWrap(true);
 	addStorageLabel("Basic.Stats.Storage.ProducerWait", storageProducerWait);
+	storageAudioPipeline = new QLabel(storageGroup);
+	storageAudioPipeline->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.AudioPipeline", storageAudioPipeline);
+
+	audioGroup = new QGroupBox(QTStr("Basic.Stats.Audio.Title"), this);
+	auto *audioLayout = new QVBoxLayout(audioGroup);
+	audioStatus = new QLabel(QTStr("Basic.Stats.Audio.Empty"), audioGroup);
+	audioStatus->setWordWrap(true);
+	audioLayout->addWidget(audioStatus);
+	for (int i = 0; i < 12; i++) {
+		AudioStatsRow row;
+		row.label = new QLabel(audioGroup);
+		row.label->setWordWrap(true);
+		row.label->hide();
+		audioLayout->addWidget(row.label);
+		audioStatsRows.push_back(row);
+	}
 
 	QVBoxLayout *outputContainerLayout = new QVBoxLayout();
 	outputContainerLayout->addWidget(storageGroup);
+	outputContainerLayout->addWidget(audioGroup);
 	outputContainerLayout->addLayout(outputLayout);
 	outputContainerLayout->addStretch();
 
@@ -400,6 +418,7 @@ void OBSBasicStats::Update()
 	OBSOutputAutoRelease recOutput = obs_frontend_get_recording_output();
 
 	UpdateStorageStats(recOutput);
+	UpdateAudioStats(strOutput, recOutput);
 
 	if (!strOutput && !recOutput) {
 		return;
@@ -570,6 +589,7 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		storageWriterThroughput->setText(QStringLiteral("—"));
 		storageWriterLatency->setText(QStringLiteral("—"));
 		storageProducerWait->setText(QStringLiteral("—"));
+		storageAudioPipeline->setText(QStringLiteral("—"));
 		setClasses(storageStatus, "");
 		storageSampleValid = false;
 		storageOutputName.clear();
@@ -628,6 +648,12 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const uint64_t currentProducerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_current_producer_wait_ns"));
 	const bool producerWaiting = calldata_bool(&cd, "writer_producer_waiting");
 	const bool writerError = calldata_bool(&cd, "writer_error");
+	const uint64_t audioQueuePackets = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_queue_packets"));
+	const uint64_t audioInFlightPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_in_flight_packets"));
+	const uint64_t audioQueued = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_queued"));
+	const uint64_t audioMuxed = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_submitted_to_muxer"));
+	const uint64_t audioDiscarded = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_discarded"));
+	const uint64_t audioRejected = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_rejected"));
 	calldata_free(&cd);
 
 	if (!active) {
@@ -642,6 +668,13 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	storageDestination->setText(destination);
 	storageDestination->setToolTip(destination);
 	storageProfile->setText(StorageProfileText(profile));
+	storageAudioPipeline->setText(
+		QTStr("Basic.Stats.Storage.AudioPipelineValue")
+			.arg((qulonglong)audioQueued)
+			.arg((qulonglong)audioMuxed)
+			.arg((qulonglong)(audioQueuePackets + audioInFlightPackets))
+			.arg((qulonglong)audioDiscarded)
+			.arg((qulonglong)audioRejected));
 
 	const uint64_t writerPending = writerQueued + writerInFlight;
 	storageWorkerQueueProgress->setValue(StorageUsagePercent(queueBytes, queueLimit));
@@ -838,9 +871,146 @@ void OBSBasicStats::Reset()
 
 	outputLabels[0].Reset(strOutput);
 	outputLabels[1].Reset(recOutput);
+	ResetAudioStats(strOutput, recOutput);
 	storageSampleValid = false;
 	storageObservedPeakWriterBytes = 0;
 	Update();
+}
+
+void OBSBasicStats::ResetAudioStats(obs_output_t *stream, obs_output_t *record)
+{
+	QList<obs_encoder_t *> encoders;
+	auto collect = [&encoders](obs_output_t *output) {
+		if (!output)
+			return;
+		for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+			obs_encoder_t *encoder = obs_output_get_audio_encoder(output, i);
+			if (encoder && !encoders.contains(encoder))
+				encoders.push_back(encoder);
+		}
+	};
+	collect(stream);
+	collect(record);
+	for (obs_encoder_t *encoder : encoders)
+		obs_encoder_reset_audio_stats(encoder);
+	for (auto &row : audioStatsRows) {
+		row.encoderIdentity = 0;
+		row.lastInputSamples = 0;
+		row.lastPackets = 0;
+		row.lastBytes = 0;
+		row.lastSampleNs = 0;
+	}
+}
+
+void OBSBasicStats::UpdateAudioStats(obs_output_t *stream, obs_output_t *record)
+{
+	struct AudioEncoderEntry {
+		obs_encoder_t *encoder;
+		QString outputNames;
+	};
+	QList<AudioEncoderEntry> entries;
+	auto collect = [&entries](obs_output_t *output, const QString &outputName) {
+		if (!output)
+			return;
+		for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+			obs_encoder_t *encoder = obs_output_get_audio_encoder(output, i);
+			if (!encoder)
+				continue;
+			int found = -1;
+			for (int j = 0; j < entries.size(); j++) {
+				if (entries[j].encoder == encoder) {
+					found = j;
+					break;
+				}
+			}
+			if (found < 0)
+				entries.push_back({encoder, outputName});
+			else if (!entries[found].outputNames.contains(outputName))
+				entries[found].outputNames += QStringLiteral(" + ") + outputName;
+		}
+	};
+	collect(stream, QTStr("Basic.Stats.Output.Stream"));
+	collect(record, QTStr("Basic.Stats.Output.Recording"));
+	audioStatus->setText(entries.isEmpty()
+		? QTStr("Basic.Stats.Audio.Empty")
+		: QTStr("Basic.Stats.Audio.Monitoring").arg(entries.size()));
+
+	const uint64_t nowNs = os_gettime_ns();
+	for (int i = 0; i < audioStatsRows.size(); i++) {
+		AudioStatsRow &row = audioStatsRows[i];
+		if (i >= entries.size()) {
+			row.encoderIdentity = 0;
+			row.lastInputSamples = 0;
+			row.lastPackets = 0;
+			row.lastBytes = 0;
+			row.lastSampleNs = 0;
+			row.label->clear();
+			row.label->hide();
+			continue;
+		}
+
+		obs_encoder_t *encoder = entries[i].encoder;
+		struct obs_encoder_audio_stats stats = {};
+		if (!obs_encoder_get_audio_stats(encoder, &stats)) {
+			row.label->setText(QString("%1: audio statistics unavailable.").arg(obs_encoder_get_name(encoder)));
+			row.label->show();
+			continue;
+		}
+
+		const quintptr identity = reinterpret_cast<quintptr>(encoder);
+		const uint32_t sampleRate = obs_encoder_get_sample_rate(encoder);
+		const size_t frameSize = obs_encoder_get_frame_size(encoder);
+		const bool resetSample = row.encoderIdentity != identity || !row.lastSampleNs ||
+			stats.input_samples < row.lastInputSamples || stats.packets_produced < row.lastPackets ||
+			stats.bytes_produced < row.lastBytes || nowNs <= row.lastSampleNs;
+		long double elapsed = 0.0l, inputRate = 0.0l, packetRate = 0.0l, outputKbps = 0.0l;
+		if (!resetSample) {
+			elapsed = (long double)(nowNs - row.lastSampleNs) / 1000000000.0l;
+			if (elapsed > 0.0l) {
+				inputRate = (long double)(stats.input_samples - row.lastInputSamples) / elapsed;
+				packetRate = (long double)(stats.packets_produced - row.lastPackets) / elapsed;
+				outputKbps = (long double)(stats.bytes_produced - row.lastBytes) * 8.0l / elapsed / 1000.0l;
+			}
+		}
+		row.encoderIdentity = identity;
+		row.lastInputSamples = stats.input_samples;
+		row.lastPackets = stats.packets_produced;
+		row.lastBytes = stats.bytes_produced;
+		row.lastSampleNs = nowNs;
+
+		const long double bufferedMs = sampleRate ? (long double)stats.buffered_samples * 1000.0l / sampleRate : 0.0l;
+		const long double peakBufferedMs = sampleRate ? (long double)stats.peak_buffered_samples * 1000.0l / sampleRate : 0.0l;
+		const long double encodeAvgMs = stats.encode_calls
+			? (long double)stats.encode_time_ns_total / stats.encode_calls / 1000000.0l : 0.0l;
+		const long double encodeMaxMs = (long double)stats.encode_time_ns_max / 1000000.0l;
+		const long double receiveAvgMs = stats.input_callbacks
+			? (long double)stats.receive_callback_time_ns_total / stats.input_callbacks / 1000000.0l : 0.0l;
+		const long double dispatchAvgMs = stats.packet_dispatches
+			? (long double)stats.packet_dispatch_time_ns_total / stats.packet_dispatches / 1000000.0l : 0.0l;
+		const long double dispatchMaxMs = (long double)stats.packet_dispatch_time_ns_max / 1000000.0l;
+
+		QString line = QTStr("Basic.Stats.Audio.Row")
+			.arg(entries[i].outputNames, QString::fromUtf8(obs_encoder_get_name(encoder)))
+			.arg((qulonglong)obs_encoder_get_mixer_index(encoder) + 1)
+			.arg(QString::fromUtf8(obs_encoder_get_codec(encoder)))
+			.arg(sampleRate).arg((qulonglong)frameSize)
+			.arg((double)inputRate, 0, 'f', 0)
+			.arg((double)bufferedMs, 0, 'f', 2).arg((double)peakBufferedMs, 0, 'f', 2)
+			.arg((qulonglong)stats.sync_wait_callbacks).arg((qulonglong)stats.sync_wait_samples)
+			.arg((qulonglong)stats.paused_samples)
+			.arg((qulonglong)stats.encode_calls).arg((qulonglong)stats.encode_failures)
+			.arg((double)encodeAvgMs, 0, 'f', 3).arg((double)encodeMaxMs, 0, 'f', 3)
+			.arg((double)receiveAvgMs, 0, 'f', 3)
+			.arg((double)packetRate, 0, 'f', 1).arg((double)outputKbps, 0, 'f', 1)
+			.arg((qulonglong)stats.packets_produced).arg((qulonglong)stats.bytes_produced)
+			.arg((double)dispatchAvgMs, 0, 'f', 3).arg((double)dispatchMaxMs, 0, 'f', 3)
+			.arg((qulonglong)stats.packet_callback_invocations)
+			.arg((qulonglong)stats.flush_calls).arg((qulonglong)stats.flush_packets)
+			.arg((qulonglong)stats.flush_failures).arg((qulonglong)stats.flush_drained)
+			.arg((qulonglong)stats.trailing_samples_on_stop);
+		row.label->setText(line);
+		row.label->show();
+	}
 }
 
 void OBSBasicStats::OutputLabels::Update(obs_output_t *output, bool rec)

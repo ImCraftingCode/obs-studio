@@ -19,6 +19,8 @@
 #include "obs-internal.h"
 #include "util/util_uint64.h"
 
+#include <inttypes.h>
+
 #define encoder_active(encoder) os_atomic_load_bool(&encoder->active)
 #define set_encoder_active(encoder, val) os_atomic_set_bool(&encoder->active, val)
 
@@ -85,6 +87,7 @@ enum obs_module_load_state obs_encoder_load_state(const char *id)
 static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data_t *settings, obs_data_t *hotkey_data)
 {
 	pthread_mutex_init_value(&encoder->init_mutex);
+	pthread_mutex_init_value(&encoder->audio_stats_mutex);
 	pthread_mutex_init_value(&encoder->callbacks_mutex);
 	pthread_mutex_init_value(&encoder->outputs_mutex);
 	pthread_mutex_init_value(&encoder->pause.mutex);
@@ -94,6 +97,8 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	if (!obs_context_data_init(&encoder->context, OBS_OBJ_TYPE_ENCODER, settings, name, NULL, hotkey_data, false))
 		return false;
 	if (pthread_mutex_init_recursive(&encoder->init_mutex) != 0)
+		return false;
+	if (pthread_mutex_init(&encoder->audio_stats_mutex, NULL) != 0)
 		return false;
 	if (pthread_mutex_init_recursive(&encoder->callbacks_mutex) != 0)
 		return false;
@@ -220,6 +225,37 @@ static inline void get_video_info(struct obs_encoder *encoder, struct video_scal
 		info->height = voi->height;
 	}
 }
+
+static inline bool gpu_encode_available(const struct obs_encoder *encoder)
+{static uint64_t audio_buffered_samples(const struct obs_encoder *encoder)
+{
+	if (!encoder || !encoder->blocksize || !encoder->planes)
+		return 0;
+	return encoder->audio_input_buffer[0].size / encoder->blocksize;
+}
+
+static void audio_stats_reset_internal(struct obs_encoder *encoder)
+{
+	const uint64_t buffered = audio_buffered_samples(encoder);
+	pthread_mutex_lock(&encoder->audio_stats_mutex);
+	memset(&encoder->audio_stats, 0, sizeof(encoder->audio_stats));
+	encoder->audio_stats.buffered_samples = buffered;
+	encoder->audio_stats.peak_buffered_samples = buffered;
+	pthread_mutex_unlock(&encoder->audio_stats_mutex);
+}
+
+static void audio_stats_record_stop_buffer(struct obs_encoder *encoder)
+{
+	const uint64_t trailing = audio_buffered_samples(encoder);
+	pthread_mutex_lock(&encoder->audio_stats_mutex);
+	encoder->audio_stats.buffered_samples = trailing;
+	encoder->audio_stats.trailing_samples_on_stop = trailing;
+	if (trailing > encoder->audio_stats.peak_buffered_samples)
+		encoder->audio_stats.peak_buffered_samples = trailing;
+	pthread_mutex_unlock(&encoder->audio_stats_mutex);
+}
+
+static void log_audio_pipeline_stats(obs_encoder_t *encoder);
 
 static inline bool gpu_encode_available(const struct obs_encoder *encoder)
 {
@@ -383,6 +419,7 @@ static bool add_connection(struct obs_encoder *encoder)
 		struct audio_convert_info audio_info = {0};
 		get_audio_info(encoder, &audio_info);
 
+		audio_stats_reset_internal(encoder);
 		audio_output_connect(encoder->media, encoder->mixer_idx, &audio_info, receive_audio, encoder);
 	} else {
 		struct video_scale_info info = {0};
@@ -530,6 +567,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 		da_free(encoder->roi);
 		da_free(encoder->encoder_packet_times);
 		pthread_mutex_destroy(&encoder->init_mutex);
+		pthread_mutex_destroy(&encoder->audio_stats_mutex);
 		pthread_mutex_destroy(&encoder->callbacks_mutex);
 		pthread_mutex_destroy(&encoder->outputs_mutex);
 		pthread_mutex_destroy(&encoder->pause.mutex);
@@ -951,7 +989,13 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 		 * while draining encoder-internal delay.
 		 */
 		remove_connection(encoder, false);
-		flush_encoder(encoder);
+		if (encoder->info.type == OBS_ENCODER_AUDIO) {
+			audio_stats_record_stop_buffer(encoder);
+			flush_encoder(encoder);
+			log_audio_pipeline_stats(encoder);
+		} else {
+			flush_encoder(encoder);
+		}
 
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 		idx = get_callback_idx(encoder, new_packet, param);
@@ -1264,6 +1308,30 @@ size_t obs_encoder_get_mixer_index(const obs_encoder_t *encoder)
 	}
 
 	return encoder->mixer_idx;
+}
+
+bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_get_audio_stats") || !stats ||
+	    encoder->info.type != OBS_ENCODER_AUDIO)
+		return false;
+	pthread_mutex_lock((pthread_mutex_t *)&encoder->audio_stats_mutex);
+	*stats = encoder->audio_stats;
+	pthread_mutex_unlock((pthread_mutex_t *)&encoder->audio_stats_mutex);
+	return true;
+}
+
+void obs_encoder_reset_audio_stats(obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_reset_audio_stats") ||
+	    encoder->info.type != OBS_ENCODER_AUDIO)
+		return;
+	pthread_mutex_lock(&encoder->audio_stats_mutex);
+	const uint64_t buffered = encoder->audio_stats.buffered_samples;
+	memset(&encoder->audio_stats, 0, sizeof(encoder->audio_stats));
+	encoder->audio_stats.buffered_samples = buffered;
+	encoder->audio_stats.peak_buffered_samples = buffered;
+	pthread_mutex_unlock(&encoder->audio_stats_mutex);
 }
 
 void obs_encoder_set_video(obs_encoder_t *encoder, video_t *video)
@@ -1606,7 +1674,19 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 				     pkt->pts);
 		}
 
+		const bool audio_packet = encoder->info.type == OBS_ENCODER_AUDIO;
+		uint64_t audio_dispatch_start_ns = 0;
+		size_t audio_callback_count = 0;
+		if (audio_packet) {
+			pthread_mutex_lock(&encoder->audio_stats_mutex);
+			encoder->audio_stats.packets_produced++;
+			encoder->audio_stats.bytes_produced += pkt->size;
+			pthread_mutex_unlock(&encoder->audio_stats_mutex);
+			audio_dispatch_start_ns = os_gettime_ns();
+		}
 		pthread_mutex_lock(&encoder->callbacks_mutex);
+		if (audio_packet)
+			audio_callback_count = encoder->callbacks.num;
 
 		for (size_t i = encoder->callbacks.num; i > 0; i--) {
 			struct encoder_callback *cb;
@@ -1615,6 +1695,16 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		}
 
 		pthread_mutex_unlock(&encoder->callbacks_mutex);
+		if (audio_packet) {
+			const uint64_t elapsed_ns = os_gettime_ns() - audio_dispatch_start_ns;
+			pthread_mutex_lock(&encoder->audio_stats_mutex);
+			encoder->audio_stats.packet_dispatches++;
+			encoder->audio_stats.packet_callback_invocations += audio_callback_count;
+			encoder->audio_stats.packet_dispatch_time_ns_total += elapsed_ns;
+			if (elapsed_ns > encoder->audio_stats.packet_dispatch_time_ns_max)
+				encoder->audio_stats.packet_dispatch_time_ns_max = elapsed_ns;
+			pthread_mutex_unlock(&encoder->audio_stats_mutex);
+		}
 
 		// Count number of video frames successfully encoded
 		if (pkt->type == OBS_ENCODER_VIDEO)
@@ -1635,18 +1725,70 @@ static void flush_encoder(struct obs_encoder *encoder)
 		packet.timebase_den = encoder->timebase_den;
 		packet.encoder = encoder;
 
-		if (!encoder->info.flush(encoder->context.data, &packet, &received)) {
+		const bool audio_encoder = encoder->info.type == OBS_ENCODER_AUDIO;
+		const uint64_t flush_start_ns = audio_encoder ? os_gettime_ns() : 0;
+		const bool flush_success = encoder->info.flush(encoder->context.data, &packet, &received);
+		if (audio_encoder) {
+			const uint64_t elapsed_ns = os_gettime_ns() - flush_start_ns;
+			pthread_mutex_lock(&encoder->audio_stats_mutex);
+			encoder->audio_stats.flush_calls++;
+			encoder->audio_stats.flush_time_ns_total += elapsed_ns;
+			if (elapsed_ns > encoder->audio_stats.flush_time_ns_max)
+				encoder->audio_stats.flush_time_ns_max = elapsed_ns;
+			if (!flush_success)
+				encoder->audio_stats.flush_failures++;
+			else if (received)
+				encoder->audio_stats.flush_packets++;
+			else
+				encoder->audio_stats.flush_drained++;
+			pthread_mutex_unlock(&encoder->audio_stats_mutex);
+		}
+		if (!flush_success) {
 			blog(LOG_ERROR, "Encoder '%s' failed while flushing delayed packets", encoder->context.name);
 			break;
 		}
 		if (!received)
 			break;
-
 		send_off_encoder_packet(encoder, true, true, &packet);
 	}
 }
 
 static const char *do_encode_name = "do_encode";
+static void log_audio_pipeline_stats(obs_encoder_t *encoder)
+{
+	struct obs_encoder_audio_stats stats = {0};
+	if (!obs_encoder_get_audio_stats(encoder, &stats))
+		return;
+	const uint64_t encode_avg = stats.encode_calls ? stats.encode_time_ns_total / stats.encode_calls / 1000 : 0;
+	const uint64_t dispatch_avg = stats.packet_dispatches ? stats.packet_dispatch_time_ns_total / stats.packet_dispatches / 1000 : 0;
+	const uint64_t receive_avg = stats.input_callbacks ? stats.receive_callback_time_ns_total / stats.input_callbacks / 1000 : 0;
+	const uint64_t flush_avg = stats.flush_calls ? stats.flush_time_ns_total / stats.flush_calls / 1000 : 0;
+	blog(LOG_INFO,
+	     "Audio encoder pipeline summary: encoder='%s' sample_rate=%u frame_size=%zu "
+	     "input_callbacks=%" PRIu64 " input_samples=%" PRIu64 " paused_samples=%" PRIu64
+	     " sync_wait_callbacks=%" PRIu64 " sync_wait_samples=%" PRIu64
+	     " buffered_samples=%" PRIu64 " peak_buffered_samples=%" PRIu64
+	     " trailing_samples_on_stop=%" PRIu64 " encode_calls=%" PRIu64
+	     " encode_samples=%" PRIu64 " encode_failures=%" PRIu64
+	     " encode_time_us(avg/max)=%" PRIu64 "/%" PRIu64
+	     " packets_produced=%" PRIu64 " bytes_produced=%" PRIu64
+	     " packet_dispatches=%" PRIu64 " packet_callback_invocations=%" PRIu64
+	     " packet_dispatch_us(avg/max)=%" PRIu64 "/%" PRIu64
+	     " receive_callback_us(avg/max)=%" PRIu64 "/%" PRIu64
+	     " flush_calls=%" PRIu64 " flush_packets=%" PRIu64
+	     " flush_failures=%" PRIu64 " flush_drained=%" PRIu64
+	     " flush_time_us(avg/max)=%" PRIu64 "/%" PRIu64,
+	     obs_encoder_get_name(encoder), obs_encoder_get_sample_rate(encoder), obs_encoder_get_frame_size(encoder),
+	     stats.input_callbacks, stats.input_samples, stats.paused_samples,
+	     stats.sync_wait_callbacks, stats.sync_wait_samples,
+	     stats.buffered_samples, stats.peak_buffered_samples, stats.trailing_samples_on_stop,
+	     stats.encode_calls, stats.encode_samples, stats.encode_failures, encode_avg, stats.encode_time_ns_max / 1000,
+	     stats.packets_produced, stats.bytes_produced, stats.packet_dispatches, stats.packet_callback_invocations,
+	     dispatch_avg, stats.packet_dispatch_time_ns_max / 1000, receive_avg, stats.receive_callback_time_ns_max / 1000,
+	     stats.flush_calls, stats.flush_packets, stats.flush_failures, stats.flush_drained, flush_avg,
+	     stats.flush_time_ns_max / 1000);
+}
+
 bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts)
 {
 	profile_start(do_encode_name);
@@ -1674,7 +1816,20 @@ bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const u
 	fer_ts = os_gettime_ns();
 
 	profile_start(encoder->profile_encoder_encode_name);
+	const uint64_t audio_encode_start_ns = encoder->info.type == OBS_ENCODER_AUDIO ? os_gettime_ns() : 0;
 	success = encoder->info.encode(encoder->context.data, frame, &pkt, &received);
+	if (encoder->info.type == OBS_ENCODER_AUDIO) {
+		const uint64_t elapsed_ns = os_gettime_ns() - audio_encode_start_ns;
+		pthread_mutex_lock(&encoder->audio_stats_mutex);
+		encoder->audio_stats.encode_calls++;
+		encoder->audio_stats.encode_samples += frame->frames;
+		encoder->audio_stats.encode_time_ns_total += elapsed_ns;
+		if (elapsed_ns > encoder->audio_stats.encode_time_ns_max)
+			encoder->audio_stats.encode_time_ns_max = elapsed_ns;
+		if (!success)
+			encoder->audio_stats.encode_failures++;
+		pthread_mutex_unlock(&encoder->audio_stats_mutex);
+	}
 	profile_end(encoder->profile_encoder_encode_name);
 
 	/* Generate and enqueue the frame timing metrics, namely
@@ -2030,32 +2185,57 @@ bool audio_pause_check(struct pause_data *pause, struct audio_data *data, size_t
 static const char *receive_audio_name = "receive_audio";
 static void receive_audio(void *param, size_t mix_idx, struct audio_data *in)
 {
+	const uint64_t callback_start_ns = os_gettime_ns();
 	profile_start(receive_audio_name);
-
 	struct obs_encoder *encoder = param;
 	struct audio_data audio = *in;
-
+	const uint32_t input_samples = audio.frames;
+	uint64_t paused_samples = 0, peak_buffered_samples = 0;
+	bool sync_wait = false;
 	if (!encoder->first_received) {
 		encoder->first_raw_ts = audio.timestamp;
 		encoder->first_received = true;
 		clear_audio(encoder);
 	}
-
-	if (audio_pause_check(&encoder->pause, &audio, encoder->samplerate))
+	if (audio_pause_check(&encoder->pause, &audio, encoder->samplerate)) {
+		paused_samples = input_samples;
 		goto end;
-
-	if (!buffer_audio(encoder, &audio))
-		goto end;
-
-	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
-		if (!send_audio_data(encoder)) {
-			break;
-		}
 	}
-
+	paused_samples = input_samples - audio.frames;
+	if (!buffer_audio(encoder, &audio)) {
+		sync_wait = true;
+		peak_buffered_samples = audio_buffered_samples(encoder);
+		goto end;
+	}
+	peak_buffered_samples = audio_buffered_samples(encoder);
+	while (encoder->audio_input_buffer[0].size >= encoder->framesize_bytes) {
+		if (!send_audio_data(encoder))
+			break;
+	}
 	UNUSED_PARAMETER(mix_idx);
 
 end:
+	{
+		const uint64_t buffered = audio_buffered_samples(encoder);
+		const uint64_t elapsed_ns = os_gettime_ns() - callback_start_ns;
+		pthread_mutex_lock(&encoder->audio_stats_mutex);
+		encoder->audio_stats.input_callbacks++;
+		encoder->audio_stats.input_samples += input_samples;
+		encoder->audio_stats.paused_samples += paused_samples;
+		if (sync_wait) {
+			encoder->audio_stats.sync_wait_callbacks++;
+			encoder->audio_stats.sync_wait_samples += audio.frames;
+		}
+		encoder->audio_stats.buffered_samples = buffered;
+		if (peak_buffered_samples > encoder->audio_stats.peak_buffered_samples)
+			encoder->audio_stats.peak_buffered_samples = peak_buffered_samples;
+		if (buffered > encoder->audio_stats.peak_buffered_samples)
+			encoder->audio_stats.peak_buffered_samples = buffered;
+		encoder->audio_stats.receive_callback_time_ns_total += elapsed_ns;
+		if (elapsed_ns > encoder->audio_stats.receive_callback_time_ns_max)
+			encoder->audio_stats.receive_callback_time_ns_max = elapsed_ns;
+		pthread_mutex_unlock(&encoder->audio_stats_mutex);
+	}
 	profile_end(receive_audio_name);
 }
 

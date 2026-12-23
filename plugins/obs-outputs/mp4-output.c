@@ -53,6 +53,7 @@ struct mp4_record_item {
 	size_t byte_size;
 	bool queue_accounted;
 	bool packet_ref_owned;
+	bool packet_muxed;
 	bool has_chapter_tick;
 	uint64_t chapter_cts;
 	struct encoder_packet packet;
@@ -108,6 +109,12 @@ struct mp4_output {
 	size_t record_mux_pending_peak_count;
 	size_t record_mux_pending_peak_bytes;
 	size_t record_retained_peak_bytes;
+	size_t audio_queue_packets, audio_queue_bytes;
+	size_t audio_in_flight_packets, audio_in_flight_bytes;
+	uint64_t audio_packets_queued, audio_bytes_queued;
+	uint64_t audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
+	uint64_t audio_packets_discarded, audio_bytes_discarded;
+	uint64_t audio_packets_rejected, audio_bytes_rejected;
 	bool record_queue_limit_reached;
 	bool record_fragment_limit_reached;
 	bool record_retained_limit_reached;
@@ -244,6 +251,12 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 			out->record_queue_tail = (out->record_queue_tail + 1) % MP4_RECORD_QUEUE_CAPACITY;
 			out->record_queue_count++;
 			out->record_queue_bytes += item->byte_size;
+			if (item->packet.type == OBS_ENCODER_AUDIO) {
+				out->audio_queue_packets++;
+				out->audio_queue_bytes += item->packet.size;
+				out->audio_packets_queued++;
+				out->audio_bytes_queued += item->packet.size;
+			}
 			if (out->record_queue_count > out->record_queue_peak_count)
 				out->record_queue_peak_count = out->record_queue_count;
 			if (out->record_queue_bytes > out->record_queue_peak_bytes)
@@ -292,6 +305,12 @@ static enum mp4_record_queue_result mp4_record_queue_packet(struct mp4_output *o
 
 	enum mp4_record_queue_result result = mp4_record_queue_push(out, &item);
 	if (result != MP4_RECORD_QUEUE_ACCEPTED) {
+		if (packet->type == OBS_ENCODER_AUDIO) {
+			pthread_mutex_lock(&out->record_queue_mutex);
+			out->audio_packets_rejected++;
+			out->audio_bytes_rejected += packet->size;
+			pthread_mutex_unlock(&out->record_queue_mutex);
+		}
 		obs_encoder_packet_release(&item.packet);
 		item.queue_accounted = false;
 		item.packet_ref_owned = false;
@@ -310,6 +329,14 @@ static void mp4_record_queue_complete_locked(struct mp4_output *out, struct mp4_
 		out->record_queue_in_flight_bytes -= item->byte_size;
 	else
 		out->record_queue_in_flight_bytes = 0;
+	if (item->packet.type == OBS_ENCODER_AUDIO) {
+		if (out->audio_in_flight_packets)
+			out->audio_in_flight_packets--;
+		if (item->packet.size <= out->audio_in_flight_bytes)
+			out->audio_in_flight_bytes -= item->packet.size;
+		else
+			out->audio_in_flight_bytes = 0;
+	}
 	item->queue_accounted = false;
 }
 
@@ -322,9 +349,18 @@ static void mp4_record_queue_complete(struct mp4_output *out, struct mp4_record_
 
 static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_item *item)
 {
+	const bool discarded_audio = item->packet_ref_owned && !item->packet_muxed &&
+		item->packet.type == OBS_ENCODER_AUDIO;
+	const size_t audio_bytes = item->packet.size;
 	if (item->packet_ref_owned) {
 		obs_encoder_packet_release(&item->packet);
 		item->packet_ref_owned = false;
+	}
+	if (discarded_audio) {
+		pthread_mutex_lock(&out->record_queue_mutex);
+		out->audio_packets_discarded++;
+		out->audio_bytes_discarded += audio_bytes;
+		pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 	mp4_record_queue_complete(out, item);
 }
@@ -619,6 +655,9 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	size_t muxer_bytes, muxer_packets, retained_bytes;
 	size_t queue_peak_bytes, queue_peak_packets, muxer_peak_bytes, muxer_peak_packets, retained_peak_bytes;
 	bool queue_accepting, queue_limit_reached, fragment_limit_reached, retained_limit_reached;
+	size_t audio_queue_packets, audio_queue_bytes, audio_in_flight_packets, audio_in_flight_bytes;
+	uint64_t audio_packets_queued, audio_bytes_queued, audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
+	uint64_t audio_packets_discarded, audio_bytes_discarded, audio_packets_rejected, audio_bytes_rejected;
 
 	pthread_mutex_lock(&out->record_queue_mutex);
 	queue_bytes = out->record_queue_bytes;
@@ -637,6 +676,18 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	queue_limit_reached = out->record_queue_limit_reached;
 	fragment_limit_reached = out->record_fragment_limit_reached;
 	retained_limit_reached = out->record_retained_limit_reached;
+	audio_queue_packets = out->audio_queue_packets;
+	audio_queue_bytes = out->audio_queue_bytes;
+	audio_in_flight_packets = out->audio_in_flight_packets;
+	audio_in_flight_bytes = out->audio_in_flight_bytes;
+	audio_packets_queued = out->audio_packets_queued;
+	audio_bytes_queued = out->audio_bytes_queued;
+	audio_packets_submitted_to_muxer = out->audio_packets_submitted_to_muxer;
+	audio_bytes_submitted_to_muxer = out->audio_bytes_submitted_to_muxer;
+	audio_packets_discarded = out->audio_packets_discarded;
+	audio_bytes_discarded = out->audio_bytes_discarded;
+	audio_packets_rejected = out->audio_packets_rejected;
+	audio_bytes_rejected = out->audio_bytes_rejected;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	struct buffered_file_serializer_stats writer = {0};
@@ -680,6 +731,18 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	calldata_set_int(cd, "writer_current_producer_wait_ns", (long long)writer.current_producer_wait_ns);
 	calldata_set_bool(cd, "writer_producer_waiting", writer.producer_waiting);
 	calldata_set_bool(cd, "writer_error", writer.output_error);
+	calldata_set_int(cd, "audio_queue_packets", (long long)audio_queue_packets);
+	calldata_set_int(cd, "audio_queue_bytes", (long long)audio_queue_bytes);
+	calldata_set_int(cd, "audio_in_flight_packets", (long long)audio_in_flight_packets);
+	calldata_set_int(cd, "audio_in_flight_bytes", (long long)audio_in_flight_bytes);
+	calldata_set_int(cd, "audio_packets_queued", (long long)audio_packets_queued);
+	calldata_set_int(cd, "audio_bytes_queued", (long long)audio_bytes_queued);
+	calldata_set_int(cd, "audio_packets_submitted_to_muxer", (long long)audio_packets_submitted_to_muxer);
+	calldata_set_int(cd, "audio_bytes_submitted_to_muxer", (long long)audio_bytes_submitted_to_muxer);
+	calldata_set_int(cd, "audio_packets_discarded", (long long)audio_packets_discarded);
+	calldata_set_int(cd, "audio_bytes_discarded", (long long)audio_bytes_discarded);
+	calldata_set_int(cd, "audio_packets_rejected", (long long)audio_packets_rejected);
+	calldata_set_int(cd, "audio_bytes_rejected", (long long)audio_bytes_rejected);
 }
 
 static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *output, enum mp4_flavor flavor)
@@ -748,7 +811,13 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 			 "out int writer_time_ns, out int writer_count, out int writer_max_time_ns, "
 			 "out int writer_producer_wait_ns, out int writer_producer_wait_count, "
 			 "out int writer_max_producer_wait_ns, out int writer_current_producer_wait_ns, "
-			 "out bool writer_producer_waiting, out bool writer_error)",
+			 "out bool writer_producer_waiting, out bool writer_error, "
+			 "out int audio_queue_packets, out int audio_queue_bytes, "
+			 "out int audio_in_flight_packets, out int audio_in_flight_bytes, "
+			 "out int audio_packets_queued, out int audio_bytes_queued, "
+			 "out int audio_packets_submitted_to_muxer, out int audio_bytes_submitted_to_muxer, "
+			 "out int audio_packets_discarded, out int audio_bytes_discarded, "
+			 "out int audio_packets_rejected, out int audio_bytes_rejected)",
 			 mp4_get_storage_stats, out);
 
 	UNUSED_PARAMETER(settings);
@@ -954,6 +1023,18 @@ static bool mp4_output_start(void *data)
 	out->record_mux_pending_peak_count = 0;
 	out->record_mux_pending_peak_bytes = 0;
 	out->record_retained_peak_bytes = 0;
+	out->audio_queue_packets = 0;
+	out->audio_queue_bytes = 0;
+	out->audio_in_flight_packets = 0;
+	out->audio_in_flight_bytes = 0;
+	out->audio_packets_queued = 0;
+	out->audio_bytes_queued = 0;
+	out->audio_packets_submitted_to_muxer = 0;
+	out->audio_bytes_submitted_to_muxer = 0;
+	out->audio_packets_discarded = 0;
+	out->audio_bytes_discarded = 0;
+	out->audio_packets_rejected = 0;
+	out->audio_bytes_rejected = 0;
 	out->record_queue_limit_reached = false;
 	out->record_fragment_limit_reached = false;
 	out->record_retained_limit_reached = false;
@@ -1209,6 +1290,11 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 	size_t pending_bytes = mp4_mux_get_pending_packet_bytes(out->muxer);
 	size_t pending_count = mp4_mux_get_pending_packet_count(out->muxer);
 	pthread_mutex_lock(&out->record_queue_mutex);
+	if (pkt->type == OBS_ENCODER_AUDIO) {
+		item->packet_muxed = true;
+		out->audio_packets_submitted_to_muxer++;
+		out->audio_bytes_submitted_to_muxer += pkt->size;
+	}
 	mp4_record_queue_complete_locked(out, item);
 	out->record_mux_pending_bytes = pending_bytes;
 	out->record_mux_pending_count = pending_count;
@@ -1400,6 +1486,34 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	memset(out->split_audio_seen, 0, sizeof(out->split_audio_seen));
 	out->split_audio_seen_count = 0;
 
+	uint64_t audio_queued, audio_queued_bytes, audio_muxed, audio_muxed_bytes;
+	uint64_t audio_discarded, audio_discarded_bytes, audio_rejected, audio_rejected_bytes;
+	size_t audio_queue_pending, audio_queue_pending_bytes, audio_in_flight, audio_in_flight_bytes;
+	pthread_mutex_lock(&out->record_queue_mutex);
+	audio_queued = out->audio_packets_queued;
+	audio_queued_bytes = out->audio_bytes_queued;
+	audio_muxed = out->audio_packets_submitted_to_muxer;
+	audio_muxed_bytes = out->audio_bytes_submitted_to_muxer;
+	audio_discarded = out->audio_packets_discarded;
+	audio_discarded_bytes = out->audio_bytes_discarded;
+	audio_rejected = out->audio_packets_rejected;
+	audio_rejected_bytes = out->audio_bytes_rejected;
+	audio_queue_pending = out->audio_queue_packets;
+	audio_queue_pending_bytes = out->audio_queue_bytes;
+	audio_in_flight = out->audio_in_flight_packets;
+	audio_in_flight_bytes = out->audio_in_flight_bytes;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+	blog(LOG_INFO,
+	     "[%s output: '%s'] Audio packet summary: queued=%" PRIu64 " queued_bytes=%" PRIu64
+	     " submitted_to_muxer=%" PRIu64 " submitted_bytes=%" PRIu64
+	     " discarded=%" PRIu64 " discarded_bytes=%" PRIu64
+	     " rejected=%" PRIu64 " rejected_bytes=%" PRIu64
+	     " queue_pending=%zu queue_pending_bytes=%zu in_flight=%zu in_flight_bytes=%zu.",
+	     out->muxer_flavor == FLAVOR_MOV ? "mov" : "mp4", obs_output_get_name(out->output),
+	     audio_queued, audio_queued_bytes, audio_muxed, audio_muxed_bytes,
+	     audio_discarded, audio_discarded_bytes, audio_rejected, audio_rejected_bytes,
+	     audio_queue_pending, audio_queue_pending_bytes, audio_in_flight, audio_in_flight_bytes);
+
 	if (out->muxer) {
 		bool finalise_success = mp4_mux_finalise(out->muxer);
 		if (serializer_get_pos(&out->serializer) == -1)
@@ -1484,6 +1598,16 @@ static void *mp4_record_worker_thread(void *data)
 			out->record_queue_bytes -= item.byte_size;
 			out->record_queue_in_flight_count++;
 			out->record_queue_in_flight_bytes += item.byte_size;
+			if (item.packet.type == OBS_ENCODER_AUDIO) {
+				if (out->audio_queue_packets)
+					out->audio_queue_packets--;
+				if (item.packet.size <= out->audio_queue_bytes)
+					out->audio_queue_bytes -= item.packet.size;
+				else
+					out->audio_queue_bytes = 0;
+				out->audio_in_flight_packets++;
+				out->audio_in_flight_bytes += item.packet.size;
+			}
 			have_item = true;
 			discard_item = out->record_discard_pending;
 		} else if (out->record_stop_requested) {

@@ -1388,6 +1388,8 @@ struct obs_encoder {
 	struct obs_encoder_info orig_info;
 
 	pthread_mutex_t init_mutex;
+	pthread_mutex_t audio_stats_mutex;
+	struct obs_encoder_audio_stats audio_stats;
 
 	uint32_t samplerate;
 	size_t planes;

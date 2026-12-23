@@ -45,6 +45,19 @@ enum obs_encoder_type {
 	OBS_ENCODER_AUDIO, /**< The encoder provides an audio codec */
 	OBS_ENCODER_VIDEO  /**< The encoder provides a video codec */
 };
+/** Cumulative measurements for the generic libobs audio-encoder path. Time values are nanoseconds. */
+struct obs_encoder_audio_stats {
+	uint64_t input_callbacks, input_samples, paused_samples;
+	uint64_t sync_wait_callbacks, sync_wait_samples;
+	uint64_t buffered_samples, peak_buffered_samples, trailing_samples_on_stop;
+	uint64_t encode_calls, encode_samples, encode_failures;
+	uint64_t encode_time_ns_total, encode_time_ns_max;
+	uint64_t packets_produced, bytes_produced, packet_dispatches, packet_callback_invocations;
+	uint64_t packet_dispatch_time_ns_total, packet_dispatch_time_ns_max;
+	uint64_t receive_callback_time_ns_total, receive_callback_time_ns_max;
+	uint64_t flush_calls, flush_packets, flush_failures, flush_drained;
+	uint64_t flush_time_ns_total, flush_time_ns_max;
+};
 
 /* encoder_packet_time is used for timestamping events associated
  * with each video frame. This is useful for deriving absolute

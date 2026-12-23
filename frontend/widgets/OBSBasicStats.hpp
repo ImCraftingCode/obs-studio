@@ -11,6 +11,7 @@
 class QLabel;
 class QGridLayout;
 class QProgressBar;
+class QGroupBox;
 
 class OBSBasicStats : public QFrame {
 	Q_OBJECT
@@ -37,6 +38,9 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageWriterThroughput = nullptr;
 	QLabel *storageWriterLatency = nullptr;
 	QLabel *storageProducerWait = nullptr;
+	QLabel *storageAudioPipeline = nullptr;
+	QGroupBox *audioGroup = nullptr;
+	QLabel *audioStatus = nullptr;
 
 	QLabel *renderTime = nullptr;
 	QLabel *skippedFrames = nullptr;
@@ -72,9 +76,21 @@ class OBSBasicStats : public QFrame {
 
 	QList<OutputLabels> outputLabels;
 
+	struct AudioStatsRow {
+		QPointer<QLabel> label;
+		quintptr encoderIdentity = 0;
+		uint64_t lastInputSamples = 0;
+		uint64_t lastPackets = 0;
+		uint64_t lastBytes = 0;
+		uint64_t lastSampleNs = 0;
+	};
+	QList<AudioStatsRow> audioStatsRows;
+
 	void AddOutputLabels(QString name);
 	void Update();
 	void UpdateStorageStats(obs_output_t *output);
+	void UpdateAudioStats(obs_output_t *stream, obs_output_t *record);
+	void ResetAudioStats(obs_output_t *stream, obs_output_t *record);
 
 	bool storageSampleValid = false;
 	QString storageOutputName;
