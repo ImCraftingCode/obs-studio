@@ -33,6 +33,24 @@ struct nvenc_frame_staging_layout {
 	uint32_t plane_count;
 };
 
+static inline uint32_t nvenc_frame_staging_slot_count(size_t frame_bytes, uint32_t input_surface_count,
+					  size_t pinned_memory_budget)
+{
+	if (!frame_bytes || !input_surface_count || !pinned_memory_budget)
+		return 0;
+
+	/* Keep the pool small for queue latency, but bound locked RAM by bytes
+	 * rather than multiplying large 4K/8K source frames by a fixed count. */
+	size_t slots = pinned_memory_budget / frame_bytes;
+	if (!slots)
+		slots = 1; /* One frame is the irreducible minimum. */
+	if (slots > 3)
+		slots = 3;
+	if (slots > input_surface_count)
+		slots = input_surface_count;
+	return (uint32_t)slots;
+}
+
 static inline bool nvenc_frame_staging_layout_init(uint32_t width, uint32_t height, size_t bytes_per_sample,
 					   bool yuv444, struct nvenc_frame_staging_layout *layout)
 {
