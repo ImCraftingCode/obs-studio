@@ -2322,16 +2322,17 @@ static void *nvenc_output_thread(void *data)
 #ifdef _WIN32
 		if (enc->async_enabled) {
 			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
-			HANDLE wait_handles[2] = {bs->completion_event, enc->output_stop_event};
+			/* Give shutdown priority if completion and stop become signalled together. */
+			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-			if (wait_result == WAIT_OBJECT_0 + 1) {
+			if (wait_result == WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 				break;
 			}
-			if (wait_result != WAIT_OBJECT_0) {
+			if (wait_result != WAIT_OBJECT_0 + 1) {
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
 				enc->output_failed = true;
