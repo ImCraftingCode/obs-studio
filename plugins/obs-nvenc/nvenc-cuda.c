@@ -98,9 +98,39 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	return true;
 }
 
+static void cuda_free_host_registrations(struct nvenc_data *enc)
+{
+	for (size_t i = 0; i < enc->host_registrations.num; i++) {
+		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
+		if (!registration->ptr)
+			continue;
+
+		if (cuda_error_check(enc, cu->cuMemHostUnregister(registration->ptr), __FUNCTION__,
+				     "cuMemHostUnregister(cached frame)"))
+			registration->ptr = NULL;
+	}
+
+	/* Any registration that the driver refuses to release is reclaimed with
+	 * the CUDA context below. Do not leave the DARRAY allocation behind. */
+	da_free(enc->host_registrations);
+	enc->host_registration_limit = 0;
+}
+
 void cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (enc->cu_ctx) {
+		/* Host registrations outlive individual frames and are released once
+		 * all input transfers and NVENC surface registrations have drained. */
+		if (enc->host_registrations.num) {
+			if (cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+					     "cuCtxPushCurrent(host registrations)")) {
+				cuda_free_host_registrations(enc);
+				if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
+						      "cuCtxPopCurrent(host registrations)"))
+					warn("Failed to restore the previous CUDA context after releasing cached frame registrations.");
+			}
+		}
+
 		/* The context was popped after creation; do not pop another context from this thread. */
 		cu->cuCtxDestroy(enc->cu_ctx);
 		enc->cu_ctx = NULL;
@@ -199,6 +229,19 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 		break;
 	default:
 		enc->surface_format = NV_ENC_BUFFER_FORMAT_NV12;
+	}
+
+	if (enc->non_texture) {
+		const struct video_output_info *video_info = video_output_get_info(obs_encoder_video(enc->encoder));
+		size_t registration_limit = video_info ? video_info->cache_size : 0;
+		/* video-io uses at most 16 cached source frames or three conversion
+		 * buffers per encoder input. Bound the registration cache accordingly. */
+		if (registration_limit < 3)
+			registration_limit = 3;
+		if (registration_limit > 16)
+			registration_limit = 16;
+		enc->host_registration_limit = (uint32_t)registration_limit;
+		da_reserve(enc->host_registrations, enc->host_registration_limit);
 	}
 
 	da_reserve(enc->surfaces, enc->input_surface_count);
@@ -540,10 +583,66 @@ void cuda_free_surfaces(struct nvenc_data *enc)
 /* ------------------------------------------------------------------------- */
 /* Actual encoding stuff                                                     */
 
+static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct encoder_frame *frame)
+{
+	if (!frame->data[0] || !enc->host_registration_limit)
+		return false;
+
+	const uintptr_t base = (uintptr_t)frame->data[0];
+	const size_t plane_count = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 ? 3 : 2;
+	size_t required_size = 0;
+
+	for (size_t i = 0; i < plane_count; i++) {
+		if (!frame->data[i] || (uintptr_t)frame->data[i] < base || !frame->linesize[i])
+			return false;
+
+		const size_t plane_height =
+			(enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 || i == 0) ? enc->cy : enc->cy / 2;
+		if (frame->linesize[i] > SIZE_MAX / plane_height)
+			return false;
+
+		const size_t plane_size = (size_t)frame->linesize[i] * plane_height;
+		const uintptr_t plane_offset = (uintptr_t)frame->data[i] - base;
+		if (plane_offset > SIZE_MAX - plane_size)
+			return false;
+
+		const size_t plane_end = (size_t)plane_offset + plane_size;
+		if (plane_end > required_size)
+			required_size = plane_end;
+	}
+
+	for (size_t i = 0; i < enc->host_registrations.num; i++) {
+		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
+		if (registration->ptr != frame->data[0])
+			continue;
+		if (registration->size >= required_size)
+			return true;
+
+		/* The format and dimensions are fixed for an encoder session. A
+		 * larger range at the same address therefore indicates an unexpected
+		 * buffer-layout change; do not try overlapping registrations. */
+		error("Input frame allocation changed size at a previously registered address.");
+		return false;
+	}
+
+	if (enc->host_registrations.num >= enc->host_registration_limit) {
+		error("Input frame registration pool exceeded its bounded capacity (%u).",
+		      enc->host_registration_limit);
+		return false;
+	}
+
+	if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
+			      "cuMemHostRegister(cached frame)"))
+		return false;
+
+	struct nvenc_host_registration registration = {frame->data[0], required_size};
+	da_push_back(enc->host_registrations, &registration);
+	return true;
+}
+
 static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surf)
 {
 	bool success = true;
-	bool host_registered[3] = {false};
 	size_t height = enc->cy;
 	size_t width = enc->cx;
 	CUDA_MEMCPY2D m = {0};
@@ -555,16 +654,12 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 	m.Height = height;
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
+	if (!cuda_register_frame_memory(enc, frame)) {
+		success = false;
+		goto unmap;
+	}
 
 	if (enc->surface_format == NV_ENC_BUFFER_FORMAT_NV12) {
-		/* Page-locks the host memory so that it can be DMAd directly
-		 * rather than CUDA doing an internal copy to page-locked
-		 * memory before actually DMA-ing to the GPU. */
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		host_registered[0] = true;
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
-		host_registered[1] = true;
-
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
 		CU_CHECK(cu->cuMemcpy2D(&m))
@@ -575,11 +670,6 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 		m.Height /= 2;
 		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		host_registered[0] = true;
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height / 2, 0))
-		host_registered[1] = true;
-
 		// P010 lines are double the size (16 bit per pixel)
 		m.WidthInBytes *= 2;
 
@@ -593,13 +683,6 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 		m.Height /= 2;
 		CU_CHECK(cu->cuMemcpy2D(&m))
 	} else { // I444
-		CU_CHECK(cu->cuMemHostRegister(frame->data[0], frame->linesize[0] * height, 0))
-		host_registered[0] = true;
-		CU_CHECK(cu->cuMemHostRegister(frame->data[1], frame->linesize[1] * height, 0))
-		host_registered[1] = true;
-		CU_CHECK(cu->cuMemHostRegister(frame->data[2], frame->linesize[2] * height, 0))
-		host_registered[2] = true;
-
 		m.srcPitch = frame->linesize[0];
 		m.srcHost = frame->data[0];
 		CU_CHECK(cu->cuMemcpy2D(&m))
@@ -616,14 +699,6 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 	}
 
 unmap:
-	for (size_t i = 0; i < 3; i++) {
-		if (host_registered[i] &&
-		    !cuda_error_check(enc, cu->cuMemHostUnregister(frame->data[i]), __FUNCTION__,
-				      "cuMemHostUnregister")) {
-			success = false;
-		}
-	}
-
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
 

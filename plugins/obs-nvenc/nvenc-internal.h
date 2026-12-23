@@ -85,6 +85,11 @@ struct nvenc_packet {
 	int priority;
 };
 
+struct nvenc_host_registration {
+	void *ptr;
+	size_t size;
+};
+
 struct nvenc_iterative_frame {
 	size_t input_surface_idx;
 	uint32_t frame_idx;
@@ -217,6 +222,8 @@ struct nvenc_data {
 	bool current_packet_valid;
 	DARRAY(struct nv_cuda_surface) surfaces;
 	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
+	DARRAY(struct nvenc_host_registration) host_registrations;
+	uint32_t host_registration_limit;
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
 
