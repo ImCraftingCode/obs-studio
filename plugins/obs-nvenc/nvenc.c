@@ -3384,15 +3384,13 @@ static bool nvenc_iterative_drain_ready_outputs(struct nvenc_data *enc)
 		double psnr = 0.0;
 		if (!cuda_unmap_recon_surface(enc, recon)) {
 			bfree(output.data);
-			bfree(reconstructed);
 			error("Failed to unmap reconstructed luma for display frame %u.", frame->frame_idx);
 			return false;
 		}
 		if (!skipped_output) {
 			if (!cuda_copy_recon_luma(enc, recon, reconstructed, reconstructed_pitch)) {
 				bfree(output.data);
-				bfree(reconstructed);
-				error("Failed to read reconstructed luma for display frame %u.", frame->frame_idx);
+					error("Failed to read reconstructed luma for display frame %u.", frame->frame_idx);
 				return false;
 			}
 
