@@ -100,6 +100,20 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 
 static void cuda_free_host_registrations(struct nvenc_data *enc)
 {
+	/* Persistent pinning avoids registration churn, but must stay bounded:
+	 * OBS's raw-video ring can contain several full-resolution allocations. */
+	if (enc->host_registration_limit && !enc->host_registrations.num &&
+	    required_size > (size_t)(128 * 1024 * 1024) / enc->host_registration_limit)
+		enc->host_registration_limit = 0;
+
+	if (!enc->host_registration_limit) {
+		if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
+				      "cuMemHostRegister(frame)"))
+			return false;
+		*temporary_registration = true;
+		return true;
+	}
+
 	for (size_t i = 0; i < enc->host_registrations.num; i++) {
 		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
 		if (!registration->ptr)
@@ -582,11 +596,13 @@ void cuda_free_surfaces(struct nvenc_data *enc)
 /* ------------------------------------------------------------------------- */
 /* Actual encoding stuff                                                     */
 
-static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct encoder_frame *frame)
+static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct encoder_frame *frame,
+				      bool *temporary_registration)
 {
-	if (!frame->data[0] || !enc->host_registration_limit)
+	if (!frame->data[0] || !temporary_registration)
 		return false;
 
+	*temporary_registration = false;
 	const uintptr_t base = (uintptr_t)frame->data[0];
 	const size_t plane_count = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 ? 3 : 2;
 	size_t required_size = 0;
@@ -653,7 +669,8 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 	m.Height = height;
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
-	if (!cuda_register_frame_memory(enc, frame)) {
+	bool temporary_registration = false;
+	if (!cuda_register_frame_memory(enc, frame, &temporary_registration)) {
 		success = false;
 		goto unmap;
 	}
@@ -698,6 +715,11 @@ static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *fram
 	}
 
 unmap:
+	if (temporary_registration &&
+	    !cuda_error_check(enc, cu->cuMemHostUnregister(frame->data[0]), __FUNCTION__,
+			      "cuMemHostUnregister(frame)"))
+		success = false;
+
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
 
