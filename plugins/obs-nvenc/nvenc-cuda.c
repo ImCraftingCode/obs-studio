@@ -207,6 +207,76 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	return true;
 }
 
+static bool cuda_staging_surface_free(struct nvenc_data *enc, struct nvenc_staging_surface *staging)
+{
+	if (!enc || !staging)
+		return false;
+
+	if (staging->stream &&
+	    !cuda_error_check(enc, cu->cuStreamSynchronize(staging->stream), __FUNCTION__,
+			      "cuStreamSynchronize(staging destroy)"))
+		return false;
+
+	if (staging->host_registered) {
+		if (!cuda_error_check(enc, cu->cuMemHostUnregister(staging->host_buffer), __FUNCTION__,
+				      "cuMemHostUnregister(staging buffer)"))
+			return false;
+		staging->host_registered = false;
+	}
+
+	if (staging->stream) {
+		if (!cuda_error_check(enc, cu->cuStreamDestroy(staging->stream), __FUNCTION__,
+				      "cuStreamDestroy(staging buffer)"))
+			return false;
+		staging->stream = NULL;
+	}
+
+	bfree(staging->host_buffer);
+	staging->host_buffer = NULL;
+	staging->host_buffer_size = 0;
+	staging->busy = false;
+	return true;
+}
+
+static bool cuda_staging_surface_init(struct nvenc_data *enc, struct nvenc_staging_surface *staging)
+{
+	if (!enc || !staging)
+		return false;
+
+	const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+	const bool yuv444 = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
+	struct nvenc_frame_staging_layout layout = {0};
+	if (!nvenc_frame_staging_layout_init(enc->cx, enc->cy, ten_bit ? 2U : 1U, yuv444, &layout)) {
+		NV_FAIL("Invalid dimensions for the bounded CUDA input staging pool.");
+		return false;
+	}
+
+	staging->host_buffer = bmalloc(layout.total_size);
+	if (!staging->host_buffer)
+		return false;
+	staging->host_buffer_size = layout.total_size;
+	staging->plane_count = layout.plane_count;
+	memcpy(staging->plane_offset, layout.plane_offset, sizeof(staging->plane_offset));
+	memcpy(staging->plane_pitch, layout.plane_pitch, sizeof(staging->plane_pitch));
+	memcpy(staging->plane_row_bytes, layout.plane_row_bytes, sizeof(staging->plane_row_bytes));
+	memcpy(staging->plane_rows, layout.plane_rows, sizeof(staging->plane_rows));
+
+	if (!cuda_error_check(enc, cu->cuMemHostRegister(staging->host_buffer, staging->host_buffer_size, 0),
+			      __FUNCTION__, "cuMemHostRegister(staging buffer)"))
+		goto fail;
+	staging->host_registered = true;
+
+	if (!cuda_error_check(enc, cu->cuStreamCreate(&staging->stream, CU_STREAM_NON_BLOCKING), __FUNCTION__,
+			      "cuStreamCreate(staging buffer)"))
+		goto fail;
+
+	return true;
+
+fail:
+	cuda_staging_surface_free(enc, staging);
+	return false;
+}
+
 bool cuda_init_surfaces(struct nvenc_data *enc)
 {
 	switch (enc->in_format) {
@@ -220,19 +290,6 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 		enc->surface_format = NV_ENC_BUFFER_FORMAT_NV12;
 	}
 
-	if (enc->non_texture) {
-		const struct video_output_info *video_info = video_output_get_info(obs_encoder_video(enc->encoder));
-		size_t registration_limit = video_info ? video_info->cache_size : 0;
-		/* video-io uses at most 16 cached source frames or three conversion
-		 * buffers per encoder input. Bound the registration cache accordingly. */
-		if (registration_limit < 3)
-			registration_limit = 3;
-		if (registration_limit > 16)
-			registration_limit = 16;
-		enc->host_registration_limit = (uint32_t)registration_limit;
-		da_reserve(enc->host_registrations, enc->host_registration_limit);
-	}
-
 	da_reserve(enc->surfaces, enc->input_surface_count);
 
 	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
@@ -243,9 +300,25 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 			success = false;
 			break;
 		}
-
 		da_push_back(enc->surfaces, &buf);
 	}
+
+	/* Keep pinned host memory bounded independently of the NVENC input ring.
+	 * The video callback drops frames when these short-lived copy slots are
+	 * occupied; retained iterative frames continue to own their CUDA surfaces. */
+	if (success && enc->non_texture) {
+		enc->staging_surface_count = min(enc->input_surface_count, 3U);
+		da_reserve(enc->staging_surfaces, enc->staging_surface_count);
+		for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
+			struct nvenc_staging_surface staging = {0};
+			if (!cuda_staging_surface_init(enc, &staging)) {
+				success = false;
+				break;
+			}
+			da_push_back(enc->staging_surfaces, &staging);
+		}
+	}
+
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
 
@@ -294,6 +367,7 @@ static bool cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 		nvsurf->tex = NULL;
 	}
 	nvsurf->iterative_busy = false;
+	nvsurf->busy = false;
 	return true;
 }
 
@@ -552,21 +626,31 @@ bool cuda_free_surfaces(struct nvenc_data *enc)
 {
 	if (!enc)
 		return false;
-	if (!enc->surfaces.num)
+	if (!enc->surfaces.num && !enc->staging_surfaces.num)
 		return true;
+
 	if (!enc->cu_ctx) {
 		for (size_t i = 0; i < enc->surfaces.num; i++) {
 			const struct nv_cuda_surface *surface = &enc->surfaces.array[i];
 			if (surface->stream || surface->tex || surface->res || surface->mapped_res)
 				return false;
 		}
+		for (size_t i = 0; i < enc->staging_surfaces.num; i++) {
+			const struct nvenc_staging_surface *staging = &enc->staging_surfaces.array[i];
+			if (staging->stream || staging->host_buffer || staging->host_registered)
+				return false;
+		}
 		return true;
 	}
+
 	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
 		return false;
 	bool success = true;
 	for (size_t i = 0; i < enc->surfaces.num; i++)
 		if (!cuda_surface_free(enc, &enc->surfaces.array[i]))
+			success = false;
+	for (size_t i = 0; i < enc->staging_surfaces.num; i++)
+		if (!cuda_staging_surface_free(enc, &enc->staging_surfaces.array[i]))
 			success = false;
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
