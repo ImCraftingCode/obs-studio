@@ -63,6 +63,24 @@ static inline bool data_capture_ending(const struct obs_output *output)
 	return os_atomic_load_bool(&output->end_data_capture_thread_active);
 }
 
+/* Reap only a thread whose drain has already published completion. The
+ * start path must never join an active encoder drain. */
+static bool join_end_data_capture_thread(struct obs_output *output)
+{
+	if (!output->end_data_capture_thread_joinable)
+		return true;
+
+	int ret = pthread_join(output->end_data_capture_thread, NULL);
+	if (ret != 0) {
+		blog(LOG_ERROR, "Failed to join end_data_capture_thread for output '%s' (error %d).",
+		     output->context.name, ret);
+		return false;
+	}
+
+	output->end_data_capture_thread_joinable = false;
+	return true;
+}
+
 static inline bool flag_encoded(const struct obs_output *output)
 {
 	return (output->info.flags & OBS_OUTPUT_ENCODED) != 0;
@@ -300,8 +318,8 @@ void obs_output_destroy(obs_output_t *output)
 			obs_output_actual_stop(output, true, 0);
 
 		os_event_wait(output->stopping_event);
-		if (data_capture_ending(output))
-			pthread_join(output->end_data_capture_thread, NULL);
+		if (output->end_data_capture_thread_joinable)
+			join_end_data_capture_thread(output);
 
 		if (output->service)
 			output->service->output = NULL;
@@ -2597,8 +2615,12 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	if (active(output))
 		return false;
 
+	/* A stop may still be draining delayed encoder output. Never make the
+	 * caller (normally the UI thread) wait for that worker; the caller can
+	 * retry once the stop event has completed. The finished pthread is reaped
+	 * before its handle is reused or the output is destroyed. */
 	if (data_capture_ending(output))
-		pthread_join(output->end_data_capture_thread, NULL);
+		return false;
 
 	return can_begin_data_capture(output);
 }
@@ -2966,11 +2988,16 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 	if (flag_video(output))
 		log_frame_info(output);
 
-	if (data_capture_ending(output))
-		pthread_join(output->end_data_capture_thread, NULL);
+	/* If a previous drain has finished, reap its joinable pthread before
+	 * reusing the handle. The active-drain case is rejected above and never
+	 * reaches a blocking join here. */
+	if (output->end_data_capture_thread_joinable && !join_end_data_capture_thread(output))
+		return;
 
 	os_atomic_set_bool(&output->end_data_capture_thread_active, true);
 	ret = pthread_create(&output->end_data_capture_thread, NULL, end_data_capture_thread, output);
+	if (ret == 0)
+		output->end_data_capture_thread_joinable = true;
 	if (ret != 0) {
 		blog(LOG_WARNING,
 		     "Failed to create end_data_capture_thread "
