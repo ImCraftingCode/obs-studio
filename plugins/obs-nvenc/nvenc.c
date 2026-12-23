@@ -1574,7 +1574,6 @@ static void *nvenc_output_thread(void *data);
 static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void *nvenc_submission_thread(void *data);
 static bool nvenc_stop_submission_thread(struct nvenc_data *enc);
-static bool nvenc_wait_for_submissions(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
@@ -2022,7 +2021,7 @@ static void nvenc_destroy(void *data)
 		return;
 	}
 
-	if (!enc->iterative_enabled && enc->encode_started && !enc->eos_sent) {
+	if (!enc->iterative_enabled && !force_session_teardown && enc->encode_started && !enc->eos_sent) {
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
@@ -2031,8 +2030,13 @@ static void nvenc_destroy(void *data)
 			force_session_teardown = true;
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->output_failed = true;
+			enc->output_stop = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+			if (enc->output_stop_event)
+				SetEvent(enc->output_stop_event);
+#endif
 		} else {
 			enc->eos_sent = true;
 			nvenc_mark_sync_outputs_ready(enc);
@@ -2639,6 +2643,15 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_failed = true;
+			enc->output_stop = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+			if (enc->output_stop_event)
+				SetEvent(enc->output_stop_event);
+#endif
 			return false;
 		}
 		enc->eos_sent = true;
