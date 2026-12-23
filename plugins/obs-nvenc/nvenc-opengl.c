@@ -139,27 +139,29 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	/* CUDA has completed the GL resource map/copy/unmap handoff. */
 	*texture_returned = true;
 
-	if (enc->iterative_enabled) {
-		/* Preserve the iterative seed's synchronous mapped-surface lifetime. */
-		NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-		map.registeredResource = surf->res;
-		map.mappedBufferFmt = p010 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
-		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
-			return false;
-		surf->mapped_res = map.mappedResource;
+	/* ------------------------------------ */
+	/* map output tex so nvenc can use it   */
 
-		const bool encoded =
-			nvenc_encode_base(enc, bs, surf->mapped_res, pts, NULL, packet, received_packet);
-		if (!encoded && surf->mapped_res) {
-			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
-			if (NV_FAILED(status))
-				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected iterative seed)");
-			else
-				surf->mapped_res = NULL;
+	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+	map.registeredResource = surf->res;
+	map.mappedBufferFmt = p010 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
+
+	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
+		return false;
+
+	surf->mapped_res = map.mappedResource;
+
+	/* ------------------------------------ */
+	/* do actual encode call                */
+
+	const bool encoded = nvenc_encode_base(enc, bs, surf->mapped_res, pts, NULL, packet, received_packet);
+	if (!encoded && surf->mapped_res) {
+		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
+		} else {
+			surf->mapped_res = NULL;
 		}
-		return encoded;
 	}
-
-	/* Normal mode queues the registered CUDA surface for worker-side mapping. */
-	return nvenc_encode_base(enc, bs, surf->res, pts, NULL, packet, received_packet);
+	return encoded;
 }

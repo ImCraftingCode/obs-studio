@@ -332,26 +332,28 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 	*texture_returned = true;
 
-	if (enc->iterative_enabled) {
-		/* Iterative seed submission retains its mapped input surface. */
-		NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-		map.registeredResource = nvtex->res;
-		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map)))
-			return false;
-		nvtex->mapped_res = map.mappedResource;
+	/* ------------------------------------ */
+	/* map output tex so nvenc can use it   */
 
-		const bool success =
-			nvenc_encode_base(enc, bs, nvtex->mapped_res, pts, NULL, packet, received_packet);
-		if (!success && nvtex->mapped_res) {
-			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
-			if (NV_FAILED(status))
-				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected iterative seed)");
-			else
-				nvtex->mapped_res = NULL;
-		}
-		return success;
+	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+	map.registeredResource = nvtex->res;
+	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+		return false;
 	}
 
-	/* Normal mode queues the registered private texture for worker-side mapping. */
-	return nvenc_encode_base(enc, bs, nvtex->res, pts, NULL, packet, received_packet);
+	nvtex->mapped_res = map.mappedResource;
+
+	/* ------------------------------------ */
+	/* do actual encode call                */
+
+	const bool success = nvenc_encode_base(enc, bs, nvtex->mapped_res, pts, NULL, packet, received_packet);
+	if (!success && nvtex->mapped_res) {
+		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, nvtex->mapped_res);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
+		} else {
+			nvtex->mapped_res = NULL;
+		}
+	}
+	return success;
 }

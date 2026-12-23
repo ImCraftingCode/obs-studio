@@ -108,22 +108,6 @@ struct nvenc_iterative_frame {
 	bool overlay_pending;
 };
 
-struct nvenc_submission {
-	NV_ENC_PIC_PARAMS params;
-	int64_t dts;
-	int8_t *roi_map;
-	size_t roi_map_capacity;
-	bool pooled;
-	bool in_use;
-	void *registered_resource;
-	void *mapped_resource;
-	size_t bitstream_index;
-	bool map_input;
-	NVENCSTATUS status;
-	bool wait_for_result;
-	bool completed;
-};
-
 struct nvenc_data {
 	obs_encoder_t *encoder;
 	enum codec_type codec;
@@ -154,17 +138,6 @@ struct nvenc_data {
 	bool output_failed;
 	bool output_processing;
 	uint32_t output_pending;
-	struct nvenc_submission **submission_queue;
-	struct nvenc_submission *submission_pool;
-	uint32_t submission_capacity;
-	uint32_t submission_head;
-	uint32_t submission_tail;
-	uint32_t submission_count;
-	bool submission_processing;
-	bool submission_stop;
-	bool submission_failed;
-	bool submission_thread_started;
-	pthread_t submission_thread;
 	pthread_mutex_t output_mutex;
 	pthread_cond_t output_cond;
 	pthread_t output_thread;
