@@ -222,6 +222,14 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 
 static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
+	/* Drain queued CUDA writes before NVENC releases its registration of the
+	 * destination array. This also protects failure teardown when the normal
+	 * submission/completion drain did not finish. */
+	if (nvsurf->stream &&
+	    !cuda_error_check(enc, cu->cuStreamSynchronize(nvsurf->stream), __FUNCTION__,
+			      "cuStreamSynchronize(input surface destroy)"))
+		return;
+
 	/* Keep the CUDA array alive while NVENC still owns a mapped or registered
 	 * handle. nvenc_destroy() calls this again after destroying the session. */
 	if (enc->session) {
@@ -252,9 +260,6 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 
 	if (nvsurf->stream) {
-		if (!cuda_error_check(enc, cu->cuStreamSynchronize(nvsurf->stream), __FUNCTION__,
-				      "cuStreamSynchronize(input surface destroy)"))
-			return;
 		if (!cuda_error_check(enc, cu->cuStreamDestroy(nvsurf->stream), __FUNCTION__,
 				      "cuStreamDestroy(input surface)"))
 			return;
