@@ -1411,7 +1411,7 @@ struct obs_encoder {
 
 	/* Identifies the active connection lifetime and deduplicates deferred GPU failure stops. */
 	volatile long connection_generation;
-	volatile long gpu_failure_stop_generation;
+	volatile long failure_stop_generation;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;

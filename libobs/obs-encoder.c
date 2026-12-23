@@ -89,7 +89,7 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	pthread_mutex_init_value(&encoder->outputs_mutex);
 	pthread_mutex_init_value(&encoder->pause.mutex);
 	pthread_mutex_init_value(&encoder->roi_mutex);
-	os_atomic_set_long(&encoder->gpu_failure_stop_generation, -1);
+	os_atomic_set_long(&encoder->failure_stop_generation, -1);
 
 	if (!obs_context_data_init(&encoder->context, OBS_OBJ_TYPE_ENCODER, settings, name, NULL, hotkey_data, false))
 		return false;
@@ -866,7 +866,7 @@ static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	/* A queued failure task owns shutdown until it has completed. Do not
 	 * allow a stop/restart cycle to advance the connection generation while
 	 * the task still holds only the encoder reference as its payload. */
-	if (os_atomic_load_long(&encoder->gpu_failure_stop_generation) != -1)
+	if (os_atomic_load_long(&encoder->failure_stop_generation) != -1)
 		return true;
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);
@@ -1503,19 +1503,44 @@ void full_stop(struct obs_encoder *encoder)
 	full_stop_internal(encoder, false, 0);
 }
 
-static void gpu_encoder_failure_task(void *param)
+static void encoder_failure_task(void *param)
 {
 	/* The queued reference owns the encoder until deferred shutdown finishes.
-	 * The generation marker is published before queueing and prevents a new
-	 * connection from replacing it while this task is pending. */
+	 * The generation marker prevents a stale task from stopping a restarted
+	 * encoder connection. */
 	obs_encoder_t *encoder = param;
-	const long generation = os_atomic_load_long(&encoder->gpu_failure_stop_generation);
+	const long generation = os_atomic_load_long(&encoder->failure_stop_generation);
 
 	full_stop_internal(encoder, true, generation);
 
 	/* Do not clear a newer failure queued for a later connection lifetime. */
-	os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, generation, -1);
+	os_atomic_compare_swap_long(&encoder->failure_stop_generation, generation, -1);
 	obs_encoder_release(encoder);
+}
+
+void obs_encoder_signal_failure(obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_signal_failure"))
+		return;
+
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (!ref)
+		return;
+
+	const long generation = os_atomic_load_long(&encoder->connection_generation);
+	for (;;) {
+		long pending = os_atomic_load_long(&encoder->failure_stop_generation);
+		if (pending == generation) {
+			obs_encoder_release(ref);
+			return;
+		}
+		if (os_atomic_compare_swap_long(&encoder->failure_stop_generation, pending, generation))
+			break;
+	}
+
+	/* Never stop an encoder inline on an encode worker. The deferred task can
+	 * flush outputs and disconnect callbacks only after the caller has returned. */
+	obs_queue_task(OBS_TASK_DESTROY, encoder_failure_task, ref, false);
 }
 
 void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
@@ -1526,27 +1551,7 @@ void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool rece
 	}
 
 	blog(LOG_ERROR, "Error encoding with GPU texture encoder '%s'", encoder->context.name);
-
-	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
-	if (!ref)
-		return;
-
-	const long generation = os_atomic_load_long(&encoder->connection_generation);
-	for (;;) {
-		long pending = os_atomic_load_long(&encoder->gpu_failure_stop_generation);
-		if (pending == generation) {
-			obs_encoder_release(ref);
-			return;
-		}
-		if (os_atomic_compare_swap_long(&encoder->gpu_failure_stop_generation, pending, generation))
-			break;
-	}
-
-	/* stop_gpu_encode waits for gpu_encode_inactive. The GPU worker must
-	 * return from this callback before the deferred task can disconnect it.
-	 * Queue the retained encoder reference directly: failure handling must
-	 * not depend on a second heap allocation succeeding. */
-	obs_queue_task(OBS_TASK_DESTROY, gpu_encoder_failure_task, ref, false);
+	obs_encoder_signal_failure(encoder);
 }
 
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)
