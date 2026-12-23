@@ -762,12 +762,12 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 	 * source frame into a bounded pinned slot, but it must not perform CUDA
 	 * transfers, map NVENC resources, or wait for GPU progress. */
 	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		nvenc_take_packet(enc, packet, received_packet);
+		nvenc_poll_packet(enc, packet, received_packet);
 		return true;
 	}
 	if (!nvenc_acquire_staging_slot(enc, &staging_surface_index)) {
 		nvenc_release_input_slot(enc, input_surface_index);
-		nvenc_take_packet(enc, packet, received_packet);
+		nvenc_poll_packet(enc, packet, received_packet);
 		return true;
 	}
 
