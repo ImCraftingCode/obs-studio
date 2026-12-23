@@ -2070,7 +2070,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu input_slots_unavailable=%llu "
-	     "keyed_mutex_acquires=%llu keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu requests_queued=%llu "
+	     "keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu requests_queued=%llu "
 	     "submissions_accepted=%llu need_more_input=%llu submission_busy=%llu submission_errors=%llu "
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
@@ -2080,7 +2080,6 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.input_callbacks,
 	     (unsigned long long)stats.texture_callback_failures,
 	     (unsigned long long)stats.input_slots_unavailable,
-	     (unsigned long long)stats.keyed_mutex_acquires,
 	     (unsigned long long)stats.keyed_mutex_timeouts,
 	     (unsigned long long)stats.keyed_mutex_failures,
 	     (unsigned long long)stats.requests_queued,
