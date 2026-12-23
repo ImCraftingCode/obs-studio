@@ -2179,8 +2179,6 @@ static void nvenc_destroy(void *data)
 
 #ifdef _WIN32
 	d3d11_free_textures(enc);
-#else
-	cuda_opengl_free(enc);
 #endif
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
@@ -2190,6 +2188,11 @@ static void nvenc_destroy(void *data)
 	da_free(enc->iterative_frames);
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
+#ifndef _WIN32
+	/* cuda_free_surfaces drains each OpenGL staging stream before releasing
+	 * its destination array. Only then may the source GL resources be unregistered. */
+	cuda_opengl_free(enc);
+#endif
 
 	if (enc->session) {
 		NVENCSTATUS status = nv.nvEncDestroyEncoder(enc->session);
