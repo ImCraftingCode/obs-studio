@@ -100,20 +100,6 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 
 static void cuda_free_host_registrations(struct nvenc_data *enc)
 {
-	/* Persistent pinning avoids registration churn, but must stay bounded:
-	 * OBS's raw-video ring can contain several full-resolution allocations. */
-	if (enc->host_registration_limit && !enc->host_registrations.num &&
-	    required_size > (size_t)(128 * 1024 * 1024) / enc->host_registration_limit)
-		enc->host_registration_limit = 0;
-
-	if (!enc->host_registration_limit) {
-		if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
-				      "cuMemHostRegister(frame)"))
-			return false;
-		*temporary_registration = true;
-		return true;
-	}
-
 	for (size_t i = 0; i < enc->host_registrations.num; i++) {
 		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
 		if (!registration->ptr)
@@ -626,6 +612,20 @@ static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct enco
 			required_size = plane_end;
 	}
 
+	/* Bound long-lived page locking. If the whole input ring would exceed
+	 * 128 MiB, use one temporary contiguous registration for each callback. */
+	if (enc->host_registration_limit && !enc->host_registrations.num &&
+	    required_size > (size_t)(128 * 1024 * 1024) / enc->host_registration_limit)
+		enc->host_registration_limit = 0;
+
+	if (!enc->host_registration_limit) {
+		if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
+				      "cuMemHostRegister(frame)"))
+			return false;
+		*temporary_registration = true;
+		return true;
+	}
+
 	for (size_t i = 0; i < enc->host_registrations.num; i++) {
 		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
 		if (registration->ptr != frame->data[0])
@@ -634,8 +634,8 @@ static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct enco
 			return true;
 
 		/* The format and dimensions are fixed for an encoder session. A
-		 * larger range at the same address therefore indicates an unexpected
-		 * buffer-layout change; do not try overlapping registrations. */
+		 * larger range at the same address indicates an unexpected buffer
+		 * layout change; do not try overlapping registrations. */
 		error("Input frame allocation changed size at a previously registered address.");
 		return false;
 	}
