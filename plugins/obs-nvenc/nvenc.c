@@ -2084,10 +2084,12 @@ static void nvenc_destroy(void *data)
 	obs_free_options(enc->props.opts);
 	obs_data_release(enc->props.data);
 
+#ifdef _WIN32
 	if (enc->output_stop_event) {
 		CloseHandle(enc->output_stop_event);
 		enc->output_stop_event = NULL;
 	}
+#endif
 	if (enc->output_sync_initialized) {
 		pthread_cond_destroy(&enc->output_cond);
 		pthread_mutex_destroy(&enc->output_mutex);
