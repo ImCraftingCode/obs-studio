@@ -1566,7 +1566,7 @@ static void nvenc_destroy(void *data);
 static bool nvenc_get_sequence_header(struct nvenc_data *enc);
 static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
-static void nvenc_stop_output_thread(struct nvenc_data *enc);
+static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
@@ -2023,7 +2023,10 @@ static void nvenc_destroy(void *data)
 	}
 
 	/* Join the completion worker before releasing NVENC-owned resources. */
-	nvenc_stop_output_thread(enc);
+	if (!nvenc_stop_output_thread(enc)) {
+		error("Unable to join the NVENC completion worker; retaining encoder resources to avoid use-after-free.");
+		return;
+	}
 
 
 	if (!force_session_teardown) {
@@ -2399,10 +2402,10 @@ static void *nvenc_output_thread(void *data)
 	return NULL;
 }
 
-static void nvenc_stop_output_thread(struct nvenc_data *enc)
+static bool nvenc_stop_output_thread(struct nvenc_data *enc)
 {
 	if (!enc || !enc->output_thread_started)
-		return;
+		return true;
 
 	pthread_mutex_lock(&enc->output_mutex);
 	enc->output_stop = true;
@@ -2413,8 +2416,14 @@ static void nvenc_stop_output_thread(struct nvenc_data *enc)
 		SetEvent(enc->output_stop_event);
 #endif
 
-	pthread_join(enc->output_thread, NULL);
+	int ret = pthread_join(enc->output_thread, NULL);
+	if (ret != 0) {
+		error("Unable to join NVENC completion worker: %s", strerror(ret));
+		return false;
+	}
+
 	enc->output_thread_started = false;
+	return true;
 }
 
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
