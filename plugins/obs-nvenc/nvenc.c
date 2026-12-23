@@ -1568,6 +1568,8 @@ static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
 static bool nvenc_stop_output_thread(struct nvenc_data *enc);
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
+static bool nvenc_send_eos(struct nvenc_data *enc);
+static bool nvenc_wait_for_eos_event(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
 {
