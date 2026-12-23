@@ -5,6 +5,7 @@
 #include <obs-nal.h>
 #include <util/darray.h>
 #include <util/dstr.h>
+#include <util/platform.h>
 
 #include <stdio.h>
 #include <math.h>
@@ -1499,8 +1500,9 @@ static bool init_bitstreams(struct nvenc_data *enc)
 		}
 #endif
 		if (!nv_bitstream_init(enc, &bitstream)) {
-			/* Release a successfully registered event if buffer allocation fails. */
-			nv_bitstream_free(enc, &bitstream);
+			/* Keep event ownership visible to teardown if release fails. */
+			if (!nv_bitstream_free(enc, &bitstream))
+				da_push_back(enc->bitstreams, &bitstream);
 			return false;
 		}
 
@@ -1531,6 +1533,7 @@ static bool nvenc_get_sequence_header(struct nvenc_data *enc);
 static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
 static void nvenc_stop_output_thread(struct nvenc_data *enc);
+static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
 
 static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
 {
@@ -1969,6 +1972,7 @@ static void nvenc_destroy(void *data)
 			pthread_mutex_unlock(&enc->output_mutex);
 		} else {
 			enc->eos_sent = true;
+			nvenc_mark_sync_outputs_ready(enc);
 		}
 	}
 
@@ -2206,8 +2210,6 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		int64_t dts = 0;
 		pthread_mutex_lock(&enc->output_mutex);
 		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
-		if (enc->codec != CODEC_AV1)
-			dts -= enc->props.bf * enc->packet_timebase_num;
 
 		if (output.data) {
 			output.dts = dts;
@@ -2245,6 +2247,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		if (++enc->cur_bitstream == enc->buf_count)
 			enc->cur_bitstream = 0;
 		enc->buffers_queued--;
+		enc->output_processing = false;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 
@@ -2279,6 +2282,7 @@ static void *nvenc_output_thread(void *data)
 		}
 
 		enc->output_pending--;
+		enc->output_processing = true;
 		pthread_mutex_unlock(&enc->output_mutex);
 
 #ifdef _WIN32
@@ -2286,10 +2290,16 @@ static void *nvenc_output_thread(void *data)
 			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
 			HANDLE wait_handles[2] = {bs->completion_event, enc->output_stop_event};
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-			if (wait_result == WAIT_OBJECT_0 + 1)
+			if (wait_result == WAIT_OBJECT_0 + 1) {
+				pthread_mutex_lock(&enc->output_mutex);
+				enc->output_processing = false;
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
 				break;
+			}
 			if (wait_result != WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
+				enc->output_processing = false;
 				enc->output_failed = true;
 				enc->output_stop = true;
 				pthread_cond_broadcast(&enc->output_cond);
@@ -2302,6 +2312,7 @@ static void *nvenc_output_thread(void *data)
 		/* Completion has been signalled (or synchronous mode is active). */
 		if (!get_encoded_packet(enc)) {
 			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_processing = false;
 			enc->output_failed = true;
 			enc->output_stop = true;
 			pthread_cond_broadcast(&enc->output_cond);
@@ -2333,6 +2344,19 @@ static void nvenc_stop_output_thread(struct nvenc_data *enc)
 
 	pthread_join(enc->output_thread, NULL);
 	enc->output_thread_started = false;
+}
+
+static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
+{
+	if (enc->async_enabled)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	const uint32_t processing = enc->output_processing ? 1U : 0U;
+	enc->output_pending = (uint32_t)enc->buffers_queued - processing;
+	if (enc->output_pending)
+		pthread_cond_signal(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
 }
 
 static void nvenc_release_current_packet(struct nvenc_data *enc)
@@ -2386,6 +2410,7 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 			return false;
 		}
 		enc->eos_sent = true;
+		nvenc_mark_sync_outputs_ready(enc);
 	}
 
 	pthread_mutex_lock(&enc->output_mutex);
@@ -3664,7 +3689,23 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		}
 	}
 
-	NVENCSTATUS err = nv.nvEncEncodePicture(enc->session, &params);
+	NVENCSTATUS err;
+	uint32_t busy_retries = 0;
+	do {
+		err = nv.nvEncEncodePicture(enc->session, &params);
+		if (err != NV_ENC_ERR_ENCODER_BUSY || enc->iterative_enabled)
+			break;
+		if (++busy_retries > 1000) {
+			error("NVENC remained busy for 2 seconds; aborting the submission.");
+			break;
+		}
+		os_sleep_ms(2);
+		pthread_mutex_lock(&enc->output_mutex);
+		const bool output_failed = enc->output_failed || enc->output_stop;
+		pthread_mutex_unlock(&enc->output_mutex);
+		if (output_failed)
+			return false;
+	} while (true);
 
 	if (err != NV_ENC_SUCCESS && err != NV_ENC_ERR_NEED_MORE_INPUT) {
 		if (enc->iterative_enabled)
@@ -3692,11 +3733,22 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		if (err == NV_ENC_SUCCESS)
 			enc->iterative_ready_outputs++;
 	} else {
+		int64_t dts = pts;
+		if (enc->codec != CODEC_AV1)
+			dts -= enc->props.bf * packet->timebase_num;
+
 		pthread_mutex_lock(&enc->output_mutex);
-		deque_push_back(&enc->dts_list, &pts, sizeof(pts));
+		deque_push_back(&enc->dts_list, &dts, sizeof(dts));
 		enc->buffers_queued++;
-		enc->output_pending++;
-		pthread_cond_signal(&enc->output_cond);
+		if (enc->async_enabled) {
+			enc->output_pending++;
+			pthread_cond_signal(&enc->output_cond);
+		} else if (err == NV_ENC_SUCCESS) {
+			const uint32_t processing = enc->output_processing ? 1U : 0U;
+			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
+			if (enc->output_pending)
+				pthread_cond_signal(&enc->output_cond);
+		}
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 	if (++enc->next_bitstream == enc->buf_count)

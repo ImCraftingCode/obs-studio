@@ -114,11 +114,8 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 		return false;
 	}
 
-	if (!nvenc_wait_for_output_slot(enc)) {
-		*next_key = lock_key;
-		*texture_returned = true;
+	if (!nvenc_wait_for_output_slot(enc))
 		return false;
-	}
 
 	bs = &enc->bitstreams.array[enc->next_bitstream];
 	surf = &enc->surfaces.array[enc->next_bitstream];

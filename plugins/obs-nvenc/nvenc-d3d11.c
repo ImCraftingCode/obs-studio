@@ -274,11 +274,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	if (!nvenc_wait_for_output_slot(enc)) {
-		*next_key = lock_key;
-		*texture_returned = true;
+	if (!nvenc_wait_for_output_slot(enc))
 		return false;
-	}
 
 	bs = &enc->bitstreams.array[enc->next_bitstream];
 	nvtex = &enc->textures.array[enc->next_bitstream];
