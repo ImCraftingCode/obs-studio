@@ -2466,6 +2466,11 @@ static bool nvenc_flush(void *data, struct encoder_packet *packet, bool *receive
 		return nvenc_iterative_flush_frames(enc, packet, received_packet);
 
 	if (!enc->eos_sent && enc->encode_started) {
+		/*
+		 * EOS is a drain notification, not an output-buffer submission. Keep
+		 * every member except the required version and EOS flag zero. The
+		 * output worker drains accepted frames through their per-buffer events.
+		 */
 		NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
 		params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
 		NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
