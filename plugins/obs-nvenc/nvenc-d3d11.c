@@ -1,6 +1,8 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
 
+#include <util/platform.h>
+
 #include <d3d11_4.h>
 
 /*
