@@ -3119,7 +3119,9 @@ static void *nvenc_output_thread(void *data)
 		bool completion_signalled = false;
 #ifdef _WIN32
 		if (enc->async_enabled) {
-			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
+			const size_t waited_bitstream_index = enc->cur_bitstream;
+			struct nv_bitstream *bs = &enc->bitstreams.array[waited_bitstream_index];
+			const size_t waited_input_surface_index = bs->input_surface_index;
 			/* Give shutdown priority if completion and stop become signalled together. */
 			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, 20000);
@@ -3131,15 +3133,47 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 			if (wait_result != WAIT_OBJECT_0 + 1) {
-				if (wait_result == WAIT_TIMEOUT)
-					error("NVENC completion event timed out after 20 seconds.");
-				else
-					error("Waiting for NVENC completion event failed (Windows error %lu).", GetLastError());
-				pthread_mutex_lock(&enc->output_mutex);
-				if (wait_result == WAIT_TIMEOUT)
+				if (wait_result == WAIT_TIMEOUT) {
+					int buffers_queued;
+					uint32_t output_pending;
+					size_t queued_requests;
+					bool submit_processing;
+					uint64_t submissions_accepted;
+					uint64_t completion_events_signalled;
+					uint64_t packets_produced;
+					uint64_t empty_outputs;
+					bool output_failed;
+
+					pthread_mutex_lock(&enc->output_mutex);
+					buffers_queued = enc->buffers_queued;
+					output_pending = enc->output_pending;
+					queued_requests = enc->submit_queue.num;
+					submit_processing = enc->submit_processing;
+					submissions_accepted = enc->pipeline_stats.submissions_accepted;
+					completion_events_signalled = enc->pipeline_stats.completion_events_signalled;
+					packets_produced = enc->pipeline_stats.packets_produced;
+					empty_outputs = enc->pipeline_stats.empty_outputs;
+					output_failed = enc->output_failed;
 					enc->pipeline_stats.completion_timeouts++;
-				else
+					pthread_mutex_unlock(&enc->output_mutex);
+
+					error("NVENC completion event timed out after 20 seconds: bitstream=%zu input_surface=%zu "
+					      "buffers_queued=%d output_pending=%u queued_requests=%zu submit_processing=%s "
+					      "submissions_accepted=%llu completion_signalled=%llu packets_produced=%llu "
+					      "empty_outputs=%llu output_failed=%s.",
+					      waited_bitstream_index, waited_input_surface_index, buffers_queued, output_pending,
+					      queued_requests, submit_processing ? "true" : "false",
+					      (unsigned long long)submissions_accepted,
+					      (unsigned long long)completion_events_signalled,
+					      (unsigned long long)packets_produced, (unsigned long long)empty_outputs,
+					      output_failed ? "true" : "false");
+				} else {
+					error("Waiting for NVENC completion event failed (Windows error %lu).", GetLastError());
+					pthread_mutex_lock(&enc->output_mutex);
 					enc->pipeline_stats.completion_errors++;
+					pthread_mutex_unlock(&enc->output_mutex);
+				}
+				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
 				enc->output_failed = true;
 				enc->output_stop = true;
