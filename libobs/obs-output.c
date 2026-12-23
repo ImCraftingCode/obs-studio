@@ -2864,6 +2864,14 @@ static inline void stop_raw_audio(obs_output_t *output)
 	}
 }
 
+static void end_data_capture_task(void *data)
+{
+	obs_output_t *output = data;
+
+	end_data_capture_thread(output);
+	obs_output_release(output);
+}
+
 static void *end_data_capture_thread(void *data)
 {
 	encoded_callback_t encoded_callback;
@@ -2952,7 +2960,23 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		     "Failed to create end_data_capture_thread "
 		     "for output '%s'!",
 		     output->context.name);
-		end_data_capture_thread(output);
+		/* Do not run a potentially blocking encoder drain on the caller if
+		 * the dedicated thread cannot be created. The OBS destruction queue
+		 * is an existing worker that can own the drain and an output reference. */
+		obs_output_t *output_ref = obs_output_get_ref(output);
+		if (output_ref && obs->destruction_task_thread &&
+		    os_task_queue_queue_task(obs->destruction_task_thread, end_data_capture_task, output_ref)) {
+			blog(LOG_WARNING,
+			     "Deferred end_data_capture for output '%s' to the OBS destruction task queue.",
+			     output->context.name);
+		} else {
+			if (output_ref)
+				obs_output_release(output_ref);
+			blog(LOG_ERROR,
+			     "Unable to queue end_data_capture for output '%s'; running the drain synchronously as a last resort.",
+			     output->context.name);
+			end_data_capture_thread(output);
+		}
 	}
 
 	if (signal) {
