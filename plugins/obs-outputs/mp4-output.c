@@ -340,28 +340,25 @@ static void mp4_record_queue_complete_locked(struct mp4_output *out, struct mp4_
 	item->queue_accounted = false;
 }
 
-static void mp4_record_queue_complete(struct mp4_output *out, struct mp4_record_item *item)
-{
-	pthread_mutex_lock(&out->record_queue_mutex);
-	mp4_record_queue_complete_locked(out, item);
-	pthread_mutex_unlock(&out->record_queue_mutex);
-}
-
 static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_item *item)
 {
 	const bool discarded_audio = item->packet_ref_owned && !item->packet_muxed &&
 		item->packet.type == OBS_ENCODER_AUDIO;
 	const size_t audio_bytes = item->packet.size;
 
-	/* Queue completion reads packet type and size; do it before releasing the
-	 * encoder packet reference, which may invalidate those fields. */
+	/*
+	 * Keep discard and in-flight accounting in one critical section so the
+	 * dock cannot observe a transient double-counted audio packet.
+	 * Complete accounting before releasing the reference because that may
+	 * invalidate the packet's type and size fields.
+	 */
+	pthread_mutex_lock(&out->record_queue_mutex);
 	if (discarded_audio) {
-		pthread_mutex_lock(&out->record_queue_mutex);
 		out->audio_packets_discarded++;
 		out->audio_bytes_discarded += audio_bytes;
-		pthread_mutex_unlock(&out->record_queue_mutex);
 	}
-	mp4_record_queue_complete(out, item);
+	mp4_record_queue_complete_locked(out, item);
+	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	if (item->packet_ref_owned) {
 		obs_encoder_packet_release(&item->packet);
