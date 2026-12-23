@@ -118,29 +118,11 @@ bool cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (!enc)
 		return false;
-	if (!enc->cu_ctx) {
-		if (enc->host_registrations.num)
-			return false;
-		da_free(enc->host_registrations);
-		enc->host_registration_limit = 0;
+	if (!enc->cu_ctx)
 		return true;
-	}
-	if (enc->host_registrations.num) {
-		if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
-				      "cuCtxPushCurrent(host registrations)"))
-			return false;
-		bool success = cuda_free_host_registrations(enc);
-		if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
-				      "cuCtxPopCurrent(host registrations)"))
-			success = false;
-		if (!success)
-			return false;
-	}
 	if (!cuda_error_check(enc, cu->cuCtxDestroy(enc->cu_ctx), __FUNCTION__, "cuCtxDestroy"))
 		return false;
 	enc->cu_ctx = NULL;
-	da_free(enc->host_registrations);
-	enc->host_registration_limit = 0;
 	return true;
 }
 
@@ -594,147 +576,91 @@ bool cuda_free_surfaces(struct nvenc_data *enc)
 /* ------------------------------------------------------------------------- */
 /* Actual encoding stuff                                                     */
 
-static bool cuda_register_frame_memory(struct nvenc_data *enc, const struct encoder_frame *frame,
-				      bool *temporary_registration)
+bool cuda_stage_frame(struct nvenc_data *enc, const struct encoder_frame *frame, size_t staging_index)
 {
-	if (!frame->data[0] || !temporary_registration)
+	if (!enc || !frame || staging_index >= enc->staging_surfaces.num)
 		return false;
 
-	*temporary_registration = false;
-	const uintptr_t base = (uintptr_t)frame->data[0];
-	const size_t plane_count = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 ? 3 : 2;
-	size_t required_size = 0;
-
-	for (size_t i = 0; i < plane_count; i++) {
-		if (!frame->data[i] || (uintptr_t)frame->data[i] < base || !frame->linesize[i])
-			return false;
-
-		const size_t plane_height =
-			(enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444 || i == 0) ? enc->cy : enc->cy / 2;
-		if (!plane_height || frame->linesize[i] > SIZE_MAX / plane_height)
-			return false;
-
-		const size_t plane_size = (size_t)frame->linesize[i] * plane_height;
-		const uintptr_t plane_offset = (uintptr_t)frame->data[i] - base;
-		if (plane_offset > SIZE_MAX - plane_size)
-			return false;
-
-		const size_t plane_end = (size_t)plane_offset + plane_size;
-		if (plane_end > required_size)
-			required_size = plane_end;
-	}
-
-	/* Bound long-lived page locking. If the whole input ring would exceed
-	 * 128 MiB, use one temporary contiguous registration for each callback. */
-	if (enc->host_registration_limit && !enc->host_registrations.num &&
-	    required_size > (size_t)(128 * 1024 * 1024) / enc->host_registration_limit)
-		enc->host_registration_limit = 0;
-
-	if (!enc->host_registration_limit) {
-		if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
-				      "cuMemHostRegister(frame)"))
-			return false;
-		*temporary_registration = true;
-		return true;
-	}
-
-	for (size_t i = 0; i < enc->host_registrations.num; i++) {
-		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
-		if (registration->ptr != frame->data[0])
-			continue;
-		if (registration->size >= required_size)
-			return true;
-
-		/* The format and dimensions are fixed for an encoder session. A
-		 * larger range at the same address indicates an unexpected buffer
-		 * layout change; do not try overlapping registrations. */
-		error("Input frame allocation changed size at a previously registered address.");
-		return false;
-	}
-
-	if (enc->host_registrations.num >= enc->host_registration_limit) {
-		error("Input frame registration pool exceeded its bounded capacity (%u).",
-		      enc->host_registration_limit);
-		return false;
-	}
-
-	if (!cuda_error_check(enc, cu->cuMemHostRegister(frame->data[0], required_size, 0), __FUNCTION__,
-			      "cuMemHostRegister(cached frame)"))
+	struct nvenc_staging_surface *staging = &enc->staging_surfaces.array[staging_index];
+	if (!staging->host_buffer || !staging->host_registered || !staging->plane_count)
 		return false;
 
-	struct nvenc_host_registration registration = {frame->data[0], required_size};
-	da_push_back(enc->host_registrations, &registration);
+	for (uint32_t plane = 0; plane < staging->plane_count; plane++) {
+		if (!frame->data[plane] || !frame->linesize[plane] ||
+		    (size_t)frame->linesize[plane] < staging->plane_row_bytes[plane])
+			return false;
+
+		uint8_t *destination = staging->host_buffer + staging->plane_offset[plane];
+		const uint8_t *source = frame->data[plane];
+		for (size_t row = 0; row < staging->plane_rows[plane]; row++) {
+			memcpy(destination + row * staging->plane_pitch[plane],
+			       source + row * frame->linesize[plane], staging->plane_row_bytes[plane]);
+		}
+	}
+
 	return true;
 }
 
-static inline bool copy_frame(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surf)
+bool cuda_copy_staged_frame(struct nvenc_data *enc, size_t input_surface_index, size_t staging_index)
 {
+	if (!enc || input_surface_index >= enc->surfaces.num || staging_index >= enc->staging_surfaces.num)
+		return false;
+
+	struct nv_cuda_surface *surface = &enc->surfaces.array[input_surface_index];
+	struct nvenc_staging_surface *staging = &enc->staging_surfaces.array[staging_index];
+	if (!surface->tex || !staging->host_buffer || !staging->host_registered || !staging->stream ||
+	    !staging->plane_count)
+		return false;
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+			      "cuCtxPushCurrent(staged frame copy)"))
+		return false;
+
 	bool success = true;
-	size_t height = enc->cy;
-	size_t width = enc->cx;
-	CUDA_MEMCPY2D m = {0};
+	size_t destination_y = 0;
+	for (uint32_t plane = 0; plane < staging->plane_count; plane++) {
+		CUDA_MEMCPY2D copy = {0};
+		copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+		copy.srcHost = staging->host_buffer + staging->plane_offset[plane];
+		copy.srcPitch = staging->plane_pitch[plane];
+		copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+		copy.dstArray = surface->tex;
+		copy.dstY = destination_y;
+		copy.WidthInBytes = staging->plane_row_bytes[plane];
+		copy.Height = staging->plane_rows[plane];
 
-	m.srcMemoryType = CU_MEMORYTYPE_HOST;
-	m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
-	m.dstArray = surf->tex;
-	m.WidthInBytes = width;
-	m.Height = height;
-
-	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
-	bool temporary_registration = false;
-	if (!cuda_register_frame_memory(enc, frame, &temporary_registration)) {
-		success = false;
-		goto unmap;
+		if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&copy, staging->stream), __FUNCTION__,
+				      "cuMemcpy2DAsync(staged input)")) {
+			success = false;
+			break;
+		}
+		destination_y += staging->plane_rows[plane];
 	}
 
-	if (enc->surface_format == NV_ENC_BUFFER_FORMAT_NV12) {
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_CHECK(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		m.Height /= 2;
-		CU_CHECK(cu->cuMemcpy2D(&m))
-	} else if (enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-		// P010 lines are double the size (16 bit per pixel)
-		m.WidthInBytes *= 2;
-
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_CHECK(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		m.Height /= 2;
-		CU_CHECK(cu->cuMemcpy2D(&m))
-	} else { // I444
-		m.srcPitch = frame->linesize[0];
-		m.srcHost = frame->data[0];
-		CU_CHECK(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[1];
-		m.srcHost = frame->data[1];
-		m.dstY += height;
-		CU_CHECK(cu->cuMemcpy2D(&m))
-
-		m.srcPitch = frame->linesize[2];
-		m.srcHost = frame->data[2];
-		m.dstY += height;
-		CU_CHECK(cu->cuMemcpy2D(&m))
-	}
-
-unmap:
-	if (temporary_registration &&
-	    !cuda_error_check(enc, cu->cuMemHostUnregister(frame->data[0]), __FUNCTION__,
-			      "cuMemHostUnregister(frame)"))
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
+			      "cuCtxPopCurrent(staged frame copy)"))
 		success = false;
+	return success;
+}
 
-	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+bool cuda_wait_for_staging(struct nvenc_data *enc, size_t staging_index)
+{
+	if (!enc || staging_index >= enc->staging_surfaces.num)
+		return false;
+
+	CUstream stream = enc->staging_surfaces.array[staging_index].stream;
+	if (!stream)
+		return false;
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
+			      "cuCtxPushCurrent(staged frame wait)"))
+		return false;
+
+	bool success = cuda_error_check(enc, cu->cuStreamSynchronize(stream), __FUNCTION__,
+					"cuStreamSynchronize(staged frame)");
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
+			      "cuCtxPopCurrent(staged frame wait)"))
 		success = false;
-
 	return success;
 }
 
