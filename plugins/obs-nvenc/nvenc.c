@@ -2769,11 +2769,10 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 
 
 /*
- * NVENC asynchronous mode follows the SDK's two-thread model:
- * the OBS encoder thread submits frames without waiting, while this worker
- * waits for completion events and performs bitstream retrieval. Keeping
- * submission on the OBS thread also keeps DirectX resource handling on the
- * graphics/encoder path instead of introducing another device-owning thread.
+ * The submission worker owns NVENC picture/EOS submission and the completion
+ * worker owns completion events, bitstream locks, packet publication and
+ * input-surface release. Backend callbacks only stage a frame and enqueue a
+ * bounded request; they never wait for NVENC queue capacity or completion.
  */
 static void *nvenc_output_thread(void *data)
 {
