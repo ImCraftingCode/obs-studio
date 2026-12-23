@@ -37,15 +37,8 @@ static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 
 static bool nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
-	if (bs->ptr) {
-		NVENCSTATUS status = nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyBitstreamBuffer");
-			return false;
-		}
-		bs->ptr = NULL;
-	}
 #ifdef _WIN32
+	/* Unregister and close the event before destroying its associated buffer. */
 	if (bs->event_registered) {
 		NV_ENC_EVENT_PARAMS params = {NV_ENC_EVENT_PARAMS_VER};
 		params.completionEvent = bs->completion_event;
@@ -61,6 +54,14 @@ static bool nv_bitstream_free(struct nvenc_data *enc, struct nv_bitstream *bs)
 		bs->completion_event = NULL;
 	}
 #endif
+	if (bs->ptr) {
+		NVENCSTATUS status = nv.nvEncDestroyBitstreamBuffer(enc->session, bs->ptr);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncDestroyBitstreamBuffer");
+			return false;
+		}
+		bs->ptr = NULL;
+	}
 	return true;
 }
 
@@ -1652,12 +1653,6 @@ static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec
 	if (!enc || !enc->async_enabled)
 		return false;
 
-	for (size_t i = 0; i < enc->bitstreams.num; i++) {
-		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i]))
-			return false;
-	}
-	da_free(enc->bitstreams);
-
 #ifdef _WIN32
 	if (enc->eos_event_registered) {
 		NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
@@ -1673,6 +1668,15 @@ static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec
 		CloseHandle(enc->eos_event);
 		enc->eos_event = NULL;
 	}
+#endif
+
+	for (size_t i = 0; i < enc->bitstreams.num; i++) {
+		if (!nv_bitstream_free(enc, &enc->bitstreams.array[i]))
+			return false;
+	}
+	da_free(enc->bitstreams);
+
+#ifdef _WIN32
 	if (enc->output_stop_event) {
 		CloseHandle(enc->output_stop_event);
 		enc->output_stop_event = NULL;
@@ -2051,16 +2055,6 @@ static void nvenc_destroy(void *data)
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	nvenc_stop_output_thread(enc);
 
-	if (!force_session_teardown) {
-		for (size_t i = 0; i < enc->bitstreams.num; i++) {
-			if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
-				error("NVENC bitstream-buffer destruction failed; forcing session teardown.");
-				force_session_teardown = true;
-				break;
-			}
-		}
-	}
-
 #ifdef _WIN32
 	if (!force_session_teardown && enc->eos_event_registered) {
 		NV_ENC_EVENT_PARAMS event_params = {NV_ENC_EVENT_PARAMS_VER};
@@ -2078,6 +2072,16 @@ static void nvenc_destroy(void *data)
 		enc->eos_event = NULL;
 	}
 #endif
+
+	if (!force_session_teardown) {
+		for (size_t i = 0; i < enc->bitstreams.num; i++) {
+			if (!nv_bitstream_free(enc, &enc->bitstreams.array[i])) {
+				error("NVENC bitstream-buffer destruction failed; forcing session teardown.");
+				force_session_teardown = true;
+				break;
+			}
+		}
+	}
 
 	if (force_session_teardown) {
 		if (enc->session) {
