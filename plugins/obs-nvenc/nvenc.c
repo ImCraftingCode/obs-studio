@@ -2458,6 +2458,8 @@ static bool nvenc_get_sequence_header(struct nvenc_data *enc)
 
 static bool get_encoded_packet(struct nvenc_data *enc)
 {
+	const uint64_t output_processing_start_ns = os_gettime_ns();
+	uint64_t bitstream_lock_call_ns = 0;
 	void *s = enc->session;
 
 	size_t cur_bs_idx = enc->cur_bitstream;
@@ -2484,7 +2486,9 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		 */
 		lock.doNotWait = false;
 
+		const uint64_t bitstream_lock_start_ns = os_gettime_ns();
 		NVENCSTATUS lock_status = nv.nvEncLockBitstream(s, &lock);
+		bitstream_lock_call_ns = os_gettime_ns() - bitstream_lock_start_ns;
 		if (NV_FAILED(lock_status)) {
 			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream");
 			return false;
@@ -2558,8 +2562,17 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		/* ---------------- */
 
 		int64_t dts = 0;
+		const uint64_t output_processing_ns = os_gettime_ns() - output_processing_start_ns;
 		pthread_mutex_lock(&enc->output_mutex);
 		enc->pipeline_stats.bitstream_locks++;
+		enc->pipeline_stats.bitstream_lock_call_ns_total += bitstream_lock_call_ns;
+		if (bitstream_lock_call_ns > enc->pipeline_stats.bitstream_lock_call_ns_max)
+			enc->pipeline_stats.bitstream_lock_call_ns_max = bitstream_lock_call_ns;
+		enc->pipeline_stats.bitstream_lock_call_samples++;
+		enc->pipeline_stats.output_processing_ns_total += output_processing_ns;
+		if (output_processing_ns > enc->pipeline_stats.output_processing_ns_max)
+			enc->pipeline_stats.output_processing_ns_max = output_processing_ns;
+		enc->pipeline_stats.output_processing_samples++;
 		if (enc->buffers_queued <= 0 || enc->dts_list.size < sizeof(dts)) {
 			pthread_mutex_unlock(&enc->output_mutex);
 			bfree(output.data);
@@ -3164,6 +3177,8 @@ static void *nvenc_output_thread(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 
 		bool completion_signalled = false;
+		bool completion_latency_valid = false;
+		uint64_t completion_latency_ns = 0;
 #ifdef _WIN32
 		if (enc->async_enabled) {
 			const size_t waited_bitstream_index = enc->cur_bitstream;
@@ -3230,12 +3245,23 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 			completion_signalled = true;
+			if (bs->submitted_ns) {
+				completion_latency_ns = os_gettime_ns() - bs->submitted_ns;
+				completion_latency_valid = true;
+			}
 		}
 #endif
 
 		pthread_mutex_lock(&enc->output_mutex);
-		if (completion_signalled)
+		if (completion_signalled) {
 			enc->pipeline_stats.completion_events_signalled++;
+			if (completion_latency_valid) {
+				enc->pipeline_stats.submit_to_completion_ns_total += completion_latency_ns;
+				if (completion_latency_ns > enc->pipeline_stats.submit_to_completion_ns_max)
+					enc->pipeline_stats.submit_to_completion_ns_max = completion_latency_ns;
+				enc->pipeline_stats.submit_to_completion_samples++;
+			}
+		}
 		const bool stopping = enc->output_stop || enc->output_failed;
 		if (stopping)
 			enc->output_processing = false;
