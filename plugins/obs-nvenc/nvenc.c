@@ -2441,10 +2441,22 @@ static void *nvenc_submission_thread(void *data)
 
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
-		while (!enc->submission_count && !enc->submission_stop && !enc->submission_failed)
+		while (!enc->submission_count && !enc->submission_stop && !enc->submission_failed &&
+		       !enc->output_failed && !enc->output_stop)
 			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 
-		if (enc->submission_failed || (enc->submission_stop && !enc->submission_count)) {
+		if (enc->submission_failed || enc->output_failed || enc->output_stop ||
+		    (enc->submission_stop && !enc->submission_count)) {
+			while (enc->submission_count) {
+				struct nvenc_submission *queued = &enc->submission_queue[enc->submission_head];
+				bfree(queued->roi_map);
+				memset(queued, 0, sizeof(*queued));
+				enc->submission_head = (enc->submission_head + 1) % enc->submission_capacity;
+				enc->submission_count--;
+			}
+			if (enc->output_failed || enc->output_stop)
+				enc->submission_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 			break;
 		}
