@@ -2189,9 +2189,12 @@ static void nvenc_destroy(void *data)
 	cuda_free_recon_surfaces(enc);
 	cuda_free_surfaces(enc);
 #ifndef _WIN32
-	/* cuda_free_surfaces drains each OpenGL staging stream before releasing
-	 * its destination array. Only then may the source GL resources be unregistered. */
-	cuda_opengl_free(enc);
+	/* Retry an earlier stop-hook failure before the NVENC session is destroyed.
+	 * The texture pool is retained until this registration release succeeds. */
+	if (cuda_opengl_free(enc) && enc->texture_cleanup_failed) {
+		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+		enc->texture_cleanup_failed = false;
+	}
 #endif
 
 	if (enc->session) {
@@ -2224,6 +2227,10 @@ static void nvenc_destroy(void *data)
 	if (!cuda_opengl_free(enc)) {
 		error("OpenGL source registrations could not be released after CUDA staging teardown; retaining encoder resources.");
 		return;
+	}
+	if (enc->texture_cleanup_failed) {
+		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+		enc->texture_cleanup_failed = false;
 	}
 #endif
 
@@ -4667,7 +4674,12 @@ static bool nvenc_stop_texture_encode(void *data)
 #ifdef _WIN32
 	return true;
 #else
-	return enc->non_texture || cuda_opengl_free(enc);
+	if (enc->non_texture)
+		return true;
+	if (cuda_opengl_free(enc))
+		return true;
+	enc->texture_cleanup_failed = true;
+	return false;
 #endif
 }
 

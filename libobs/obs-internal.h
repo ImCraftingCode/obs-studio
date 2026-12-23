@@ -375,6 +375,7 @@ struct obs_core_video_mix {
 	pthread_t gpu_encode_thread;
 	bool gpu_encode_thread_initialized;
 	bool gpu_encoder_cleanup_failed;
+	uint32_t gpu_encoder_cleanup_failures;
 	volatile bool gpu_encode_stop;
 
 	video_t *video;
@@ -1413,6 +1414,7 @@ struct obs_encoder {
 	/* Identifies the active connection lifetime and deduplicates deferred GPU failure stops. */
 	volatile long connection_generation;
 	volatile long failure_stop_generation;
+	bool gpu_texture_cleanup_failed;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;

@@ -3272,6 +3272,41 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	return success;
 }
 
+void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_clear_gpu_texture_cleanup_failure") ||
+	    encoder->info.type != OBS_ENCODER_VIDEO || !encoder->media)
+		return;
+
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+
+	if (encoder->gpu_texture_cleanup_failed) {
+		encoder->gpu_texture_cleanup_failed = false;
+		if (video->gpu_encoder_cleanup_failures) {
+			video->gpu_encoder_cleanup_failures--;
+		} else {
+			blog(LOG_ERROR, "GPU texture cleanup failure accounting underflow for encoder '%s'.",
+			     encoder->context.name);
+		}
+		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0;
+
+		/* A failed final stop retains the producer pool. If its backend
+		 * subsequently releases every registration, finish the deferred pool
+		 * teardown now, before any producer texture can be destroyed. */
+		if (!video->gpu_encoder_cleanup_failed && !video->gpu_encoders.num &&
+		    !video->gpu_encode_thread_initialized && video->gpu_encoder_mutex_initialized) {
+			obs_enter_graphics();
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			free_gpu_encoding(video);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
+		}
+	}
+
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+}
+
 void activate_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
@@ -3314,7 +3349,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data);
 
 	if (!cleanup_success) {
-		video->gpu_encoder_cleanup_failed = true;
+		if (!encoder->gpu_texture_cleanup_failed) {
+			encoder->gpu_texture_cleanup_failed = true;
+			video->gpu_encoder_cleanup_failures++;
+		}
+		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0;
 		blog(LOG_ERROR,
 		     "Encoder '%s' failed to release external GPU texture registrations; retaining the shared texture pool.",
 		     encoder->context.name);

@@ -224,6 +224,7 @@ struct nvenc_data {
 	DARRAY(struct nv_cuda_recon_surface) recon_surfaces;
 	DARRAY(struct nvenc_host_registration) host_registrations;
 	uint32_t host_registration_limit;
+	bool texture_cleanup_failed;
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
 
