@@ -112,6 +112,10 @@ struct nvenc_submission {
 	NV_ENC_PIC_PARAMS params;
 	int64_t dts;
 	int8_t *roi_map;
+	void *registered_resource;
+	void *mapped_resource;
+	size_t bitstream_index;
+	bool map_input;
 	NVENCSTATUS status;
 	bool wait_for_result;
 	bool completed;

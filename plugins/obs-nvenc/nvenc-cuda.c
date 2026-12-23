@@ -609,40 +609,23 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 		return false;
 	}
 
-	/* ------------------------------------ */
-	/* map input surface so NVENC can use it */
-
-	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-	map.registeredResource = surf->res;
-	map.mappedBufferFmt = enc->surface_format;
-
-	if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
-		surf->iterative_busy = false;
-		return false;
-	}
-
-	surf->mapped_res = map.mappedResource;
-
-	/* ------------------------------------ */
-	/* do actual encode call                */
-
+	/* Iterative state search retains and reuses the mapped input surface
+	 * across candidates, so it keeps its existing synchronous map lifecycle. */
 	if (enc->iterative_enabled) {
+		NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+		map.registeredResource = surf->res;
+		map.mappedBufferFmt = enc->surface_format;
+		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
+			surf->iterative_busy = false;
+			return false;
+		}
+		surf->mapped_res = map.mappedResource;
 		const bool success = nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
-		/* A retained surface remains busy while mapped. Once it is unmapped,
-		 * release it even when the encode attempt failed. */
 		if (!surf->mapped_res)
 			surf->iterative_busy = false;
 		return success;
 	}
 
-	const bool success = nvenc_encode_base(enc, bs, surf->mapped_res, frame->pts, NULL, packet, received_packet);
-	if (!success && surf->mapped_res) {
-		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, surf->mapped_res);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(rejected frame)");
-		} else {
-			surf->mapped_res = NULL;
-		}
-	}
-	return success;
+	/* Normal mode queues the registered surface. The submission worker maps it. */
+	return nvenc_encode_base(enc, bs, surf->res, frame->pts, NULL, packet, received_packet);
 }

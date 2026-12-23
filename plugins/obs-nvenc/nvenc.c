@@ -2516,7 +2516,36 @@ static void *nvenc_submission_thread(void *data)
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 
-		NVENCSTATUS status = nvenc_encode_picture_retry_direct(enc, &submission->params);
+		NVENCSTATUS status = NV_ENC_SUCCESS;
+		bool input_map_failed = false;
+		if (submission->map_input) {
+			NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+			map.registeredResource = submission->registered_resource;
+#ifdef _WIN32
+			/* D3D11 mapping leaves mappedBufferFmt undefined; CUDA mappings require it. */
+			if (enc->non_texture)
+#endif
+				map.mappedBufferFmt = submission->params.bufferFmt;
+			status = nv.nvEncMapInputResource(enc->session, &map);
+			if (NV_FAILED(status) || !map.mappedResource) {
+				if (status == NV_ENC_SUCCESS)
+					status = NV_ENC_ERR_INVALID_PARAM;
+				input_map_failed = true;
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncMapInputResource(submission worker)");
+			} else {
+				submission->mapped_resource = map.mappedResource;
+				submission->params.inputBuffer = map.mappedResource;
+#ifdef _WIN32
+				if (!enc->non_texture)
+					enc->textures.array[submission->bitstream_index].mapped_res = map.mappedResource;
+				else
+#endif
+					enc->surfaces.array[submission->bitstream_index].mapped_res = map.mappedResource;
+			}
+		}
+		if (status == NV_ENC_SUCCESS)
+			status = nvenc_encode_picture_retry_direct(enc, &submission->params);
+
 		if (submission->wait_for_result) {
 			pthread_mutex_lock(&enc->output_mutex);
 			submission->status = status;
@@ -2546,9 +2575,23 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
+			if (submission->mapped_resource) {
+				NVENCSTATUS unmap_status = nv.nvEncUnmapInputResource(enc->session, submission->mapped_resource);
+				if (NV_FAILED(unmap_status))
+					nv_failed(enc->encoder, unmap_status, __FUNCTION__, "nvEncUnmapInputResource(rejected submission)");
+				else {
+#ifdef _WIN32
+					if (!enc->non_texture)
+						enc->textures.array[submission->bitstream_index].mapped_res = NULL;
+					else
+#endif
+						enc->surfaces.array[submission->bitstream_index].mapped_res = NULL;
+				}
+			}
 			bfree(submission->roi_map);
 			bfree(submission);
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(submission worker)");
+			if (!input_map_failed)
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(submission worker)");
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submission_failed = true;
 			enc->output_failed = true;
@@ -4087,6 +4130,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (!submission)
 		return false;
 	submission->params = params;
+	submission->params.inputBuffer = NULL;
+	submission->registered_resource = pic;
+	submission->map_input = true;
+	submission->bitstream_index = enc->next_bitstream;
 	submission->dts = pts;
 	if (enc->codec != CODEC_AV1)
 		submission->dts -= enc->props.bf * packet->timebase_num;
