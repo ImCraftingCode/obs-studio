@@ -2217,14 +2217,14 @@ static void nvenc_destroy(void *data)
 		enc->session = NULL;
 	}
 
-/* Retry CUDA surfaces and pinned staging after NVENC has dropped every
- * remaining registration. This is needed on Windows soft-encoder fallback as
- * well as the non-Windows OpenGL path; the first pre-session cleanup attempt
- * may have had registrations rejected while NVENC still owned them. */
-if (!cuda_free_surfaces(enc)) {
-	error("CUDA input surfaces or pinned staging could not be fully released after NVENC session teardown; retaining encoder resources.");
-	return;
-}
+	/* Retry CUDA surfaces and pinned staging after NVENC has dropped every
+	 * remaining registration. This is needed on Windows soft-encoder fallback as
+	 * well as the non-Windows OpenGL path; the first pre-session cleanup attempt
+	 * may have had registrations rejected while NVENC still owned them. */
+	if (!cuda_free_surfaces(enc)) {
+		error("CUDA input surfaces or pinned staging could not be fully released after NVENC session teardown; retaining encoder resources.");
+		return;
+	}
 
 #ifdef _WIN32
 	/* Do not release the device/context or texture array while NVENC still
