@@ -283,6 +283,8 @@ static bool nvenc_validate_rate_control_config(struct nvenc_data *enc)
 	return true;
 }
 
+static bool nvenc_wait_for_submissions(struct nvenc_data *enc);
+
 static bool nvenc_update(void *data, obs_data_t *settings)
 {
 	struct nvenc_data *enc = data;
@@ -328,10 +330,13 @@ static bool nvenc_update(void *data, obs_data_t *settings)
 			 * queued output buffers have been restored and drained.
 			 */
 			enc->iterative_reconfigure_pending = true;
-		} else if (!nvenc_apply_reconfigure(enc, false)) {
-			enc->props = old_props;
-			enc->config = old_config;
-			return false;
+		} else {
+			/* Serialize reconfiguration after all queued picture submissions. */
+			if (!nvenc_wait_for_submissions(enc) || !nvenc_apply_reconfigure(enc, false)) {
+				enc->props = old_props;
+				enc->config = old_config;
+				return false;
+			}
 		}
 	}
 	return true;
