@@ -2932,7 +2932,18 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	}
 	params.qpDeltaMap = candidate_map;
 
-	NVENCSTATUS status = nv.nvEncEncodePicture(enc->session, &params);
+	NVENCSTATUS status;
+	uint32_t busy_retries = 0;
+	do {
+		status = nv.nvEncEncodePicture(enc->session, &params);
+		if (status != NV_ENC_ERR_ENCODER_BUSY)
+			break;
+		if (++busy_retries > 50) {
+			error("NVENC remained busy for 100 ms while submitting iterative frame %u.", frame->frame_idx);
+			break;
+		}
+		os_sleep_ms(2);
+	} while (true);
 	bfree(candidate_map);
 
 	const uint32_t candidate_index = frame->candidate_submitted;
@@ -2967,6 +2978,21 @@ static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nven
 	return true;
 }
 
+static NVENCSTATUS nvenc_restore_encoder_state_retry(struct nvenc_data *enc,
+							 NV_ENC_RESTORE_ENCODER_STATE_PARAMS *params)
+{
+	NVENCSTATUS status;
+	uint32_t busy_retries = 0;
+	do {
+		status = nv.nvEncRestoreEncoderState(enc->session, params);
+		if (status != NV_ENC_ERR_ENCODER_BUSY)
+			return status;
+		if (++busy_retries > 50)
+			return status;
+		os_sleep_ms(2);
+	} while (true);
+}
+
 static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame)
 {
 	if (!enc || !frame || frame->state_restored || !frame->candidate_submitted ||
@@ -2989,7 +3015,7 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 	restore.bufferIdx = selected_state_idx;
 	restore.state = NV_ENC_STATE_RESTORE_FULL;
 
-	NVENCSTATUS status = nv.nvEncRestoreEncoderState(enc->session, &restore);
+	NVENCSTATUS status = nvenc_restore_encoder_state_retry(enc, &restore);
 	uint32_t restore_outputs_supplied = 0;
 	const uint32_t max_restore_outputs = nvenc_iterative_max_restore_outputs(enc->buf_count);
 	while (status == NV_ENC_ERR_NEED_MORE_OUTPUT) {
@@ -3007,7 +3033,7 @@ static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_i
 			return false;
 		}
 		restore.outputBitstream = enc->bitstreams.array[output_index].ptr;
-		status = nv.nvEncRestoreEncoderState(enc->session, &restore);
+		status = nvenc_restore_encoder_state_retry(enc, &restore);
 		if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_OUTPUT) {
 			nvenc_iterative_ring_release(enc->iterative_ring_in_use, enc->buf_count, (uint32_t)output_index);
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncRestoreEncoderState(AV1 additional output)");
@@ -3708,7 +3734,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	uint32_t busy_retries = 0;
 	do {
 		err = nv.nvEncEncodePicture(enc->session, &params);
-		if (err != NV_ENC_ERR_ENCODER_BUSY || enc->iterative_enabled)
+		if (err != NV_ENC_ERR_ENCODER_BUSY)
 			break;
 		if (++busy_retries > 50) {
 			error("NVENC remained busy for 100 ms; aborting the submission.");
