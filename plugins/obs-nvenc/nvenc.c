@@ -2412,6 +2412,7 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 		}
+#endif
 
 		pthread_mutex_lock(&enc->output_mutex);
 		const bool stopping = enc->output_stop || enc->output_failed;
@@ -2420,7 +2421,6 @@ static void *nvenc_output_thread(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 		if (stopping)
 			break;
-#endif
 
 		/* Completion has been signalled (or synchronous mode is active). */
 		if (!get_encoded_packet(enc)) {
