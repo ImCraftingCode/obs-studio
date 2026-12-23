@@ -100,22 +100,6 @@ bool cuda_ctx_init(struct nvenc_data *enc, obs_data_t *settings, const bool text
 	return true;
 }
 
-static bool cuda_free_host_registrations(struct nvenc_data *enc)
-{
-	bool success = true;
-	for (size_t i = 0; i < enc->host_registrations.num; i++) {
-		struct nvenc_host_registration *registration = &enc->host_registrations.array[i];
-		if (!registration->ptr)
-			continue;
-		if (cuda_error_check(enc, cu->cuMemHostUnregister(registration->ptr), __FUNCTION__,
-				     "cuMemHostUnregister(cached frame)"))
-			registration->ptr = NULL;
-		else
-			success = false;
-	}
-	return success;
-}
-
 bool cuda_ctx_free(struct nvenc_data *enc)
 {
 	if (!enc)
