@@ -2288,10 +2288,10 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 
 		int64_t dts = 0;
 		pthread_mutex_lock(&enc->output_mutex);
-		if (enc->dts_list.size < sizeof(dts)) {
+		if (enc->buffers_queued <= 0 || enc->dts_list.size < sizeof(dts)) {
 			pthread_mutex_unlock(&enc->output_mutex);
 			bfree(output.data);
-			error("NVENC produced output without a matching submitted-frame DTS entry.");
+			error("NVENC produced output without a matching queued frame and DTS entry.");
 			return false;
 		}
 		deque_pop_front(&enc->dts_list, &dts, sizeof(dts));
