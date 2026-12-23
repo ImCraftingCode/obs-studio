@@ -29,6 +29,10 @@ typedef struct CudaFunctions {
 	tcuArray3DCreate *cuArray3DCreate;
 	tcuArrayDestroy *cuArrayDestroy;
 	tcuMemcpy2D_v2 *cuMemcpy2D;
+	tcuMemcpy2DAsync_v2 *cuMemcpy2DAsync;
+	tcuStreamCreate *cuStreamCreate;
+	tcuStreamDestroy_v2 *cuStreamDestroy;
+	tcuStreamSynchronize *cuStreamSynchronize;
 	tcuMemAllocPitch_v2 *cuMemAllocPitch;
 	tcuMemFree_v2 *cuMemFree;
 

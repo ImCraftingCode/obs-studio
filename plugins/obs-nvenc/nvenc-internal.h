@@ -282,6 +282,7 @@ struct nv_bitstream {
 /* CUDA Arrays */
 struct nv_cuda_surface {
 	CUarray tex;
+	CUstream stream;
 	NV_ENC_REGISTERED_PTR res;
 	NV_ENC_INPUT_PTR mapped_res;
 	bool iterative_busy;
@@ -320,6 +321,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 			     struct encoder_packet *packet, bool *received_packet);
 bool cuda_copy_recon_luma(struct nvenc_data *enc, struct nv_cuda_recon_surface *surface, uint8_t *destination,
 			  size_t destination_pitch);
+bool cuda_wait_for_surface(struct nvenc_data *enc, size_t input_surface_index);
 
 /* ------------------------------------------------------------------------- */
 /* Backend-specific functions                                                */

@@ -2673,7 +2673,11 @@ static void *nvenc_submission_thread(void *data)
 			continue;
 		}
 
-		bool success = nvenc_map_input_surface(enc, request.input_surface_index);
+		/* Finish deferred CUDA/GL work on the submission worker, not the OBS
+		 * GPU encode thread that owns the shared graphics pipeline. */
+		bool success = cuda_wait_for_surface(enc, request.input_surface_index);
+		if (success)
+			success = nvenc_map_input_surface(enc, request.input_surface_index);
 		bool submitted = false;
 		struct encoder_packet request_packet = {0};
 		request_packet.timebase_num = request.timebase_num;

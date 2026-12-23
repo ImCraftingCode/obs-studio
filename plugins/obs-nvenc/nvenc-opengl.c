@@ -59,10 +59,12 @@ static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint
 	CUgraphicsResource mapped_tex[2] = {0};
 	CUarray mapped_cuda;
 
-	if (!get_res_for_tex_ids(enc, tex[0], tex[1], &mapped_tex[0], &mapped_tex[1]))
+	if (!surf->stream || !get_res_for_tex_ids(enc, tex[0], tex[1], &mapped_tex[0], &mapped_tex[1]))
 		return false;
 
-	CU_CHECK(cu->cuGraphicsMapResources(2, mapped_tex, 0))
+	if (!cuda_error_check(enc, cu->cuGraphicsMapResources(2, mapped_tex, surf->stream), __FUNCTION__,
+			      "cuGraphicsMapResources"))
+		return false;
 
 	CUDA_MEMCPY2D m = {0};
 	m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
@@ -71,25 +73,45 @@ static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint
 	m.WidthInBytes = p010 ? enc->cx * 2 : enc->cx;
 	m.Height = enc->cy;
 
-	// Map and copy Y texture
-	CU_CHECK(cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[0], 0, 0));
+	/* Both copies and the unmap share one stream. CUDA orders prior graphics
+	 * work before these copies and later graphics access after the unmap. */
+	if (!cuda_error_check(enc, cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[0], 0, 0),
+			      __FUNCTION__, "cuGraphicsSubResourceGetMappedArray(Y)")) {
+		success = false;
+		goto unmap;
+	}
 	m.srcArray = mapped_cuda;
-	CU_CHECK(cu->cuMemcpy2D(&m))
+	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, surf->stream), __FUNCTION__, "cuMemcpy2DAsync(Y)")) {
+		success = false;
+		goto unmap;
+	}
 
-	// Map and copy UV texture
-	CU_CHECK(cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[1], 0, 0))
+	if (!cuda_error_check(enc, cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[1], 0, 0),
+			      __FUNCTION__, "cuGraphicsSubResourceGetMappedArray(UV)")) {
+		success = false;
+		goto unmap;
+	}
 	m.srcArray = mapped_cuda;
 	m.dstY += enc->cy;
 	m.Height = enc->cy / 2;
-
-	CU_CHECK(cu->cuMemcpy2D(&m))
+	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, surf->stream), __FUNCTION__, "cuMemcpy2DAsync(UV)"))
+		success = false;
 
 unmap:
-	{
-		CUresult unmap_result = cu->cuGraphicsUnmapResources(2, mapped_tex, 0);
-		if (unmap_result != CUDA_SUCCESS) {
-			error("cuGraphicsUnmapResources failed (CUDA error %d)", (int)unmap_result);
-			return false;
+	if (!cuda_error_check(enc, cu->cuGraphicsUnmapResources(2, mapped_tex, surf->stream), __FUNCTION__,
+			      "cuGraphicsUnmapResources"))
+		success = false;
+
+	if (!success) {
+		/* A failed copy must not let the caller recycle this staging surface
+		 * while earlier work from this request is still executing. */
+		if (!cuda_error_check(enc, cu->cuStreamSynchronize(surf->stream), __FUNCTION__,
+				      "cuStreamSynchronize(failed OpenGL copy)")) {
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			error("Unable to drain a failed CUDA/OpenGL input copy; stopping further submissions.");
 		}
 	}
 

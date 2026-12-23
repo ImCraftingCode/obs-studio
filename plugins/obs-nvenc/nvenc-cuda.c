@@ -146,6 +146,18 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 
 	CU_FAILED(cu->cuArray3DCreate(&nvsurf->tex, &desc))
 
+#ifndef _WIN32
+	/* OpenGL texture copies are queued on a per-surface stream so the OBS GPU
+	 * encode thread never waits for the CUDA transfer to complete. */
+	if (!enc->non_texture &&
+	    !cuda_error_check(enc, cu->cuStreamCreate(&nvsurf->stream, CU_STREAM_NON_BLOCKING), __FUNCTION__,
+			      "cuStreamCreate(input surface)")) {
+		cu->cuArrayDestroy(nvsurf->tex);
+		nvsurf->tex = NULL;
+		return false;
+	}
+#endif
+
 	NV_ENC_REGISTER_RESOURCE res = {0};
 	res.version = NV_ENC_REGISTER_RESOURCE_VER;
 	res.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY;
@@ -160,6 +172,12 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	}
 
 	if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &res))) {
+#ifndef _WIN32
+		if (nvsurf->stream) {
+			cu->cuStreamDestroy(nvsurf->stream);
+			nvsurf->stream = NULL;
+		}
+#endif
 		cu->cuArrayDestroy(nvsurf->tex);
 		nvsurf->tex = NULL;
 		return false;
@@ -231,6 +249,16 @@ static void cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nv
 		 * be explicitly unregistered before session teardown. */
 		nvsurf->mapped_res = NULL;
 		nvsurf->res = NULL;
+	}
+
+	if (nvsurf->stream) {
+		if (!cuda_error_check(enc, cu->cuStreamSynchronize(nvsurf->stream), __FUNCTION__,
+				      "cuStreamSynchronize(input surface destroy)"))
+			return;
+		if (!cuda_error_check(enc, cu->cuStreamDestroy(nvsurf->stream), __FUNCTION__,
+				      "cuStreamDestroy(input surface)"))
+			return;
+		nvsurf->stream = NULL;
 	}
 
 	if (nvsurf->tex) {
@@ -460,6 +488,34 @@ void cuda_free_recon_surfaces(struct nvenc_data *enc)
 	if (can_free_device_memory &&
 	    !cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		error("Failed to restore the previous CUDA context while releasing reconstructed-frame surfaces.");
+}
+
+bool cuda_wait_for_surface(struct nvenc_data *enc, size_t input_surface_index)
+{
+	if (!enc)
+		return false;
+#ifdef _WIN32
+	/* D3D11 textures are handed directly to NVENC; they have no CUDA staging
+	 * surface and therefore require no CUDA-stream completion wait. */
+	if (!enc->non_texture)
+		return true;
+#endif
+	if (input_surface_index >= enc->surfaces.num)
+		return false;
+
+	CUstream stream = enc->surfaces.array[input_surface_index].stream;
+	if (!stream)
+		return true;
+
+	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent"))
+		return false;
+
+	bool success = cuda_error_check(enc, cu->cuStreamSynchronize(stream), __FUNCTION__,
+					"cuStreamSynchronize(input surface)");
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
+
+	return success;
 }
 
 void cuda_free_surfaces(struct nvenc_data *enc)
