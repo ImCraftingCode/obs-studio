@@ -2394,7 +2394,7 @@ static void *nvenc_output_thread(void *data)
 			struct nv_bitstream *bs = &enc->bitstreams.array[enc->cur_bitstream];
 			/* Give shutdown priority if completion and stop become signalled together. */
 			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
-			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, 20000);
 			if (wait_result == WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
@@ -2403,6 +2403,10 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 			if (wait_result != WAIT_OBJECT_0 + 1) {
+				if (wait_result == WAIT_TIMEOUT)
+					error("NVENC completion event timed out after 20 seconds.");
+				else
+					error("Waiting for NVENC completion event failed (Windows error %lu).", GetLastError());
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
 				enc->output_failed = true;
