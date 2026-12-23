@@ -63,24 +63,6 @@ static inline bool data_capture_ending(const struct obs_output *output)
 	return os_atomic_load_bool(&output->end_data_capture_thread_active);
 }
 
-/* Reap only a thread whose drain has already published completion. The
- * start path must never join an active encoder drain. */
-static bool join_end_data_capture_thread(struct obs_output *output)
-{
-	if (!output->end_data_capture_thread_joinable)
-		return true;
-
-	int ret = pthread_join(output->end_data_capture_thread, NULL);
-	if (ret != 0) {
-		blog(LOG_ERROR, "Failed to join end_data_capture_thread for output '%s' (error %d).",
-		     output->context.name, ret);
-		return false;
-	}
-
-	output->end_data_capture_thread_joinable = false;
-	return true;
-}
-
 static inline bool flag_encoded(const struct obs_output *output)
 {
 	return (output->info.flags & OBS_OUTPUT_ENCODED) != 0;
@@ -318,8 +300,6 @@ void obs_output_destroy(obs_output_t *output)
 			obs_output_actual_stop(output, true, 0);
 
 		os_event_wait(output->stopping_event);
-		if (output->end_data_capture_thread_joinable)
-			join_end_data_capture_thread(output);
 
 		if (output->service)
 			output->service->output = NULL;
@@ -2941,7 +2921,11 @@ static void end_data_capture_work(obs_output_t *output, bool task_queue)
 
 static void *end_data_capture_thread(void *data)
 {
-	end_data_capture_work(data, false);
+	obs_output_t *output = data;
+	end_data_capture_work(output, false);
+	/* The worker owns this reference until it has finished every access to
+	 * the output. Its detached lifetime therefore cannot race destruction. */
+	obs_output_release(output);
 	return NULL;
 }
 
@@ -2980,12 +2964,6 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		}
 	}
 
-	/* If a previous drain has finished, reap its joinable pthread before
-	 * reusing the handle. The active-drain case is rejected above and never
-	 * reaches a blocking join here. */
-	if (output->end_data_capture_thread_joinable && !join_end_data_capture_thread(output))
-		return;
-
 	/* Keep data_active true until the encoder drain finishes so flush
 	 * packets are still delivered. New input is rejected via draining. */
 	os_atomic_set_bool(&output->draining, true);
@@ -2994,18 +2972,28 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		log_frame_info(output);
 
 	os_atomic_set_bool(&output->end_data_capture_thread_active, true);
-	ret = pthread_create(&output->end_data_capture_thread, NULL, end_data_capture_thread, output);
-	if (ret == 0)
-		output->end_data_capture_thread_joinable = true;
+	obs_output_t *output_ref = obs_output_get_ref(output);
+	pthread_attr_t attr;
+	bool attr_initialized = false;
+	ret = output_ref ? pthread_attr_init(&attr) : -1;
+	if (ret == 0) {
+		attr_initialized = true;
+		ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	}
+	if (ret == 0) {
+		pthread_t thread;
+		ret = pthread_create(&thread, &attr, end_data_capture_thread, output_ref);
+	}
+	if (attr_initialized)
+		pthread_attr_destroy(&attr);
+
 	if (ret != 0) {
 		blog(LOG_WARNING,
-		     "Failed to create end_data_capture_thread "
-		     "for output '%s'!",
-		     output->context.name);
-		/* Do not run a potentially blocking encoder drain on the caller if
-		 * the dedicated thread cannot be created. The OBS destruction queue
-		 * is an existing worker that can own the drain and an output reference. */
-		obs_output_t *output_ref = obs_output_get_ref(output);
+		     "Failed to create detached end_data_capture_thread "
+		     "for output '%s' (error %d)!",
+		     output->context.name, ret);
+		/* If detached-thread setup fails, transfer the same reference to
+		 * OBS's destruction worker instead of draining on the caller. */
 		if (output_ref && obs->destruction_task_thread &&
 		    os_task_queue_queue_task(obs->destruction_task_thread, end_data_capture_task, output_ref)) {
 			blog(LOG_WARNING,
@@ -3017,7 +3005,7 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 			blog(LOG_ERROR,
 			     "Unable to queue end_data_capture for output '%s'; running the drain synchronously as a last resort.",
 			     output->context.name);
-			end_data_capture_thread(output);
+			end_data_capture_work(output, false);
 		}
 	}
 
