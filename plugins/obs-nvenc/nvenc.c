@@ -2679,7 +2679,7 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 		if (ten_bit) {
 			const uint16_t *source = (const uint16_t *)source_row;
 			const uint16_t *recon = (const uint16_t *)recon_row;
-			for (; x + 8 <= width; x += 8) {
+			for (; width - x >= 8; x += 8) {
 				const __m128i source_samples =
 					_mm_srli_epi16(_mm_loadu_si128((const __m128i *)(source + x)), 6);
 				const __m128i recon_samples =
@@ -2690,7 +2690,7 @@ static double nvenc_measure_luma_psnr(const struct encoder_frame *frame, const u
 				squared_error += (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
 			}
 		} else {
-			for (; x + 16 <= width; x += 16) {
+			for (; width - x >= 16; x += 16) {
 				const __m128i source_samples = _mm_loadu_si128((const __m128i *)(source_row + x));
 				const __m128i recon_samples = _mm_loadu_si128((const __m128i *)(recon_row + x));
 				const __m128i source_lo = _mm_unpacklo_epi8(source_samples, zero);
