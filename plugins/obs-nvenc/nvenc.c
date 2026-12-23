@@ -1840,8 +1840,10 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 
 	enc->submission_capacity = enc->buf_count;
 	enc->submission_queue = bzalloc(sizeof(*enc->submission_queue) * enc->submission_capacity);
-	if (!enc->submission_queue) {
-		NV_FAIL("Failed to allocate the bounded NVENC submission queue.");
+	if (!enc->iterative_enabled)
+		enc->submission_pool = bzalloc(sizeof(*enc->submission_pool) * enc->submission_capacity);
+	if (!enc->submission_queue || (!enc->iterative_enabled && !enc->submission_pool)) {
+		NV_FAIL("Failed to allocate the bounded NVENC submission queue and request pool.");
 		goto fail;
 	}
 	if (pthread_create(&enc->submission_thread, NULL, nvenc_submission_thread, enc) != 0) {
@@ -2209,6 +2211,11 @@ static void nvenc_destroy(void *data)
 	da_free(enc->surfaces);
 	da_free(enc->input_textures);
 	da_free(enc->bitstreams);
+	if (enc->submission_pool) {
+		for (uint32_t i = 0; i < enc->submission_capacity; i++)
+			bfree(enc->submission_pool[i].roi_map);
+	}
+	bfree(enc->submission_pool);
 	bfree(enc->submission_queue);
 #ifdef _WIN32
 	da_free(enc->textures);
@@ -2475,6 +2482,44 @@ static void *nvenc_output_thread(void *data)
 	return NULL;
 }
 
+static struct nvenc_submission *nvenc_submission_acquire(struct nvenc_data *enc)
+{
+	struct nvenc_submission *submission = NULL;
+	pthread_mutex_lock(&enc->output_mutex);
+	if (!enc->submission_failed && !enc->output_failed && !enc->output_stop) {
+		for (uint32_t i = 0; i < enc->submission_capacity; i++) {
+			struct nvenc_submission *candidate = &enc->submission_pool[i];
+			if (candidate->in_use)
+				continue;
+
+			int8_t *roi_map = candidate->roi_map;
+			size_t roi_map_capacity = candidate->roi_map_capacity;
+			memset(candidate, 0, sizeof(*candidate));
+			candidate->roi_map = roi_map;
+			candidate->roi_map_capacity = roi_map_capacity;
+			candidate->pooled = true;
+			candidate->in_use = true;
+			submission = candidate;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&enc->output_mutex);
+	return submission;
+}
+
+static void nvenc_submission_release_locked(struct nvenc_submission *submission)
+{
+	if (!submission || !submission->pooled)
+		return;
+
+	int8_t *roi_map = submission->roi_map;
+	size_t roi_map_capacity = submission->roi_map_capacity;
+	memset(submission, 0, sizeof(*submission));
+	submission->roi_map = roi_map;
+	submission->roi_map_capacity = roi_map_capacity;
+	submission->pooled = true;
+}
+
 static void *nvenc_submission_thread(void *data)
 {
 	struct nvenc_data *enc = data;
@@ -2494,8 +2539,7 @@ static void *nvenc_submission_thread(void *data)
 					queued->status = NV_ENC_ERR_GENERIC;
 					queued->completed = true;
 				} else {
-					bfree(queued->roi_map);
-					bfree(queued);
+					nvenc_submission_release_locked(queued);
 				}
 				enc->submission_queue[enc->submission_head] = NULL;
 				enc->submission_head = (enc->submission_head + 1) % enc->submission_capacity;
@@ -2558,8 +2602,7 @@ static void *nvenc_submission_thread(void *data)
 						queued->status = NV_ENC_ERR_GENERIC;
 						queued->completed = true;
 					} else {
-						bfree(queued->roi_map);
-						bfree(queued);
+						nvenc_submission_release_locked(queued);
 					}
 					enc->submission_queue[enc->submission_head] = NULL;
 					enc->submission_head = (enc->submission_head + 1) % enc->submission_capacity;
@@ -2588,8 +2631,6 @@ static void *nvenc_submission_thread(void *data)
 						enc->surfaces.array[submission->bitstream_index].mapped_res = NULL;
 				}
 			}
-			bfree(submission->roi_map);
-			bfree(submission);
 			if (!input_map_failed)
 				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(submission worker)");
 			pthread_mutex_lock(&enc->output_mutex);
@@ -2602,13 +2643,13 @@ static void *nvenc_submission_thread(void *data)
 					queued->status = NV_ENC_ERR_GENERIC;
 					queued->completed = true;
 				} else {
-					bfree(queued->roi_map);
-					bfree(queued);
+					nvenc_submission_release_locked(queued);
 				}
 				enc->submission_queue[enc->submission_head] = NULL;
 				enc->submission_head = (enc->submission_head + 1) % enc->submission_capacity;
 				enc->submission_count--;
 			}
+			nvenc_submission_release_locked(submission);
 			enc->submission_processing = false;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
@@ -2619,7 +2660,6 @@ static void *nvenc_submission_thread(void *data)
 			break;
 		}
 
-		bfree(submission->roi_map);
 		pthread_mutex_lock(&enc->output_mutex);
 		deque_push_back(&enc->dts_list, &submission->dts, sizeof(submission->dts));
 		enc->buffers_queued++;
@@ -2630,12 +2670,12 @@ static void *nvenc_submission_thread(void *data)
 			const uint32_t processing = enc->output_processing ? 1U : 0U;
 			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
 		}
+		nvenc_submission_release_locked(submission);
 		enc->submission_processing = false;
 		if (enc->output_pending)
 			pthread_cond_signal(&enc->output_cond);
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
-		bfree(submission);
 	}
 
 	return NULL;
@@ -4126,7 +4166,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * Keep a private ROI-map snapshot because the next callback may update
 	 * enc->roi_map before this frame reaches the submission worker.
 	 */
-	struct nvenc_submission *submission = bzalloc(sizeof(*submission));
+	struct nvenc_submission *submission = nvenc_submission_acquire(enc);
 	if (!submission)
 		return false;
 	submission->params = params;
@@ -4138,11 +4178,18 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (enc->codec != CODEC_AV1)
 		submission->dts -= enc->props.bf * packet->timebase_num;
 	if (params.qpDeltaMap && params.qpDeltaMapSize) {
-		submission->roi_map = bmemdup(params.qpDeltaMap, params.qpDeltaMapSize);
-		if (!submission->roi_map) {
-			bfree(submission);
-			return false;
+		if (params.qpDeltaMapSize > submission->roi_map_capacity) {
+			int8_t *roi_map = brealloc(submission->roi_map, params.qpDeltaMapSize);
+			if (!roi_map) {
+				pthread_mutex_lock(&enc->output_mutex);
+				nvenc_submission_release_locked(submission);
+				pthread_mutex_unlock(&enc->output_mutex);
+				return false;
+			}
+			submission->roi_map = roi_map;
+			submission->roi_map_capacity = params.qpDeltaMapSize;
 		}
+		memcpy(submission->roi_map, params.qpDeltaMap, params.qpDeltaMapSize);
 		submission->params.qpDeltaMap = submission->roi_map;
 	}
 
@@ -4150,9 +4197,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (enc->submission_failed || enc->output_failed || enc->output_stop ||
 	    enc->submission_count + enc->buffers_queued + (enc->submission_processing ? 1U : 0U) >=
 		enc->submission_capacity) {
+		nvenc_submission_release_locked(submission);
 		pthread_mutex_unlock(&enc->output_mutex);
-		bfree(submission->roi_map);
-		bfree(submission);
 		return false;
 	}
 	enc->submission_queue[enc->submission_tail] = submission;

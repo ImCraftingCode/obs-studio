@@ -112,6 +112,9 @@ struct nvenc_submission {
 	NV_ENC_PIC_PARAMS params;
 	int64_t dts;
 	int8_t *roi_map;
+	size_t roi_map_capacity;
+	bool pooled;
+	bool in_use;
 	void *registered_resource;
 	void *mapped_resource;
 	size_t bitstream_index;
@@ -152,6 +155,7 @@ struct nvenc_data {
 	bool output_processing;
 	uint32_t output_pending;
 	struct nvenc_submission **submission_queue;
+	struct nvenc_submission *submission_pool;
 	uint32_t submission_capacity;
 	uint32_t submission_head;
 	uint32_t submission_tail;
