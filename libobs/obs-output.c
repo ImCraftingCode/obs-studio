@@ -2610,16 +2610,15 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	if (!obs_output_valid(output, "obs_output_can_begin_data_capture"))
 		return false;
 
+	/* A stop may still be draining delayed encoder output. Never make the
+	 * caller (normally the UI thread) wait for that worker; the caller can
+	 * retry once the stop event has completed. */
+	if (data_capture_ending(output))
+		return false;
+
 	if (delay_active(output))
 		return true;
 	if (active(output))
-		return false;
-
-	/* A stop may still be draining delayed encoder output. Never make the
-	 * caller (normally the UI thread) wait for that worker; the caller can
-	 * retry once the stop event has completed. The finished pthread is reaped
-	 * before its handle is reused or the output is destroyed. */
-	if (data_capture_ending(output))
 		return false;
 
 	return can_begin_data_capture(output);
@@ -2981,18 +2980,18 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 		}
 	}
 
+	/* If a previous drain has finished, reap its joinable pthread before
+	 * reusing the handle. The active-drain case is rejected above and never
+	 * reaches a blocking join here. */
+	if (output->end_data_capture_thread_joinable && !join_end_data_capture_thread(output))
+		return;
+
 	/* Keep data_active true until the encoder drain finishes so flush
 	 * packets are still delivered. New input is rejected via draining. */
 	os_atomic_set_bool(&output->draining, true);
 
 	if (flag_video(output))
 		log_frame_info(output);
-
-	/* If a previous drain has finished, reap its joinable pthread before
-	 * reusing the handle. The active-drain case is rejected above and never
-	 * reaches a blocking join here. */
-	if (output->end_data_capture_thread_joinable && !join_end_data_capture_thread(output))
-		return;
 
 	os_atomic_set_bool(&output->end_data_capture_thread_active, true);
 	ret = pthread_create(&output->end_data_capture_thread, NULL, end_data_capture_thread, output);
