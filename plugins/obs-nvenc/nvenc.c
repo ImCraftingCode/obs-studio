@@ -360,7 +360,7 @@ static NVENCSTATUS nvenc_encode_picture_retry(struct nvenc_data *enc, NV_ENC_PIC
 	NVENCSTATUS status;
 #ifdef _WIN32
 	if (enc->async_enabled && (params->encodePicFlags & NV_ENC_PIC_FLAG_EOS)) {
-		if (!enc->eos_event || !ResetEvent(enc->eos_event))
+		if (!enc->eos_event || !enc->eos_event_registered || !ResetEvent(enc->eos_event))
 			return NV_ENC_ERR_GENERIC;
 		params->completionEvent = enc->eos_event;
 	}
@@ -2376,10 +2376,11 @@ static void *nvenc_output_thread(void *data)
 
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
-		while (!enc->output_pending && !enc->output_stop)
+		while (!enc->output_pending && !enc->output_stop && !enc->output_failed)
 			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 
-		if (enc->output_stop) {
+		if (enc->output_stop || enc->output_failed) {
+			enc->output_processing = false;
 			pthread_mutex_unlock(&enc->output_mutex);
 			break;
 		}
@@ -2411,6 +2412,14 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 		}
+
+		pthread_mutex_lock(&enc->output_mutex);
+		const bool stopping = enc->output_stop || enc->output_failed;
+		if (stopping)
+			enc->output_processing = false;
+		pthread_mutex_unlock(&enc->output_mutex);
+		if (stopping)
+			break;
 #endif
 
 		/* Completion has been signalled (or synchronous mode is active). */
