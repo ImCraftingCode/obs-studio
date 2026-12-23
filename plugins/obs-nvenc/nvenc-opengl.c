@@ -209,7 +209,8 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	}
 
 	*texture_returned = true;
-	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, packet, received_packet);
+	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, 0, packet,
+					 received_packet);
 	*frame_submitted = queued;
 	if (!queued)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
