@@ -2050,12 +2050,6 @@ static void nvenc_destroy(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
-	/* Submission must stop before the completion worker and before resources are released. */
-	if (!nvenc_stop_submission_thread(enc)) {
-		error("Unable to join the NVENC submission worker; retaining encoder resources to avoid use-after-free.");
-		return;
-	}
-
 	/* Join the completion worker before releasing NVENC-owned resources. */
 	if (!nvenc_stop_output_thread(enc)) {
 		error("Unable to join the NVENC completion worker; retaining encoder resources to avoid use-after-free.");
