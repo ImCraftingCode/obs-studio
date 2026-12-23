@@ -99,20 +99,15 @@ static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint
 
 unmap:
 	if (!cuda_error_check(enc, cu->cuGraphicsUnmapResources(2, mapped_tex, surf->stream), __FUNCTION__,
-			      "cuGraphicsUnmapResources"))
+			      "cuGraphicsUnmapResources")) {
 		success = false;
-
-	if (!success) {
-		/* A failed copy must not let the caller recycle this staging surface
-		 * while earlier work from this request is still executing. */
-		if (!cuda_error_check(enc, cu->cuStreamSynchronize(surf->stream), __FUNCTION__,
-				      "cuStreamSynchronize(failed OpenGL copy)")) {
-			pthread_mutex_lock(&enc->output_mutex);
-			enc->output_failed = true;
-			pthread_cond_broadcast(&enc->output_cond);
-			pthread_mutex_unlock(&enc->output_mutex);
-			error("Unable to drain a failed CUDA/OpenGL input copy; stopping further submissions.");
-		}
+		/* Unmap failure leaves source ownership uncertain. Do not reuse this
+		 * CUDA/GL resource pair; teardown drains the stream off the graphics thread. */
+		pthread_mutex_lock(&enc->output_mutex);
+		enc->output_failed = true;
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
+		error("CUDA/OpenGL resource unmap failed; stopping further NVENC submissions.");
 	}
 
 	return success;
