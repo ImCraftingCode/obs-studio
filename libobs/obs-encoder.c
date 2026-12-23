@@ -863,11 +863,13 @@ static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	if (!encoder->context.data || !encoder->media)
 		return true;
 
-	/* A queued failure task owns shutdown until it has completed. Do not
-	 * allow a stop/restart cycle to advance the connection generation while
-	 * the task still holds only the encoder reference as its payload. */
-	if (os_atomic_load_long(&encoder->failure_stop_generation) != -1)
-		return true;
+	/* A queued failure task owns shutdown until it has completed. Reject
+	 * restart attempts instead of reporting success without installing a
+	 * callback; the caller can retry after the cleanup task finishes. */
+	if (os_atomic_load_long(&encoder->failure_stop_generation) != -1) {
+		obs_encoder_set_last_error(encoder, "The previous asynchronous encoder failure is still being shut down.");
+		return false;
+	}
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);
 

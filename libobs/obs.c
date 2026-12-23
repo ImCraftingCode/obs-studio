@@ -853,9 +853,9 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 	}
 
 	if (video->gpu_encoder_lifecycle_mutex_initialized) {
-			pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
-			video->gpu_encoder_lifecycle_mutex_initialized = false;
-		}
+		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
+		video->gpu_encoder_lifecycle_mutex_initialized = false;
+	}
 	if (video->gpu_encoder_mutex_initialized) {
 		pthread_mutex_destroy(&video->gpu_encoder_mutex);
 		video->gpu_encoder_mutex_initialized = false;
