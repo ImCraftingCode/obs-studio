@@ -1576,107 +1576,143 @@ static void nvenc_destroy(void *data);
 static bool nvenc_get_sequence_header(struct nvenc_data *enc);
 static bool get_encoded_packet(struct nvenc_data *enc);
 static void *nvenc_output_thread(void *data);
-static void *nvenc_submission_thread(void *data);
-static bool nvenc_stop_submission_thread(struct nvenc_data *enc);
-static bool nvenc_map_input_surface(struct nvenc_data *enc, size_t input_surface_index);
-static bool nvenc_unmap_input_surface(struct nvenc_data *enc, size_t input_surface_index);
-static bool nvenc_stop_output_thread(struct nvenc_data *enc);
-static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc);
-static bool nvenc_send_eos(struct nvenc_data *enc);
-static void *nvenc_iterative_measure_thread(void *data);
-static bool nvenc_iterative_queue_measurement(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
-					      struct nvenc_packet *output, uint32_t candidate_index,
-					      size_t recon_index, bool skipped_output);
-static bool nvenc_iterative_apply_completed_measurements(struct nvenc_data *enc);
-static bool nvenc_iterative_wait_for_measurements(struct nvenc_data *enc);
-static struct nvenc_iterative_frame *nvenc_iterative_find_frame(struct nvenc_data *enc, uint32_t frame_idx);
-static bool nvenc_iterative_submit_candidate(struct nvenc_data *enc, struct nvenc_iterative_frame *frame,
-					     bool *submitted);
-static bool nvenc_iterative_restore_frame(struct nvenc_data *enc, struct nvenc_iterative_frame *frame);
-
-static bool init_encoder(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder)
+static void *nvenc_submission_thread(void *data)
 {
-	UNUSED_PARAMETER(codec);
-	UNUSED_PARAMETER(encoder);
+	struct nvenc_data *enc = data;
 
-	const bool support_10bit = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
-	const bool support_444 = nv_has_cap(enc, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE);
+	for (;;) {
+		pthread_mutex_lock(&enc->output_mutex);
+		while (((!enc->submit_queue.num && !enc->submit_eos_requested) ||
+			(enc->submit_queue.num && enc->buffers_queued >= (int)enc->buf_count) ||
+			(!enc->submit_queue.num && enc->submit_eos_requested && enc->async_enabled &&
+			 enc->buffers_queued >= (int)enc->buf_count)) &&
+		       !enc->submit_stop && !enc->output_failed)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 
-	video_t *video = obs_encoder_video(enc->encoder);
-	const struct video_output_info *voi = video_output_get_info(video);
-	enum video_format pref_format = obs_encoder_get_preferred_video_format(enc->encoder);
-	if (pref_format == VIDEO_FORMAT_NONE)
-		pref_format = voi->format;
-
-	enc->in_format = get_preferred_format(pref_format);
-
-	/* AV1 Main is 4:2:0. Redirect I444 before init_encoder_av1 sets
-	 * chromaFormatIDC = 1. Non-AV1 formats are unchanged. */
-	enc->in_format = nvenc_av1_input_format(enc->codec, enc->in_format);
-	if (enc->in_format == VIDEO_FORMAT_I444 && !support_444) {
-		NV_FAIL(obs_module_text("444Unsupported"));
-		return false;
-	}
-
-	if (is_10_bit(enc) && !support_10bit) {
-		NV_FAIL(obs_module_text("10bitUnsupported"));
-		return false;
-	}
-
-	switch (voi->format) {
-	case VIDEO_FORMAT_I010:
-	case VIDEO_FORMAT_P010:
-		break;
-	default:
-		switch (voi->colorspace) {
-		case VIDEO_CS_2100_PQ:
-		case VIDEO_CS_2100_HLG:
-			NV_FAIL(obs_module_text("8bitUnsupportedHdr"));
-			return false;
-		default:
+		if (enc->output_failed || enc->submit_stop) {
+			pthread_mutex_unlock(&enc->output_mutex);
 			break;
+		}
+
+		const bool send_eos = !enc->submit_queue.num && enc->submit_eos_requested;
+		const size_t output_index = enc->next_bitstream;
+		enc->submit_processing = true;
+
+		if (send_eos && !enc->encode_started) {
+			enc->eos_sent = true;
+			enc->submit_eos_requested = false;
+			enc->submit_processing = false;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			continue;
+		}
+
+		struct nvenc_input_request request = {0};
+		if (!send_eos)
+			request = enc->submit_queue.array[0];
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		if (send_eos) {
+			NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
+			params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+#ifdef _WIN32
+			if (enc->async_enabled) {
+				if (output_index >= enc->bitstreams.num ||
+				    !enc->bitstreams.array[output_index].completion_event) {
+					pthread_mutex_lock(&enc->output_mutex);
+					enc->submit_processing = false;
+					enc->output_failed = true;
+					pthread_cond_broadcast(&enc->output_cond);
+					pthread_mutex_unlock(&enc->output_mutex);
+					error("NVENC asynchronous EOS has no free registered completion event.");
+					break;
+				}
+				params.completionEvent = enc->bitstreams.array[output_index].completion_event;
+			}
+#endif
+			const NVENCSTATUS status = nvenc_encode_picture_once(enc, &params);
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->submit_processing = false;
+			if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+				enc->eos_sent = true;
+				enc->submit_eos_requested = false;
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
+				nvenc_mark_sync_outputs_ready(enc);
+				continue;
+			}
+
+			if (status != NV_ENC_ERR_ENCODER_BUSY) {
+				enc->output_failed = true;
+				pthread_cond_broadcast(&enc->output_cond);
+				pthread_mutex_unlock(&enc->output_mutex);
+				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+				break;
+			}
+
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			/* EOS retries are isolated to this worker, never the UI or OBS GPU thread. */
+			os_sleep_ms(1);
+			continue;
+		}
+
+		bool success = nvenc_map_input_surface(enc, request.input_surface_index);
+		bool submitted = false;
+		struct encoder_packet request_packet = {0};
+		request_packet.timebase_num = request.timebase_num;
+		request_packet.timebase_den = request.timebase_den;
+		bool received_packet = false;
+
+		if (success) {
+			void *mapped = NULL;
+#ifdef _WIN32
+			if (!enc->non_texture)
+				mapped = enc->textures.array[request.input_surface_index].mapped_res;
+			else
+#endif
+				mapped = enc->surfaces.array[request.input_surface_index].mapped_res;
+
+			success = nvenc_encode_base(enc, &enc->bitstreams.array[output_index], mapped, request.pts,
+						    NULL, request.input_surface_index, &request_packet,
+						    &received_packet, &submitted, false);
+		}
+
+		if (!success) {
+			nvenc_unmap_input_surface(enc, request.input_surface_index);
+			nvenc_release_input_slot(enc, request.input_surface_index);
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->submit_processing = false;
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			break;
+		}
+
+		pthread_mutex_lock(&enc->output_mutex);
+		if (submitted) {
+			da_erase(enc->submit_queue, 0);
+			enc->submit_processing = false;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			continue;
+		}
+
+		const int queued_before = enc->buffers_queued;
+		enc->submit_processing = false;
+		if (queued_before > 0) {
+			while (enc->buffers_queued >= queued_before && !enc->output_failed &&
+			       !enc->submit_stop)
+				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+			pthread_mutex_unlock(&enc->output_mutex);
+		} else {
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			os_sleep_ms(1);
 		}
 	}
 
-#ifdef NVENC_13_0_OR_LATER
-	const bool pq = voi->colorspace == VIDEO_CS_2100_PQ;
-	const bool hlg = voi->colorspace == VIDEO_CS_2100_HLG;
-	if (pq || hlg) {
-		if (!enc->cll)
-			enc->cll = bzalloc(sizeof(CONTENT_LIGHT_LEVEL));
-		if (!enc->mdi)
-			enc->mdi = bzalloc(sizeof(MASTERING_DISPLAY_INFO));
-		if (!enc->cll || !enc->mdi)
-			return false;
-		const uint16_t hdr_nominal_peak_level = pq ? (uint16_t)obs_get_video_hdr_nominal_peak_level()
-							   : (hlg ? 1000 : 0);
-		/* Currently these are hardcoded across all encoders. */
-		enc->mdi->r.x = 13250;
-		enc->mdi->r.y = 34500;
-		enc->mdi->g.x = 7500;
-		enc->mdi->g.y = 3000;
-		enc->mdi->b.x = 34000;
-		enc->mdi->b.y = 16000;
-		enc->mdi->whitePoint.x = 15635;
-		enc->mdi->whitePoint.y = 16450;
-		enc->mdi->maxLuma = hdr_nominal_peak_level * 10000;
-		enc->mdi->minLuma = 0;
-
-		enc->cll->maxContentLightLevel = hdr_nominal_peak_level;
-		enc->cll->maxPicAverageLightLevel = hdr_nominal_peak_level;
-	}
-#endif
-
-	switch (enc->codec) {
-	case CODEC_HEVC:
-		return init_encoder_hevc(enc, settings);
-	case CODEC_H264:
-		return init_encoder_h264(enc, settings);
-	case CODEC_AV1:
-		return init_encoder_av1(enc, settings);
-	}
-
-	return false;
+	return NULL;
 }
 
 static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec, obs_data_t *settings,
@@ -2805,50 +2841,32 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 	if (!enc || enc->iterative_enabled)
 		return true;
 
-	/* Submission is decoupled from the OBS GPU callback. Do not send EOS
-	 * until every accepted callback request has either been submitted or
-	 * failed explicitly. */
+	/*
+	 * EOS is submitted by the same worker that owns normal NVENC submissions.
+	 * This keeps driver-busy retries, completion-event selection and EOS
+	 * ordering away from the OBS GPU and caller/UI threads.
+	 */
 	pthread_mutex_lock(&enc->output_mutex);
 	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
-	const bool submission_failed = enc->output_failed;
-	pthread_mutex_unlock(&enc->output_mutex);
-	if (submission_failed)
+
+	if (enc->output_failed) {
+		pthread_mutex_unlock(&enc->output_mutex);
 		return false;
-	if (enc->eos_sent || !enc->encode_started)
+	}
+	if (enc->eos_sent || !enc->encode_started) {
+		pthread_mutex_unlock(&enc->output_mutex);
 		return true;
-
-	/*
-	 * EOS has no output bitstream of its own. Ensure the next ring event is
-	 * not still associated with an outstanding picture, then attach it as in
-	 * NVIDIA's SDK EndEncode sample. Completion is established by draining
-	 * the events for all submitted pictures, not by waiting on an EOS event.
-	 */
-	if (!nvenc_wait_for_output_slot(enc))
-		return false;
-
-	NV_ENC_PIC_PARAMS params = {NV_ENC_PIC_PARAMS_VER};
-	params.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-#ifdef _WIN32
-	if (enc->async_enabled) {
-		const size_t index = enc->next_bitstream;
-		if (index >= enc->bitstreams.num || !enc->bitstreams.array[index].completion_event) {
-			error("NVENC asynchronous EOS has no free registered completion event.");
-			return false;
-		}
-		params.completionEvent = enc->bitstreams.array[index].completion_event;
-	}
-#endif
-
-	NVENCSTATUS status = nvenc_encode_picture_retry(enc, &params);
-	if (status != NV_ENC_SUCCESS && status != NV_ENC_ERR_NEED_MORE_INPUT) {
-		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
-		return false;
 	}
 
-	enc->eos_sent = true;
-	nvenc_mark_sync_outputs_ready(enc);
-	return true;
+	enc->submit_eos_requested = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	while (!enc->eos_sent && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+
+	const bool success = enc->eos_sent && !enc->output_failed;
+	pthread_mutex_unlock(&enc->output_mutex);
+	return success;
 }
 
 static void nvenc_release_current_packet(struct nvenc_data *enc)

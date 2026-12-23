@@ -145,6 +145,7 @@ struct nvenc_data {
 	bool submit_thread_started;
 	bool submit_stop;
 	bool submit_processing;
+	bool submit_eos_requested;
 	pthread_t submit_thread;
 	DARRAY(struct nvenc_input_request) submit_queue;
 	size_t next_bitstream;
