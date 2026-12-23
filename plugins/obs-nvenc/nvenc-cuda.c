@@ -751,56 +751,25 @@ bool cuda_wait_for_staging(struct nvenc_data *enc, size_t staging_index)
 bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
 {
 	struct nvenc_data *enc = data;
-	struct nv_cuda_surface *surf = NULL;
 	size_t input_surface_index = SIZE_MAX;
+	size_t staging_surface_index = SIZE_MAX;
 
-	if (enc->iterative_enabled) {
-		if (!enc->surfaces.num)
-			return false;
-
-		for (size_t offset = 0; offset < enc->surfaces.num; offset++) {
-			const size_t index = (enc->iterative_next_surface + offset) % enc->surfaces.num;
-			if (enc->surfaces.array[index].iterative_busy)
-				continue;
-
-			surf = &enc->surfaces.array[index];
-			surf->iterative_busy = true;
-			enc->iterative_next_surface = (index + 1) % enc->surfaces.num;
-			break;
-		}
-		if (!surf) {
-			error("No free CUDA input surface is available for iterative encoding.");
-			return false;
-		}
-	} else {
-		if (!nvenc_acquire_input_slot(enc, &input_surface_index))
-			return true;
-		surf = &enc->surfaces.array[input_surface_index];
+	/* This callback runs on the video-IO producer. It may copy the transient
+	 * source frame into a bounded pinned slot, but it must not perform CUDA
+	 * transfers, map NVENC resources, or wait for GPU progress. */
+	if (!nvenc_acquire_input_slot(enc, &input_surface_index))
+		return true;
+	if (!nvenc_acquire_staging_slot(enc, &staging_surface_index)) {
+		nvenc_release_input_slot(enc, input_surface_index);
+		return true;
 	}
 
-	if (!copy_frame(enc, frame, surf)) {
-		if (enc->iterative_enabled)
-			surf->iterative_busy = false;
-		else
-			nvenc_release_input_slot(enc, input_surface_index);
+	if (!cuda_stage_frame(enc, frame, staging_surface_index)) {
+		nvenc_release_staging_slot(enc, staging_surface_index);
+		nvenc_release_input_slot(enc, input_surface_index);
 		return false;
 	}
 
-	if (enc->iterative_enabled) {
-		NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
-		map.registeredResource = surf->res;
-		map.mappedBufferFmt = enc->surface_format;
-		if (NV_FAILED(nv.nvEncMapInputResource(enc->session, &map))) {
-			surf->iterative_busy = false;
-			return false;
-		}
-		surf->mapped_res = map.mappedResource;
-
-		const bool success = nvenc_encode_iterative(enc, frame, surf, packet, received_packet);
-		if (!surf->mapped_res)
-			surf->iterative_busy = false;
-		return success;
-	}
-
-	return nvenc_queue_input(enc, input_surface_index, frame->pts, packet, received_packet);
+	return nvenc_queue_input_staged(enc, input_surface_index, staging_surface_index, frame->pts, packet,
+					received_packet);
 }
