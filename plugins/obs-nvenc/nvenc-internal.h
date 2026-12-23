@@ -131,6 +131,7 @@ struct nvenc_input_request {
 	int32_t timebase_num;
 	int32_t timebase_den;
 	uint64_t queued_ns;
+	uint64_t worker_start_ns;
 };
 
 struct nvenc_staging_surface {
@@ -147,6 +148,23 @@ struct nvenc_staging_surface {
 };
 
 struct nvenc_pipeline_stats {
+	uint64_t submit_queue_depth_peak;
+	uint64_t buffers_queued_peak;
+	uint64_t queue_dispatch_ns_total;
+	uint64_t queue_dispatch_ns_max;
+	uint64_t queue_dispatch_samples;
+	uint64_t submit_capacity_wait_ns_total;
+	uint64_t submit_capacity_wait_ns_max;
+	uint64_t submit_capacity_wait_samples;
+	uint64_t worker_to_submit_ns_total;
+	uint64_t worker_to_submit_ns_max;
+	uint64_t worker_to_submit_samples;
+	uint64_t surface_wait_call_ns_total;
+	uint64_t surface_wait_call_ns_max;
+	uint64_t surface_wait_call_samples;
+	uint64_t input_map_call_ns_total;
+	uint64_t input_map_call_ns_max;
+	uint64_t input_map_call_samples;
 	uint64_t d3d11_copy_call_ns_total;
 	uint64_t d3d11_copy_call_ns_max;
 	uint64_t d3d11_copy_call_samples;
