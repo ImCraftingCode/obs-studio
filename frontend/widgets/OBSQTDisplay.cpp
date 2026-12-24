@@ -120,6 +120,12 @@ void OBSQTDisplay::UpdateDisplayBackgroundColor()
 	obs_display_set_background_color(display, backgroundColor);
 }
 
+void OBSQTDisplay::SetDisplayFrameRate(uint32_t frameRate)
+{
+	displayFrameRate = frameRate;
+	obs_display_set_frame_rate(display, displayFrameRate);
+}
+
 void OBSQTDisplay::CreateDisplay()
 {
 	if (display) {
@@ -147,6 +153,8 @@ void OBSQTDisplay::CreateDisplay()
 	}
 
 	display = obs_display_create(&info, backgroundColor);
+	if (display)
+		obs_display_set_frame_rate(display, displayFrameRate);
 
 	emit DisplayCreated(this);
 }

@@ -26,6 +26,8 @@ bool tryEdgeSnapForOffset(float moveAxis, float checkAxis, float clampDistance, 
 
 OBSBasicPreview::OBSBasicPreview(QWidget *parent, Qt::WindowFlags flags) : OBSQTDisplay(parent, flags)
 {
+	/* The preview is an independent latest-frame display, not a recording output. */
+	SetDisplayFrameRate(60);
 	ResetScrollingOffset();
 	setMouseTracking(true);
 }

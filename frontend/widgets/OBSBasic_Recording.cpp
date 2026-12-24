@@ -168,7 +168,7 @@ void OBSBasic::StopRecording()
 
 void OBSBasic::RecordingStart()
 {
-	obs_display_set_frame_rate(ui->preview->GetDisplay(), 30);
+	ui->preview->SetDisplayFrameRate(30);
 	ui->statusbar->RecordingStarted(outputHandler->fileOutput);
 	emit RecordingStarted(isRecordingPausable);
 
@@ -190,7 +190,7 @@ void OBSBasic::RecordingStart()
 
 void OBSBasic::RecordingStop(int code, QString last_error)
 {
-	obs_display_set_frame_rate(ui->preview->GetDisplay(), 60);
+	ui->preview->SetDisplayFrameRate(60);
 	ui->statusbar->RecordingStopped();
 	emit RecordingStopped();
 
