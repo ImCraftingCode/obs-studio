@@ -2105,8 +2105,9 @@ static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_
 	stats->nvenc_capacity = enc->buf_count;
 	stats->completion_pending = enc->output_pending;
 	stats->completion_processing = enc->output_processing;
-	stats->worker_active = enc->submit_thread_started && !enc->submit_stop && !enc->output_failed;
-	stats->output_failed = enc->output_failed;
+	stats->worker_active = enc->submit_thread_started && !enc->submit_stop && !enc->output_failed &&
+			      !enc->retention_failed;
+	stats->output_failed = enc->output_failed || enc->retention_failed;
 	stats->async_completion_enabled = enc->async_enabled;
 	stats->iterative = enc->iterative_enabled;
 
@@ -2168,6 +2169,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	size_t queued_requests;
 	uint32_t output_pending;
 	bool output_failed;
+	bool retention_failed;
 	bool async_enabled;
 
 	pthread_mutex_lock(&enc->output_mutex);
@@ -2176,6 +2178,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	queued_requests = enc->submit_queue.num;
 	output_pending = enc->output_pending;
 	output_failed = enc->output_failed;
+	retention_failed = enc->retention_failed;
 	async_enabled = enc->async_enabled;
 	pthread_mutex_unlock(&enc->output_mutex);
 
@@ -2187,7 +2190,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
-	     "output_failed=%s submit_queue_peak=%llu buffers_queued_peak=%llu "
+	     "output_failed=%s retention_failed=%s submit_queue_peak=%llu buffers_queued_peak=%llu "
 	     "timing_us(avg/max): queue_dispatch=%llu/%llu(%llu) capacity_wait=%llu/%llu(%llu) "
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
@@ -2223,6 +2226,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.packets_delivered,
 	     (unsigned long long)stats.bytes_delivered,
 	     buffers_queued, queued_requests, output_pending, output_failed ? "true" : "false",
+	     retention_failed ? "true" : "false",
 	     (unsigned long long)stats.submit_queue_depth_peak,
 	     (unsigned long long)stats.buffers_queued_peak,
 	     (unsigned long long)nvenc_timing_average_us(stats.queue_dispatch_ns_total, stats.queue_dispatch_samples),
@@ -2934,7 +2938,8 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	enc->pipeline_stats.input_callbacks++;
 
 	for (;;) {
-		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->retention_failed ||
+		    enc->iterative_flushing) {
 			if (wait_started) {
 				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
 				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
@@ -3014,6 +3019,8 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	const uint64_t completion_timeouts = enc->pipeline_stats.completion_timeouts;
 	const uint64_t completion_errors = enc->pipeline_stats.completion_errors;
 	const uint64_t submission_errors = enc->pipeline_stats.submission_errors;
+	enc->retention_failed = true;
+	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	error("NVENC input retention wait failed: deadline_ms=%u elapsed_ms=%llu wait_error=%d "
