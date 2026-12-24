@@ -2182,7 +2182,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	async_enabled = enc->async_enabled;
 	pthread_mutex_unlock(&enc->output_mutex);
 
-	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu retention_waits=%llu retention_wait_timeouts=%llu "
+	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu retention_waits=%llu "
+	     "retention_wait_timeouts=%llu retention_drain_timeouts=%llu "
 	     "input_slots_unavailable=%llu deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu "
 	     "keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
 	     "requests_queued=%llu submission_requests_started=%llu encode_picture_attempts=%llu "
@@ -2201,6 +2202,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.texture_callback_failures,
 	     (unsigned long long)stats.retention_wait_samples,
 	     (unsigned long long)stats.retention_wait_timeouts,
+	     (unsigned long long)stats.retention_drain_timeouts,
 	     (unsigned long long)stats.input_slots_unavailable,
 	     (unsigned long long)stats.deferred_frames_queued,
 	     (unsigned long long)stats.deferred_frames_promoted,
@@ -3054,7 +3056,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 		enc->retention_drain_started_ns = os_gettime_ns();
 		enc->pipeline_stats.retention_wait_timeouts++;
 		*retention_failed = true;
-	} else {
+	} else if (wait_error == ETIMEDOUT) {
 		enc->pipeline_stats.retention_drain_timeouts++;
 	}
 	pthread_cond_broadcast(&enc->output_cond);
