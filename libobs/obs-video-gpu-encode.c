@@ -744,6 +744,10 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
 		video->gpu_encoder_completed_sequence =
 			frame->sequence + (uint64_t)(frame->count > 0 ? frame->count - 1 : 0);
+		video->gpu_encoder_active_sequence = 0;
+		if (video->gpu_encoder_dispatching)
+			video->gpu_encoder_dispatching--;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
@@ -826,14 +830,27 @@ static void *gpu_encode_thread(void *data)
 			video->gpu_encoder_active_sequence = frame.sequence;
 			video->gpu_encoder_dispatching++;
 			da_resize(lanes, video->gpu_encoder_lanes.num);
-			if (lanes.num)
+			if (lanes.num) {
 				memcpy(lanes.array, video->gpu_encoder_lanes.array,
 				       lanes.num * sizeof(struct obs_gpu_encoder_lane *));
+				for (size_t i = 0; i < lanes.num; i++) {
+					pthread_mutex_lock(&lanes.array[i]->mutex);
+					lanes.array[i]->dispatch_references++;
+					pthread_mutex_unlock(&lanes.array[i]->mutex);
+				}
+			}
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 			profile_start(profile_name);
 			os_event_reset(video->gpu_encode_inactive);
 			dispatch_source_frame(video, &frame, lanes);
+			for (size_t i = 0; i < lanes.num; i++) {
+				pthread_mutex_lock(&lanes.array[i]->mutex);
+				if (lanes.array[i]->dispatch_references)
+					lanes.array[i]->dispatch_references--;
+				pthread_cond_broadcast(&lanes.array[i]->cond);
+				pthread_mutex_unlock(&lanes.array[i]->mutex);
+			}
 			profile_end(profile_name);
 			profile_reenable_thread();
 			os_event_signal(video->gpu_encode_inactive);
