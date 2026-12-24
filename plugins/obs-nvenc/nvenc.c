@@ -2995,7 +2995,8 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
 		enc->pipeline_stats.retention_wait_ns_max = wait_ns;
 	enc->pipeline_stats.retention_wait_samples++;
-	enc->pipeline_stats.retention_wait_timeouts++;
+	if (wait_error == ETIMEDOUT)
+		enc->pipeline_stats.retention_wait_timeouts++;
 
 	size_t busy_input_slots = 0;
 	for (size_t i = 0; i < enc->input_surface_count && i < enc->textures.num; i++)
@@ -3015,20 +3016,24 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	const uint64_t submission_errors = enc->pipeline_stats.submission_errors;
 	pthread_mutex_unlock(&enc->output_mutex);
 
-	error("NVENC input retention remained full for %u ms: input_slots=%zu/%u deferred_slots=%zu/%zu "
-	      "queued_requests=%zu buffers_queued=%d output_pending=%u output_processing=%s "
-	      "submit_processing=%s output_failed=%s completion_timeouts=%llu completion_errors=%llu "
-	      "submission_errors=%llu wait_error=%d.",
-	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, busy_input_slots, enc->input_surface_count,
-	      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
-	      output_processing ? "true" : "false", submit_processing ? "true" : "false",
-	      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
-	      (unsigned long long)completion_errors, (unsigned long long)submission_errors,
-	      wait_error);
+	error("NVENC input retention wait failed: deadline_ms=%u elapsed_ms=%llu wait_error=%d "
+	      "input_slots=%zu/%u deferred_slots=%zu/%zu queued_requests=%zu buffers_queued=%d "
+	      "output_pending=%u output_processing=%s submit_processing=%s output_failed=%s "
+	      "completion_timeouts=%llu completion_errors=%llu submission_errors=%llu.",
+	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, (unsigned long long)(wait_ns / 1000000ULL), wait_error,
+	      busy_input_slots, enc->input_surface_count, busy_deferred_slots, enc->pending_textures.num,
+	      queued_requests, buffers_queued, output_pending, output_processing ? "true" : "false",
+	      submit_processing ? "true" : "false", output_failed ? "true" : "false",
+	      (unsigned long long)completion_timeouts, (unsigned long long)completion_errors,
+	      (unsigned long long)submission_errors);
 
-	obs_encoder_set_last_error(
-		enc->encoder,
-		"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording was stopped; see the NVENC retention diagnostic in the log.");
+	if (wait_error == ETIMEDOUT) {
+		obs_encoder_set_last_error(
+			enc->encoder,
+			"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording was stopped; see the NVENC retention diagnostic in the log.");
+	} else {
+		obs_encoder_set_last_error(enc->encoder, "NVENC input-retention wait failed; see the NVENC diagnostic in the log.");
+	}
 	*retention_failed = true;
 	return false;
 }
