@@ -430,11 +430,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	}
 
 	/*
-	 * This callback runs on the dedicated GPU-encode worker. Waiting for the
-	 * producer's keyed-mutex release here cannot stall OBS composition or UI.
-	 * A zero-timeout poll would discard a frame which is still being handed off.
+	 * The fan-out dispatcher publishes a lane frame only after its ReleaseSync
+	 * succeeds. The ownership boundary is therefore already established before
+	 * this callback is queued; poll rather than letting one encoder worker wait
+	 * indefinitely on a broken keyed-mutex handoff.
 	 */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
+	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
