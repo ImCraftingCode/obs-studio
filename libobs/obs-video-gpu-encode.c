@@ -29,10 +29,27 @@ typedef HRESULT(WINAPI *obs_d3d11_create_device_t)(IDXGIAdapter *, D3D_DRIVER_TY
 void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 
 static THREAD_LOCAL bool is_gpu_encoder_lane_worker = false;
+static THREAD_LOCAL struct obs_gpu_encoder_lane *current_gpu_encoder_lane = NULL;
 
 bool obs_is_gpu_encoder_lane_thread(void)
 {
 	return is_gpu_encoder_lane_worker;
+}
+
+void obs_gpu_encoder_lane_mark_failure(void)
+{
+	struct obs_gpu_encoder_lane *lane = current_gpu_encoder_lane;
+	if (!lane)
+		return;
+
+	pthread_mutex_lock(&lane->mutex);
+	lane->overflowed = true;
+	lane->stop_pending = true;
+	if (!lane->failure_reason)
+		lane->failure_reason = "The encoder reported a fatal error from its isolated GPU lane.";
+	lane->failure_reported = true;
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
 }
 
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
@@ -281,6 +298,7 @@ static void *gpu_encoder_lane_thread(void *data)
 {
 	is_gpu_encoder_lane_worker = true;
 	struct obs_gpu_encoder_lane *lane = data;
+	current_gpu_encoder_lane = lane;
 	obs_encoder_t *encoder = lane->encoder;
 	const char *profile_name = profile_store_name(obs_get_profiler_name_store(), "gpu_encode_lane(%s)",
 						      encoder->context.name);
@@ -442,6 +460,7 @@ static void *gpu_encoder_lane_thread(void *data)
 	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
 	pthread_mutex_unlock(&lane->mutex);
+	current_gpu_encoder_lane = NULL;
 	is_gpu_encoder_lane_worker = false;
 	return NULL;
 }
