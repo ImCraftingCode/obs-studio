@@ -473,7 +473,7 @@ bool cuda_wait_for_surface(struct nvenc_data *enc, size_t input_surface_index);
 #ifdef _WIN32
 /** D3D11 **/
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings);
-void d3d11_free(struct nvenc_data *enc);
+bool d3d11_free(struct nvenc_data *enc);
 bool d3d11_release_input_textures(struct nvenc_data *enc);
 
 bool d3d11_init_textures(struct nvenc_data *enc);

@@ -2517,7 +2517,14 @@ static void nvenc_destroy(void *data)
 	}
 
 #ifdef _WIN32
-	d3d11_free(enc);
+	if (!d3d11_free(enc)) {
+		error("D3D11 shared input texture registrations or references could not be released; retaining encoder resources.");
+		return;
+	}
+	if (enc->texture_cleanup_failed) {
+		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+		enc->texture_cleanup_failed = false;
+	}
 #endif
 	if (!cuda_ctx_free(enc)) {
 		error("CUDA context or pinned input registrations could not be released; retaining encoder resources.");
@@ -5977,7 +5984,10 @@ static bool nvenc_stop_texture_encode(void *data)
 	if (!enc)
 		return false;
 #ifdef _WIN32
-	return d3d11_release_input_textures(enc);
+	if (d3d11_release_input_textures(enc))
+		return true;
+	enc->texture_cleanup_failed = true;
+	return false;
 #else
 	if (enc->non_texture)
 		return true;

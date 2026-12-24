@@ -191,9 +191,11 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 	return true;
 }
 
-void d3d11_free(struct nvenc_data *enc)
+bool d3d11_free(struct nvenc_data *enc)
 {
-	d3d11_release_input_textures(enc);
+	if (!enc || !d3d11_release_input_textures(enc))
+		return false;
+
 	if (enc->context) {
 		enc->context->lpVtbl->Release(enc->context);
 		enc->context = NULL;
@@ -202,6 +204,7 @@ void d3d11_free(struct nvenc_data *enc)
 		enc->device->lpVtbl->Release(enc->device);
 		enc->device = NULL;
 	}
+	return true;
 }
 
 /* ------------------------------------------------------------------------- */
