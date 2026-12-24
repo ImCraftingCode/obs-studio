@@ -469,6 +469,14 @@ struct obs_encoder_info {
 				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
 				bool *texture_returned, bool *frame_submitted);
 
+	/**
+	 * The encoder consumes only encoder_texture.handle and does not require
+	 * encoder_texture.tex[] wrappers. This permits the core to create and
+	 * retain native shared D3D11 lane textures without allocating GS wrappers
+	 * on the output-start thread. Appended for encoder-info ABI compatibility.
+	 */
+	bool texture_handle_only;
+
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
