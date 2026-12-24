@@ -43,7 +43,7 @@ static void *gpu_encode_thread(void *data)
 
 		/* The warm-up is a queue-consumer delay, not a frame discard. During
 		 * shutdown every already-accepted descriptor is drained immediately. */
-		if (wait_frames && !stopping) {
+		if (wait_frames && !stopping && !os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
 			wait_frames--;
 			continue;
 		}

@@ -538,13 +538,14 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		tf.tex_uv = tex_uv;
 	}
 
-	/* Stop may begin while the render thread is preparing the copy. The
-	 * lifecycle owner takes this mutex before snapshotting the drain sequence. */
-	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0) {
-		deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
-		return false;
-	}
-
+	/*
+	 * Once this function passes its active check, the frame is part of the
+	 * current render-thread critical section. stop_gpu_encode() first drops
+	 * the active count, then waits for gpu_encoder_mutex before snapshotting
+	 * the drain sequence, so this in-progress frame is accepted and drained.
+	 * Do not return tf here: the non-copy path may already have swapped the
+	 * encoder surface with convert_textures_encode.
+	 */
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
 #ifdef _WIN32

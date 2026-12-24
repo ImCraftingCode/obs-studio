@@ -3379,6 +3379,13 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		da_erase_item(video->gpu_encoders, &encoder);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	} else if (registered) {
+		/*
+		 * The GPU worker intentionally consumes one startup semaphore wake
+		 * without dequeuing a frame. Post once to release that final buffered
+		 * descriptor so this encoder's stop boundary can complete even when
+		 * no subsequent video frame arrives.
+		 */
+		os_sem_post(video->gpu_encode_semaphore);
 		wait_gpu_encode_sequence(video, drain_sequence);
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		da_erase_item(video->gpu_encoders, &encoder);
