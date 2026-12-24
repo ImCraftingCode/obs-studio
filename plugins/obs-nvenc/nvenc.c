@@ -2997,6 +2997,11 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			return true;
 		}
 
+		if (enc->retention_failed && enc->retention_drain_timed_out) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			return false;
+		}
+
 		if (!wait_started) {
 			wait_started = true;
 			enc->pipeline_stats.input_slots_unavailable++;
@@ -3057,6 +3062,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 		*retention_failed = true;
 	} else if (wait_error == ETIMEDOUT) {
 		enc->pipeline_stats.retention_drain_timeouts++;
+		enc->retention_drain_timed_out = true;
 	}
 	pthread_cond_broadcast(&enc->output_cond);
 
