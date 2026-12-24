@@ -608,6 +608,10 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 	return lane;
 
 fail_budget:
+#ifdef _WIN32
+	if (lane->native_pool)
+		goto fail;
+#endif
 	while (lane->available.size >= sizeof(struct obs_tex_frame)) {
 		struct obs_tex_frame frame = {0};
 		deque_pop_front(&lane->available, &frame, sizeof(frame));
