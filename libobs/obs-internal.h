@@ -378,6 +378,7 @@ struct obs_gpu_encoder_lane {
 	uint64_t callback_failures;
 	size_t dispatch_references;
 	uint32_t surface_capacity;
+	uint32_t surface_dispatching;
 	uint32_t queue_peak;
 };
 
