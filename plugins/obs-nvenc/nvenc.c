@@ -2105,9 +2105,8 @@ static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_
 	stats->nvenc_capacity = enc->buf_count;
 	stats->completion_pending = enc->output_pending;
 	stats->completion_processing = enc->output_processing;
-	stats->worker_active = enc->submit_thread_started && !enc->submit_stop && !enc->output_failed &&
-			      !enc->retention_failed;
-	stats->output_failed = enc->output_failed || enc->retention_failed;
+	stats->worker_active = enc->submit_thread_started && !enc->submit_stop && !enc->output_failed;
+	stats->output_failed = enc->output_failed;
 	stats->async_completion_enabled = enc->async_enabled;
 	stats->iterative = enc->iterative_enabled;
 
