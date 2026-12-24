@@ -995,6 +995,7 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		video->gpu_encoder_completed_sequence =
 			frame->sequence + (uint64_t)(frame->count > 0 ? frame->count - 1 : 0);
 		video->gpu_encoder_active_sequence = 0;
+		video->gpu_encoder_active_since_ns = 0;
 		if (video->gpu_encoder_dispatching)
 			video->gpu_encoder_dispatching--;
 		pthread_cond_broadcast(&video->gpu_encoder_cond);
@@ -1016,6 +1017,7 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		video->gpu_encoder_completed_sequence = frame->sequence;
 	}
 	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_active_since_ns = 0;
 	if (video->gpu_encoder_dispatching)
 		video->gpu_encoder_dispatching--;
 	pthread_cond_broadcast(&video->gpu_encoder_cond);
@@ -1126,6 +1128,7 @@ static void *gpu_encode_thread(void *data)
 
 			deque_pop_front(&video->gpu_encoder_queue, &frame, sizeof(frame));
 			video->gpu_encoder_active_sequence = frame.sequence;
+			video->gpu_encoder_active_since_ns = os_gettime_ns();
 			video->gpu_encoder_dispatching++;
 			da_resize(lanes, video->gpu_encoder_lanes.num);
 			if (lanes.num) {
@@ -1175,6 +1178,7 @@ exit:
 	da_free(lanes);
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_active_since_ns = 0;
 	video->gpu_encode_thread_exited = true;
 	pthread_cond_broadcast(&video->gpu_encoder_cond);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
@@ -1223,6 +1227,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_next_sequence = 0;
 	video->gpu_encoder_completed_sequence = 0;
 	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_active_since_ns = 0;
 	video->gpu_encoder_producers = 0;
 	video->gpu_encoder_dispatching = 0;
 	video->gpu_encoder_fanout_time_ns_total = 0;
