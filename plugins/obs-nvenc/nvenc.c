@@ -2700,8 +2700,6 @@ bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface
 	}
 }
 
-#endif
-
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index)
 {
 	if (!enc || input_surface_index >= enc->input_surface_count)
@@ -2807,6 +2805,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
 	const bool has_staging_surface = staging_surface_index != SIZE_MAX;
 	if (!enc || !packet || !received_packet || (has_input_surface && has_pending_texture) ||
+	    (has_pending_texture && has_staging_surface) ||
 	    (!has_input_surface && !has_pending_texture && !has_staging_surface) ||
 	    (has_input_surface && input_surface_index >= enc->input_surface_count) ||
 	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num)
@@ -3202,7 +3201,6 @@ static void *nvenc_submission_thread(void *data)
 				}
 			}
 		}
-		bool staging_ready = false;
 		if (success && request.staging_surface_index != SIZE_MAX) {
 			success = cuda_copy_staged_frame(enc, request.input_surface_index,
 						 request.staging_surface_index);
