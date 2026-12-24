@@ -78,7 +78,7 @@ struct video_output {
 
 	pthread_t thread;
 	pthread_mutex_t data_mutex;
-	bool stop;
+	volatile bool stop;
 
 	os_sem_t *update_semaphore;
 	uint64_t frame_time;
@@ -252,11 +252,11 @@ static void *video_thread(void *param)
 		profile_store_name(obs_get_profiler_name_store(), "video_thread(%s)", video->info.name);
 
 	while (os_sem_wait(video->update_semaphore) == 0) {
-		if (video->stop)
+		if (os_atomic_load_bool(&video->stop))
 			break;
 
 		profile_start(video_thread_name);
-		while (!video->stop && !video_output_cur_frame(video)) {
+		while (!os_atomic_load_bool(&video->stop) && !video_output_cur_frame(video)) {
 			os_atomic_inc_long(&video->total_frames);
 		}
 
@@ -569,7 +569,8 @@ bool video_output_disconnect3(video_t *video, void (*callback)(void *param, stru
 
 	size_t idx = video_get_input_idx(video, callback, param);
 	const bool found = idx != DARRAY_INVALID;
-	if (found && drain_accepted_frames && !video->stop && !pthread_equal(pthread_self(), video->thread)) {
+	if (found && drain_accepted_frames && !os_atomic_load_bool(&video->stop) &&
+	    !pthread_equal(pthread_self(), video->thread)) {
 		pthread_mutex_lock(&video->data_mutex);
 		const bool queue_empty = video->available_frames == video->info.cache_size;
 		const uint64_t drain_sequence = video->next_sequence;
@@ -580,7 +581,7 @@ bool video_output_disconnect3(video_t *video, void (*callback)(void *param, stru
 			input->disconnect_pending = true;
 			input->disconnect_sequence = drain_sequence;
 
-			while (!video->stop && video->processed_sequence < drain_sequence &&
+			while (!os_atomic_load_bool(&video->stop) && video->processed_sequence < drain_sequence &&
 			       video_get_input_idx(video, callback, param) != DARRAY_INVALID)
 				pthread_cond_wait(&video->input_cond, &video->input_mutex);
 		}
@@ -675,17 +676,22 @@ uint64_t video_output_get_frame_time(const video_t *video)
 void video_output_stop(video_t *video)
 {
 	void *thread_ret;
+	bool stop_thread = false;
 
 	if (!video)
 		return;
 
 	video = get_root(video);
 
-	if (!video->stop) {
-		pthread_mutex_lock(&video->input_mutex);
-		video->stop = true;
+	pthread_mutex_lock(&video->input_mutex);
+	if (!os_atomic_load_bool(&video->stop)) {
+		os_atomic_set_bool(&video->stop, true);
 		pthread_cond_broadcast(&video->input_cond);
-		pthread_mutex_unlock(&video->input_mutex);
+		stop_thread = true;
+	}
+	pthread_mutex_unlock(&video->input_mutex);
+
+	if (stop_thread) {
 		os_sem_post(video->update_semaphore);
 		pthread_join(video->thread, &thread_ret);
 	}
@@ -696,7 +702,7 @@ bool video_output_stopped(video_t *video)
 	if (!video)
 		return true;
 
-	return get_root(video)->stop;
+	return os_atomic_load_bool(&get_root(video)->stop);
 }
 
 enum video_format video_output_get_format(const video_t *video)
