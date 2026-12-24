@@ -3380,11 +3380,10 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	} else if (registered) {
 		/*
-		 * The GPU worker intentionally consumes one startup semaphore wake
-		 * without dequeuing a frame. Post once to release that final buffered
-		 * descriptor so this encoder's stop boundary can complete even when
-		 * no subsequent video frame arrives.
+		 * Bypass the one-frame startup buffer and wake the worker so it drains
+		 * this encoder's accepted stop boundary even if no new frame arrives.
 		 */
+		os_atomic_set_bool(&video->gpu_encoder_drain_requested, true);
 		os_sem_post(video->gpu_encode_semaphore);
 		wait_gpu_encode_sequence(video, drain_sequence);
 		pthread_mutex_lock(&video->gpu_encoder_mutex);

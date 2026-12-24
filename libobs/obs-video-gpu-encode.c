@@ -43,7 +43,9 @@ static void *gpu_encode_thread(void *data)
 
 		/* The warm-up is a queue-consumer delay, not a frame discard. During
 		 * shutdown every already-accepted descriptor is drained immediately. */
-		if (wait_frames && !stopping && !os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		if (wait_frames && !stopping &&
+		    !os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
+		    !os_atomic_load_bool(&video->gpu_encoder_drain_requested)) {
 			wait_frames--;
 			continue;
 		}
@@ -264,7 +266,13 @@ static void *gpu_encode_thread(void *data)
 		pthread_cond_broadcast(&video->gpu_encoder_cond);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-		if (!texture_reusable)
+		/*
+		 * Overflow is a drain-and-fail condition. Keep the worker runnable
+		 * until every accepted descriptor has completed and the empty-queue
+		 * branch can signal encoder failure, even when the overflow wake
+		 * itself was consumed to process the final queued frame.
+		 */
+		if (os_atomic_load_bool(&video->gpu_encoder_overflowed))
 			os_sem_post(video->gpu_encode_semaphore);
 
 		os_event_signal(video->gpu_encode_inactive);
@@ -291,6 +299,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_completed_sequence = 0;
 	video->gpu_encoder_active_sequence = 0;
 	os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
+	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;
 
 	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
