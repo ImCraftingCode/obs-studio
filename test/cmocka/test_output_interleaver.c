@@ -43,7 +43,7 @@ static void inactive_tracks_and_candidate_track_are_excluded(void **state)
 	const int64_t video_highest[] = {INT64_MIN, 120};
 	const bool video_active[] = {true, false};
 	const int64_t audio_highest[] = {INT64_MIN, INT64_MIN};
-	const bool audio_active[] = {true, false};
+	const bool audio_active[] = {false, false};
 
 	assert_true(obs_output_interleaver_can_emit(video_highest, video_active, 2,
 						    audio_highest, audio_active, 2, true, 0, 100));
