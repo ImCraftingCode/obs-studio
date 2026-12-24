@@ -10,14 +10,38 @@
       "name": "environmentVars",
       "hidden": true,
       "cacheVariables": {
-        "RESTREAM_CLIENTID": {"type": "STRING", "value": "$penv{RESTREAM_CLIENTID}"},
-        "RESTREAM_HASH": {"type": "STRING", "value": "$penv{RESTREAM_HASH}"},
-        "TWITCH_CLIENTID": {"type": "STRING", "value": "$penv{TWITCH_CLIENTID}"},
-        "TWITCH_HASH": {"type": "STRING", "value": "$penv{TWITCH_HASH}"},
-        "YOUTUBE_CLIENTID": {"type": "STRING", "value": "$penv{YOUTUBE_CLIENTID}"},
-        "YOUTUBE_CLIENTID_HASH": {"type": "STRING", "value": "$penv{YOUTUBE_CLIENTID_HASH}"},
-        "YOUTUBE_SECRET": {"type": "STRING", "value": "$penv{YOUTUBE_SECRET}"},
-        "YOUTUBE_SECRET_HASH": {"type": "STRING", "value": "$penv{YOUTUBE_SECRET_HASH}"}
+        "RESTREAM_CLIENTID": {
+          "type": "STRING",
+          "value": "$penv{RESTREAM_CLIENTID}"
+        },
+        "RESTREAM_HASH": {
+          "type": "STRING",
+          "value": "$penv{RESTREAM_HASH}"
+        },
+        "TWITCH_CLIENTID": {
+          "type": "STRING",
+          "value": "$penv{TWITCH_CLIENTID}"
+        },
+        "TWITCH_HASH": {
+          "type": "STRING",
+          "value": "$penv{TWITCH_HASH}"
+        },
+        "YOUTUBE_CLIENTID": {
+          "type": "STRING",
+          "value": "$penv{YOUTUBE_CLIENTID}"
+        },
+        "YOUTUBE_CLIENTID_HASH": {
+          "type": "STRING",
+          "value": "$penv{YOUTUBE_CLIENTID_HASH}"
+        },
+        "YOUTUBE_SECRET": {
+          "type": "STRING",
+          "value": "$penv{YOUTUBE_SECRET}"
+        },
+        "YOUTUBE_SECRET_HASH": {
+          "type": "STRING",
+          "value": "$penv{YOUTUBE_SECRET_HASH}"
+        }
       }
     },
     {
@@ -26,69 +50,71 @@
       "vendor": {
         "obsproject.com/obs-studio": {
           "dependencies": {
-              "prebuilt": {
-                  "version": "2026-10-23",
-                  "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
-                  "label": "Pre-Built obs-deps",
-                  "hashes": {
-                      "macos-universal": "6ded92c5d97f1d1b5effa07be13cc9f539826aa9c65013a15872328e39acffbf",
-                      "windows-x64": "7508972a867a0ef68c26cd8bdba61fd999edd0a92fa9eb9585774de9bf51bfbe",
-                      "windows-x86": "bca7f4d6603028a7ac9cfa6a88aa3ff0e9402627593633e26cc0b3a5e5312a9b",
-                      "windows-arm64": "05e24a7f18a63ac53bcdc5d7017943481be13c1399a1cbb6311a076fe202eb8c"
-                  }
-              },
-              "qt6": {
-                  "version": "2026-10-23",
-                  "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
-                  "label": "Pre-Built Qt6",
-                  "hashes": {
-                      "macos-universal": "b216560cea8497207f9fc350c713716fb84aec6b973bb0ff8ac6add7734abad5",
-                      "windows-x64": "78cd7a138464bb6edcdd3b85fcd63a5a7c69e369629963f3bc395bab74fb3f47",
-                      "windows-arm64": "ec6a715c57b260c62c7db917d804ddc600252def89817044fbd341a63eefe2d8"
-                  },
-                  "debugSymbols": {
-                      "windows-x64": "5c97809dcb663a51e5b5f47983359d03a213a8c711c4b158a1b62429b8dff6be",
-                      "windows-arm64": "47fe11add033d56291826e8e9fffd11b6f0663626a9e690487bb27070a1bd457"
-                  }
-              },
-              "cef": {
-                  "version": "7871",
-                  "baseUrl": "https://cdn-fastly.obsproject.com/downloads",
-                  "label": "Chromium Embedded Framework",
-                  "hashes": {
-                      "macos-x86_64": "c3b4ac0dea0afdb46d637fdfbc3c8d5973d8a674678f0b57177f712be19e38d0",
-                      "macos-arm64": "f1693ef12b28df06bbd9ebf215c9fe2d84e3066c220b905e71dc033bd5b6fbfc",
-                      "ubuntu-x86_64": "3f5c74f8c4c4b24dbbe9ff4cff7ba764aa4d0a72127b96976342e4360e435db3",
-                      "ubuntu-aarch64": "a6f04ea5a1a0555d683f2dafa663e0704a0ea954d703dee4cab5ff67ba074ad0",
-                      "windows-x64": "3f120367db3f2314041fef20e67904e5c2c2adf550addbd0e1d2cbbac20a8b9a",
-                      "windows-arm64": "e8b9e07a0d04244ea5c2f4843f5a0ed2c1d6198aba35a84b947ca7b2804cf3dd"
-                  },
-                  "revision": {
-                      "macos-x86_64": 2,
-                      "macos-arm64": 2,
-                      "ubuntu-x86_64": 2,
-                      "ubuntu-aarch64": 2,
-                      "windows-x64": 2,
-                      "windows-arm64": 2
-                  }
+            "prebuilt": {
+              "version": "2026-10-25",
+              "baseUrl": "https://github.com/obs-rust/obs-deps/releases/download",
+              "label": "Pre-Built obs-deps",
+              "hashes": {
+                "macos-universal": "afaef2703c9a17d8faf5b33292aaae2db8d521eb9d73a33ca8297af958efa301",
+                "windows-x64": "c7b508c619e53a0e1e3e92c7b8418e3ab2dd837a676f81e99a43f22793e1e9fc",
+                "windows-x86": "69d0935ea33a66b4707e83996013a1bbb968cb210f9d2d4836ea6983f5a82b9f",
+                "windows-arm64": "dcabeb736493dd4e7d4fed516f44ec1c8fe730f768bf2f27216bad3af9d52686"
               }
             },
-            "tools": {
-              "sparkle": {
-                  "version": "2.9.2",
-                  "baseUrl": "https://github.com/sparkle-project/Sparkle/releases/download",
-                  "label": "Sparkle 2",
-                  "hash": "1cb340cbbef04c6c0d162078610c25e2221031d794a3449d89f2f56f4df77c95"
+            "qt6": {
+              "version": "2026-10-25",
+              "baseUrl": "https://github.com/obs-rust/obs-deps/releases/download",
+              "label": "Pre-Built Qt6",
+              "hashes": {
+                "macos-universal": "322cf861992c957f5fd2b3ec43ce42eebdb7162cce7f81f74c651b184e67adcd",
+                "windows-x64": "6149fa90b6923b1089745decd3acf97339d4a6f5a2f98d75a9b01dd0a6d189be",
+                "windows-arm64": "61ca5bf55463e79fcf91d4f863c868425012251004b81735a8a9a2967a6ba055"
+              },
+              "debugSymbols": {
+                "windows-x64": "d6a8a06ae860f4d5783a8931195d88083088ce7a3cb2e35766a03455d183edce",
+                "windows-arm64": "e885535f8b4988cc2486a77e12310d0a9089aabbce85f8c7d7efa355ce5eaaef"
               }
+            },
+            "cef": {
+              "version": "7871",
+              "baseUrl": "https://cdn-fastly.obsproject.com/downloads",
+              "label": "Chromium Embedded Framework",
+              "hashes": {
+                "macos-x86_64": "c3b4ac0dea0afdb46d637fdfbc3c8d5973d8a674678f0b57177f712be19e38d0",
+                "macos-arm64": "f1693ef12b28df06bbd9ebf215c9fe2d84e3066c220b905e71dc033bd5b6fbfc",
+                "ubuntu-x86_64": "3f5c74f8c4c4b24dbbe9ff4cff7ba764aa4d0a72127b96976342e4360e435db3",
+                "ubuntu-aarch64": "a6f04ea5a1a0555d683f2dafa663e0704a0ea954d703dee4cab5ff67ba074ad0",
+                "windows-x64": "3f120367db3f2314041fef20e67904e5c2c2adf550addbd0e1d2cbbac20a8b9a",
+                "windows-arm64": "e8b9e07a0d04244ea5c2f4843f5a0ed2c1d6198aba35a84b947ca7b2804cf3dd"
+              },
+              "revision": {
+                "macos-x86_64": 2,
+                "macos-arm64": 2,
+                "ubuntu-x86_64": 2,
+                "ubuntu-aarch64": 2,
+                "windows-x64": 2,
+                "windows-arm64": 2
+              }
+            }
+          },
+          "tools": {
+            "sparkle": {
+              "version": "2.9.2",
+              "baseUrl": "https://github.com/sparkle-project/Sparkle/releases/download",
+              "label": "Sparkle 2",
+              "hash": "1cb340cbbef04c6c0d162078610c25e2221031d794a3449d89f2f56f4df77c95"
             }
           }
         }
+      }
     },
     {
       "name": "macos",
       "displayName": "macOS",
       "description": "Default macOS build (single architecture only)",
-      "inherits": ["environmentVars"],
+      "inherits": [
+        "environmentVars"
+      ],
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -97,15 +123,42 @@
       "generator": "Xcode",
       "binaryDir": "${sourceDir}/build_macos",
       "cacheVariables": {
-        "CMAKE_OSX_DEPLOYMENT_TARGET": {"type": "STRING", "value": "13.0"},
-        "OBS_CODESIGN_IDENTITY": {"type": "STRING", "value": "$penv{CODESIGN_IDENT}"},
-        "OBS_CODESIGN_TEAM": {"type": "STRING", "value": "$penv{CODESIGN_TEAM}"},
-        "OBS_PROVISIONING_PROFILE": {"type": "STRING", "value": "$penv{PROVISIONING_PROFILE}"},
-        "VIRTUALCAM_DEVICE_UUID": {"type": "STRING", "value": "7626645E-4425-469E-9D8B-97E0FA59AC75"},
-        "VIRTUALCAM_SINK_UUID": {"type": "STRING", "value": "A3F16177-7044-4DD8-B900-72E2419F7A9A"},
-        "VIRTUALCAM_SOURCE_UUID": {"type": "STRING", "value": "A8D7B8AA-65AD-4D21-9C42-66480DBFA8E1"},
-        "SPARKLE_APPCAST_URL": {"type": "STRING", "value": "https://obsproject.com/osx_update/updates_$(ARCHS)_v2.xml"},
-        "SPARKLE_PUBLIC_KEY": {"type": "STRING", "value": "HQ5/Ba9VHOuEWaM0jtVjZzgHKFJX9YTl+HNVpgNF0iM="},
+        "CMAKE_OSX_DEPLOYMENT_TARGET": {
+          "type": "STRING",
+          "value": "13.0"
+        },
+        "OBS_CODESIGN_IDENTITY": {
+          "type": "STRING",
+          "value": "$penv{CODESIGN_IDENT}"
+        },
+        "OBS_CODESIGN_TEAM": {
+          "type": "STRING",
+          "value": "$penv{CODESIGN_TEAM}"
+        },
+        "OBS_PROVISIONING_PROFILE": {
+          "type": "STRING",
+          "value": "$penv{PROVISIONING_PROFILE}"
+        },
+        "VIRTUALCAM_DEVICE_UUID": {
+          "type": "STRING",
+          "value": "7626645E-4425-469E-9D8B-97E0FA59AC75"
+        },
+        "VIRTUALCAM_SINK_UUID": {
+          "type": "STRING",
+          "value": "A3F16177-7044-4DD8-B900-72E2419F7A9A"
+        },
+        "VIRTUALCAM_SOURCE_UUID": {
+          "type": "STRING",
+          "value": "A8D7B8AA-65AD-4D21-9C42-66480DBFA8E1"
+        },
+        "SPARKLE_APPCAST_URL": {
+          "type": "STRING",
+          "value": "https://obsproject.com/osx_update/updates_$(ARCHS)_v2.xml"
+        },
+        "SPARKLE_PUBLIC_KEY": {
+          "type": "STRING",
+          "value": "HQ5/Ba9VHOuEWaM0jtVjZzgHKFJX9YTl+HNVpgNF0iM="
+        },
         "ENABLE_BROWSER": true
       }
     },
@@ -113,8 +166,13 @@
       "name": "macos-ci",
       "displayName": "macOS (CI)",
       "description": "CI macOS build (single architecture only)",
-      "inherits": ["macos"],
-      "warnings": {"dev": true, "deprecated": true},
+      "inherits": [
+        "macos"
+      ],
+      "warnings": {
+        "dev": true,
+        "deprecated": true
+      },
       "cacheVariables": {
         "CMAKE_COMPILE_WARNING_AS_ERROR": true,
         "CMAKE_XCODE_ATTRIBUTE_COMPILATION_CACHE_ENABLE_CACHING": "YES",
@@ -125,7 +183,9 @@
       "name": "ubuntu",
       "displayName": "Ubuntu",
       "description": "obs-studio for Ubuntu",
-      "inherits": ["environmentVars"],
+      "inherits": [
+        "environmentVars"
+      ],
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -133,7 +193,10 @@
       },
       "binaryDir": "${sourceDir}/build_ubuntu",
       "generator": "Ninja",
-      "warnings": {"dev": true, "deprecated": true},
+      "warnings": {
+        "dev": true,
+        "deprecated": true
+      },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_INSTALL_LIBDIR": "lib/CMAKE_SYSTEM_PROCESSOR-linux-gnu",
@@ -145,7 +208,9 @@
     },
     {
       "name": "ubuntu-ci",
-      "inherits": ["ubuntu"],
+      "inherits": [
+        "ubuntu"
+      ],
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_COMPILE_WARNING_AS_ERROR": true,
@@ -157,7 +222,9 @@
       "name": "windows-x64",
       "displayName": "Windows x64",
       "description": "Default Windows build (x64)",
-      "inherits": ["environmentVars"],
+      "inherits": [
+        "environmentVars"
+      ],
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -168,8 +235,14 @@
       "generator": "Visual Studio 18 2026",
       "toolset": "v143,version=14.44",
       "cacheVariables": {
-        "GPU_PRIORITY_VAL": {"type": "STRING", "value": "$penv{GPU_PRIORITY_VAL}"},
-        "VIRTUALCAM_GUID": {"type": "STRING", "value": "A3FCE0F5-3493-419F-958A-ABA1250EC20B"},
+        "GPU_PRIORITY_VAL": {
+          "type": "STRING",
+          "value": "$penv{GPU_PRIORITY_VAL}"
+        },
+        "VIRTUALCAM_GUID": {
+          "type": "STRING",
+          "value": "A3FCE0F5-3493-419F-958A-ABA1250EC20B"
+        },
         "ENABLE_BROWSER": true
       }
     },
@@ -177,8 +250,13 @@
       "name": "windows-ci-x64",
       "displayName": "Windows x64 (CI)",
       "description": "CI Windows build (x64)",
-      "inherits": ["windows-x64"],
-      "warnings": {"dev": true, "deprecated": true},
+      "inherits": [
+        "windows-x64"
+      ],
+      "warnings": {
+        "dev": true,
+        "deprecated": true
+      },
       "cacheVariables": {
         "CMAKE_COMPILE_WARNING_AS_ERROR": true
       }
@@ -187,7 +265,9 @@
       "name": "windows-arm64",
       "displayName": "Windows ARM64",
       "description": "Default Windows build (ARM64)",
-      "inherits": ["environmentVars"],
+      "inherits": [
+        "environmentVars"
+      ],
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -197,8 +277,14 @@
       "binaryDir": "${sourceDir}/build_arm64",
       "generator": "Visual Studio 18 2026",
       "cacheVariables": {
-        "GPU_PRIORITY_VAL": {"type": "STRING", "value": "$penv{GPU_PRIORITY_VAL}"},
-        "VIRTUALCAM_GUID": {"type": "STRING", "value": "A3FCE0F5-3493-419F-958A-ABA1250EC20B"},
+        "GPU_PRIORITY_VAL": {
+          "type": "STRING",
+          "value": "$penv{GPU_PRIORITY_VAL}"
+        },
+        "VIRTUALCAM_GUID": {
+          "type": "STRING",
+          "value": "A3FCE0F5-3493-419F-958A-ABA1250EC20B"
+        },
         "ENABLE_AJA": false,
         "ENABLE_BROWSER": true,
         "ENABLE_SCRIPTING": false,
@@ -209,8 +295,13 @@
       "name": "windows-ci-arm64",
       "displayName": "Windows ARM64 (CI)",
       "description": "CI Windows build (ARM64)",
-      "inherits": ["windows-arm64"],
-      "warnings": {"dev": true, "deprecated": true},
+      "inherits": [
+        "windows-arm64"
+      ],
+      "warnings": {
+        "dev": true,
+        "deprecated": true
+      },
       "cacheVariables": {
         "CMAKE_COMPILE_WARNING_AS_ERROR": true
       }
