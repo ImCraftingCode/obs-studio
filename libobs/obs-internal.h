@@ -362,7 +362,7 @@ struct obs_gpu_encoder_lane {
 	bool failure_reported;
 	bool cleanup_failed;
 	bool worker_processing;
-	bool native_pool;
+	bool preallocated_pool;
 	const char *failure_reason;
 	uint64_t stop_sequence;
 	uint64_t dispatched_sequence;
