@@ -1151,14 +1151,21 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 	}
 	deque_reserve(&video->gpu_encoder_lane_avail_queue, preallocated_lane_count);
-	for (size_t i = 0; i < preallocated_lane_count; i++) {
+	size_t lane_surfaces_created = 0;
+	for (; lane_surfaces_created < preallocated_lane_count; lane_surfaces_created++) {
 		struct obs_tex_frame frame = {0};
 		if (!create_gpu_lane_frame(video, &frame)) {
-			blog(LOG_ERROR, "Failed to preallocate native D3D11 lane surface %zu.", i);
-			goto fail;
+			blog(LOG_WARNING,
+			     "Native D3D11 lane preallocation stopped at %zu of %zu surfaces; keeping the successfully allocated reserve.",
+			     lane_surfaces_created, preallocated_lane_count);
+			break;
 		}
 		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
 		video->gpu_encoder_surface_count++;
+	}
+	if (lane_surfaces_created < GPU_ENCODE_LANE_MIN_TEXTURES) {
+		blog(LOG_ERROR, "The driver could not allocate the minimum two native D3D11 lane surfaces.");
+		goto fail;
 	}
 #endif
 
