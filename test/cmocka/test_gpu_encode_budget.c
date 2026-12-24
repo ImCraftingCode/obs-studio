@@ -42,6 +42,19 @@ static void usage_over_budget_is_safely_clamped(void **state)
 	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 1024 * MiB, 1200 * MiB, 64 * MiB, true), 0);
 }
 
+
+static void lane_growth_start_rotates_by_source_sequence(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_round_robin_start(4, 0), 0);
+	assert_int_equal(gpu_encode_round_robin_start(4, 1), 1);
+	assert_int_equal(gpu_encode_round_robin_start(4, 2), 2);
+	assert_int_equal(gpu_encode_round_robin_start(4, 3), 3);
+	assert_int_equal(gpu_encode_round_robin_start(4, 4), 0);
+	assert_int_equal(gpu_encode_round_robin_start(3, 5), 2);
+	assert_int_equal(gpu_encode_round_robin_start(0, 5), 0);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -50,6 +63,7 @@ int main(void)
 		cmocka_unit_test(adapter_reserve_is_not_consumed),
 		cmocka_unit_test(configured_hard_cap_is_never_exceeded),
 		cmocka_unit_test(usage_over_budget_is_safely_clamped),
+		cmocka_unit_test(lane_growth_start_rotates_by_source_sequence),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }

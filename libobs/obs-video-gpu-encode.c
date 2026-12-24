@@ -56,7 +56,7 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
-#define GPU_ENCODE_LANE_INITIAL_TEXTURES 4
+#define GPU_ENCODE_LANE_INITIAL_TEXTURES 2 /* Every encoder receives a baseline pair before shared-pool growth. */
 #define GPU_ENCODE_LANE_MAX_TEXTURES 16
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES GPU_ENCODE_LANE_MAX_TEXTURES
 #define NBSP "\xC2\xA0"
@@ -1344,9 +1344,13 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 	}
 #endif
 
-	if (source_reusable) {
-		for (size_t i = 0; i < lane_count; i++)
-			dispatch_source_to_lane(video, lanes[i], frame);
+	if (source_reusable && lane_count) {
+		/* Rotate the first shared-pool credit opportunity across encoder lanes. */
+		const size_t first_lane = gpu_encode_round_robin_start(lane_count, frame->sequence);
+		for (size_t i = 0; i < lane_count; i++) {
+			const size_t lane_index = (first_lane + i) % lane_count;
+			dispatch_source_to_lane(video, lanes[lane_index], frame);
+		}
 	}
 
 #ifdef _WIN32

@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -34,4 +35,13 @@ static inline uint64_t gpu_encode_select_memory_budget(uint64_t configured_bytes
 
 	const uint64_t usable = headroom - reserve_bytes;
 	return usable < configured_bytes ? usable : configured_bytes;
+}
+
+/*
+ * Rotate which encoder gets the first chance to grow from the shared lane
+ * reserve for each source sequence. A zero-lane dispatcher has no start lane.
+ */
+static inline size_t gpu_encode_round_robin_start(size_t lane_count, uint64_t sequence)
+{
+	return lane_count ? (size_t)(sequence % lane_count) : 0;
 }

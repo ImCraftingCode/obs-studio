@@ -23,6 +23,7 @@ A frame is accepted into a stage only after that stage has reserved a backing su
 
 - If the shared source pool has no available credit, the new interval is rejected before publication, counted in `gpu_encoder_source_backpressure_drops`, and included in skipped-frame accounting. The dispatcher and already accepted descriptors continue running.
 - If an encoder lane has no available surface credit, that source interval is rejected for that lane before it enters the lane queue. The lane increments `backpressure_drops` and records the last affected sequence. Other lanes continue; the lane resumes as soon as a completion returns a surface.
+- On Windows, every newly started lane first reserves two baseline surfaces. Any additional surfaces are leased from the mix-wide preallocated reserve, and the dispatcher rotates the first growth opportunity by source sequence so a lane earlier in registration order cannot always consume shared credits first.
 - A non-timeout keyed-mutex failure, abandoned mutex, D3D11 device removal/reset/hang, failed dispatcher resource handoff or fatal encoder callback uses a terminal failure path. The affected lane or shared scheduler stops admitting new work, drains work it can still process, retires resources with uncertain ownership and reports the failure.
 
 Admission drops are explicit and unaccepted. They are not represented as successfully encoded frames. A frame already in a queue or held by a completion-backed texture lease is accepted work and is not silently removed to make room for newer input.
