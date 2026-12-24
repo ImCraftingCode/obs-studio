@@ -690,7 +690,8 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 	 * require the OBS graphics mutex on the output-start path.
 	 */
 	video->gpu_encoder_init_attempted = true;
-	if (!init_gpu_encoding(video))
+	video->gpu_encoder_preinitialized = init_gpu_encoding(video);
+	if (!video->gpu_encoder_preinitialized)
 		blog(LOG_WARNING, "GPU encoder dispatcher preinitialization failed; D3D11 texture encoders will be unavailable for this video mix.");
 #endif
 
