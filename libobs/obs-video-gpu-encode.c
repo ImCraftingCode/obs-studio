@@ -502,11 +502,23 @@ static void *gpu_encoder_lane_thread(void *data)
 				struct obs_tex_frame *lease = lane_find_inflight(lane, frame.sequence);
 				if (lease) {
 					found = true;
-					if (texture_returned || !success || !frame_submitted) {
+					if (texture_returned) {
 						lane_remove_inflight(lane, frame.sequence, &leased_frame);
 						async_lease_handled = true;
-						if (texture_returned) {
-							leased_frame.lock_key = next_key;
+						leased_frame.lock_key = next_key;
+						leased_frame.released = true;
+						deque_push_back(&lane->available, &leased_frame, sizeof(leased_frame));
+						ownership_returned = true;
+					} else if (lease->lease_released) {
+						/*
+						 * Completion/cancellation may race ahead of callback return.
+						 * Its result is authoritative even if the callback reports
+						 * a later submit-side error.
+						 */
+						lane_remove_inflight(lane, frame.sequence, &leased_frame);
+						async_lease_handled = true;
+						if (leased_frame.lease_reusable) {
+							leased_frame.lock_key = leased_frame.lease_next_key;
 							leased_frame.released = true;
 							deque_push_back(&lane->available, &leased_frame, sizeof(leased_frame));
 							ownership_returned = true;
@@ -514,19 +526,11 @@ static void *gpu_encoder_lane_thread(void *data)
 							deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
 							ownership_returned = false;
 						}
-					} else if (lease->lease_released) {
+					} else if (!success || !frame_submitted) {
 						lane_remove_inflight(lane, frame.sequence, &leased_frame);
 						async_lease_handled = true;
-						if (leased_frame.lease_reusable) {
-							leased_frame.lock_key = leased_frame.lease_next_key;
-						leased_frame.released = true;
-							deque_push_back(&lane->available, &leased_frame, sizeof(leased_frame));
-							ownership_returned = true;
-						} else {
-							deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
-							ownership_returned = false;
-						}
-					} else {
+						deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
+						ownership_returned = false;					} else {
 						lease->lease_callback_pending = false;
 						async_lease_pending = true;
 						ownership_returned = false;
