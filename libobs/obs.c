@@ -1196,6 +1196,8 @@ static bool obs_free_data(void)
 			blog(LOG_ERROR,
 			     "OBS shutdown deferred because encoder '%s' is still retained by a GPU worker or backend cleanup.",
 			     encoder->context.name);
+			/* Drain work queued by output teardown before allowing a retry. */
+			os_task_queue_wait(obs->destruction_task_thread);
 			data->valid = true;
 			return false;
 		}
@@ -1220,6 +1222,8 @@ static bool obs_free_data(void)
 	}
 	if (data->canvases || data->named_canvases) {
 		blog(LOG_ERROR, "OBS shutdown deferred because one or more canvases still own retained GPU video mixes.");
+		/* Source destruction is asynchronous and can still reference canvases. */
+		os_task_queue_wait(obs->destruction_task_thread);
 		data->valid = true;
 		return false;
 	}
