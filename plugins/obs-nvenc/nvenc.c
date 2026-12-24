@@ -5606,6 +5606,7 @@ struct obs_encoder_info h264_nvenc_info = {
 	.update = nvenc_update,
 #ifdef _WIN32
 	.encode_texture3 = d3d11_encode,
+	.texture_handle_only = true,
 #else
 	.encode_texture3 = cuda_opengl_encode,
 #endif
