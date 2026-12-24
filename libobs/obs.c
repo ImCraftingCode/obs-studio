@@ -3327,7 +3327,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	 * before the UI can start an output. Do not fall back to creating them on
 	 * the synchronous output-start path if initialization failed.
 	 */
-	if (success && !video->gpu_encode_thread_initialized) {
+	if (success && (!video->gpu_encoder_preinitialized || !video->gpu_encode_thread_initialized)) {
 		obs_encoder_set_last_error(
 			encoder, "The D3D11 GPU dispatcher could not be initialized during video-mix setup.");
 		success = false;
@@ -3597,10 +3597,19 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	}
 
 	final_lane = video->gpu_encoder_lanes.num == 0;
+#ifdef _WIN32
+	/* The dispatcher/source pool belongs to the video mix and is reused by the
+	 * next recording. It is destroyed only when the mix itself is destroyed. */
+	if (final_lane && video->gpu_encode_thread_initialized && !video->gpu_encoder_preinitialized) {
+		video->gpu_encoder_teardown = true;
+		teardown_dispatcher = true;
+	}
+#else
 	if (final_lane && video->gpu_encode_thread_initialized) {
 		video->gpu_encoder_teardown = true;
 		teardown_dispatcher = true;
 	}
+#endif
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 
@@ -3608,11 +3617,13 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		obs_encoder_release(lane_encoder_ref);
 
 	if (cleanup_success) {
-		obs_enter_graphics();
+		if (!encoder->info.texture_handle_only)
+			obs_enter_graphics();
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		destroy_gpu_encoder_lane(video, lane);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		obs_leave_graphics();
+		if (!encoder->info.texture_handle_only)
+			obs_leave_graphics();
 	} else if (!worker_joined) {
 		/* Joining failed: the worker may still reference the lane and encoder.
 		 * Keep both alive rather than freeing resources it could still touch. */
