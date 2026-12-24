@@ -53,13 +53,20 @@ static void mov_fragment_policy_is_bounded(void **state)
 static void clean_recordings_write_trailer(void **state)
 {
 	(void)state;
-	assert_true(mp4_mux_should_write_trailer(false));
+	assert_true(mp4_mux_should_write_trailer(false, false));
 }
 
 static void fragmented_only_recording_skips_trailer(void **state)
 {
 	(void)state;
-	assert_false(mp4_mux_should_write_trailer(true));
+	assert_false(mp4_mux_should_write_trailer(true, false));
+}
+
+static void previous_mux_or_storage_failure_skips_trailer(void **state)
+{
+	(void)state;
+	assert_false(mp4_mux_should_write_trailer(false, true));
+	assert_false(mp4_mux_should_write_trailer(true, true));
 }
 
 static void budget_arithmetic_rejects_over_limit_inputs(void **state)
@@ -81,6 +88,7 @@ int main(void)
 		cmocka_unit_test(mov_fragment_policy_is_bounded),
 		cmocka_unit_test(clean_recordings_write_trailer),
 		cmocka_unit_test(fragmented_only_recording_skips_trailer),
+		cmocka_unit_test(previous_mux_or_storage_failure_skips_trailer),
 		cmocka_unit_test(budget_arithmetic_rejects_over_limit_inputs),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);

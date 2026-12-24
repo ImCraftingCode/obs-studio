@@ -70,6 +70,7 @@ struct mp4_mux {
 	bool header_written;
 	enum mp4_mux_flags flags;
 	enum mp4_flavor flavor;
+	bool mux_failed;
 	int64_t last_writer_flush_dts_usec;
 	bool writer_flush_timestamp_set;
 };
@@ -431,19 +432,32 @@ static struct mp4_mux_track *mp4_mux_find_track(struct mp4_mux *mux, const struc
 	return NULL;
 }
 
-static bool mp4_mux_flush_io(struct mp4_mux *mux, const char *operation)
+static bool mp4_mux_flush_writer(struct mp4_mux *mux, const char *operation)
 {
-	avio_flush(mux->avio);
-	if (mux->avio->error < 0 || mux->io_failed) {
-		mp4_mux_log_av_error(operation, mux->avio->error);
-		return false;
-	}
-
 	if (!buffered_file_serializer_flush(mux->serializer)) {
+		mux->io_failed = true;
 		blog(LOG_ERROR, "[%s] Asynchronous file-writer flush failed while %s.", __FUNCTION__, operation);
 		return false;
 	}
 	return true;
+}
+
+static bool mp4_mux_flush_io(struct mp4_mux *mux, const char *operation)
+{
+	avio_flush(mux->avio);
+	if (mux->avio->error < 0 || mux->io_failed) {
+		mux->io_failed = true;
+		mp4_mux_log_av_error(operation, mux->avio->error);
+		return false;
+	}
+	return mp4_mux_flush_writer(mux, operation);
+}
+
+static enum mp4_mux_submit_result mp4_mux_submit_error(struct mp4_mux *mux)
+{
+	if (mux)
+		mux->mux_failed = true;
+	return MP4_MUX_SUBMIT_ERROR;
 }
 
 static bool mp4_mux_write_header(struct mp4_mux *mux)
@@ -546,15 +560,15 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *packet)
 {
 	if (!mux || !packet || !packet->data || !packet->size || mux->finalised || !mux->header_written)
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 
 	struct mp4_mux_track *track = mp4_mux_find_track(mux, packet);
 	if (!track || (packet->type != track->type)) {
 		blog(LOG_ERROR, "MP4/MOV received a packet for an encoder that has no configured stream.");
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 	}
 	if (packet->timebase_num <= 0 || packet->timebase_den <= 0)
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 
 	struct encoder_packet converted = {0};
 	switch (track->stream->codecpar->codec_id) {
@@ -565,7 +579,7 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 #ifdef ENABLE_HEVC
 		obs_parse_hevc_packet(&converted, packet);
 #else
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 #endif
 		break;
 	case AV_CODEC_ID_AV1:
@@ -577,20 +591,20 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 	}
 	if (!converted.data || !converted.size || converted.size > INT_MAX) {
 		obs_encoder_packet_release(&converted);
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 	}
 
 	AVPacket *av_packet = av_packet_alloc();
 	if (!av_packet) {
 		obs_encoder_packet_release(&converted);
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 	}
 	int result = av_new_packet(av_packet, (int)converted.size);
 	if (result < 0) {
 		av_packet_free(&av_packet);
 		obs_encoder_packet_release(&converted);
 		mp4_mux_log_av_error("av_new_packet", result);
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 	}
 	memcpy(av_packet->data, converted.data, converted.size);
 	av_packet->stream_index = track->stream->index;
@@ -629,7 +643,7 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 	obs_encoder_packet_release(&converted);
 	if (result < 0) {
 		mp4_mux_log_av_error("av_write_frame", result);
-		return MP4_MUX_SUBMIT_ERROR;
+		return mp4_mux_submit_error(mux);
 	}
 
 	const bool first_packet = !mux->writer_flush_timestamp_set;
@@ -639,7 +653,7 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 			MP4_MOV_FRAGMENT_DURATION_US;
 	if (packet->keyframe || first_packet || fragment_interval_elapsed) {
 		if (!mp4_mux_flush_io(mux, "flushing a recoverable MP4/MOV fragment boundary"))
-			return MP4_MUX_SUBMIT_ERROR;
+			return mp4_mux_submit_error(mux);
 		mux->last_writer_flush_dts_usec = packet->dts_usec;
 		mux->writer_flush_timestamp_set = true;
 	}
@@ -682,22 +696,41 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 		return false;
 	mux->finalised = true;
 
+	const bool previous_failure = mux->mux_failed || mux->io_failed || mux->avio->error < 0;
+	if (previous_failure) {
+		/*
+		 * Do not ask movenc to convert a failed recording into a conventional
+		 * MP4. The last complete fragments were flushed at their recovery
+		 * boundaries; flush only bytes already handed to the asynchronous
+		 * writer, without pushing a possibly partial AVIO packet/trailer buffer.
+		 */
+		blog(LOG_ERROR,
+		     "Skipping MP4/MOV trailer finalisation after an earlier muxing or storage failure; "
+		     "preserving previously flushed fragments.");
+		return mp4_mux_flush_writer(mux, "preserving completed MP4/MOV fragments after failure") && false;
+	}
+
 	int result = 0;
 	/*
 	 * Clean stop always writes the MOV trailer, including when no packet was
 	 * submitted. FFmpeg 8.1.3+ contains the no-sample hybrid-fragment fix.
 	 * MP4_SKIP_FINALISATION is the explicit fragmented-only mode.
 	 */
-	if (mp4_mux_should_write_trailer((mux->flags & MP4_SKIP_FINALISATION) != 0))
+	if (mp4_mux_should_write_trailer((mux->flags & MP4_SKIP_FINALISATION) != 0, previous_failure))
 		result = av_write_trailer(mux->format);
-	if (result < 0)
+	if (result < 0) {
+		mux->mux_failed = true;
 		mp4_mux_log_av_error("av_write_trailer", result);
-
-	if (!mp4_mux_flush_io(mux, "flushing final MP4/MOV output"))
+		(void)mp4_mux_flush_writer(mux, "preserving completed MP4/MOV fragments after trailer failure");
 		return false;
-	return result >= 0;
-}
+	}
 
+	if (!mp4_mux_flush_io(mux, "flushing final MP4/MOV output")) {
+		mux->mux_failed = true;
+		return false;
+	}
+	return true;
+}
 void mp4_mux_destroy(struct mp4_mux *mux)
 {
 	if (!mux)

@@ -7,7 +7,7 @@
  * Every clean stop writes a trailer, including an empty recording. The only
  * trailer bypass is an explicit fragmented-only output request.
  */
-static inline bool mp4_mux_should_write_trailer(bool skip_finalisation)
+static inline bool mp4_mux_should_write_trailer(bool skip_finalisation, bool previous_failure)
 {
-	return !skip_finalisation;
+	return !skip_finalisation && !previous_failure;
 }
