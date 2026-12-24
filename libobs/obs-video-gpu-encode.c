@@ -31,7 +31,7 @@ void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT 2
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
-#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES 8
+#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES (MAX_ENCODE_TEXTURES - GPU_ENCODE_SOURCE_TEXTURE_COUNT)
 #define NBSP "\xC2\xA0"
 
 #ifdef _WIN32
@@ -1140,7 +1140,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	 * Preallocate handle-only NVENC lane textures with the mix. The normal
 	 * output-start path leases these native D3D11 surfaces and performs no
 	 * driver texture creation. Reserve as much as the aggregate mix budget
-	 * allows, up to two four-surface lanes.
+	 * allows, up to the global surface-count cap.
 	 */
 	const size_t lane_budget = surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT;
 	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
