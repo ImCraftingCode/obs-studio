@@ -846,13 +846,10 @@ static bool obs_qsv_apply_pending_update_locked(struct obs_qsv *obsqsv)
 	obsqsv->params.nTargetBitRate = target_bitrate;
 	obsqsv->params.nMaxBitRate = max_bitrate;
 
-	/* Reset may release/reacquire the process-wide D3D allocator and update
-	 * its encoder reference count. Serialize that brief lifecycle transition,
-	 * not ordinary frame submission or surface synchronization. */
-	pthread_mutex_lock(&g_QsvLock);
-	const bool success = qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
-	pthread_mutex_unlock(&g_QsvLock);
-	return success;
+	/* qsv_encoder_reconfig resets this QSV session's encoder component.
+	 * It does not open/close the process-wide D3D allocator; encode_mutex
+	 * already serializes it against this instance's frame submission. */
+	return qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
 }
 
 static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_encoder_t *encoder, bool useTexAlloc)
