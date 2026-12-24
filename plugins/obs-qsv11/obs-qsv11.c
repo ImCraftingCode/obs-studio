@@ -93,6 +93,11 @@ struct obs_qsv {
 	 * process-wide lock around steady-state encode operations. */
 	pthread_mutex_t encode_mutex;
 	bool encode_mutex_initialized;
+	pthread_mutex_t update_mutex;
+	bool update_mutex_initialized;
+	bool update_pending;
+	mfxU16 pending_target_bitrate;
+	mfxU16 pending_max_bitrate;
 
 	DARRAY(uint8_t) packet_data;
 
@@ -157,6 +162,11 @@ static void clear_data(struct obs_qsv *obsqsv)
 		obsqsv->sei = NULL;
 		obsqsv->sei_size = 0;
 	}
+	if (obsqsv->update_mutex_initialized) {
+		pthread_mutex_lock(&obsqsv->update_mutex);
+		obsqsv->update_pending = false;
+		pthread_mutex_unlock(&obsqsv->update_mutex);
+	}
 	pthread_mutex_unlock(&obsqsv->encode_mutex);
 }
 
@@ -168,6 +178,10 @@ static void obs_qsv_destroy(void *data)
 		os_end_high_performance(obsqsv->performance_token);
 		clear_data(obsqsv);
 		da_free(obsqsv->packet_data);
+		if (obsqsv->update_mutex_initialized) {
+			pthread_mutex_destroy(&obsqsv->update_mutex);
+			obsqsv->update_mutex_initialized = false;
+		}
 		if (obsqsv->encode_mutex_initialized) {
 			pthread_mutex_destroy(&obsqsv->encode_mutex);
 			obsqsv->encode_mutex_initialized = false;
@@ -180,6 +194,10 @@ static void obs_qsv_destroy_uninitialized(struct obs_qsv *obsqsv)
 {
 	if (!obsqsv)
 		return;
+	if (obsqsv->update_mutex_initialized) {
+		pthread_mutex_destroy(&obsqsv->update_mutex);
+		obsqsv->update_mutex_initialized = false;
+	}
 	if (obsqsv->encode_mutex_initialized) {
 		pthread_mutex_destroy(&obsqsv->encode_mutex);
 		obsqsv->encode_mutex_initialized = false;
@@ -783,23 +801,57 @@ static void load_headers(struct obs_qsv *obsqsv)
 static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
-	bool success = false;
-
-	if (!obsqsv || !obsqsv->encode_mutex_initialized)
+	if (!obsqsv || !obsqsv->update_mutex_initialized)
 		return false;
 
-	pthread_mutex_lock(&obsqsv->encode_mutex);
-	if (obsqsv->context) {
-		obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
-		obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
-		if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
-			obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
-		success = qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
-	}
-	pthread_mutex_unlock(&obsqsv->encode_mutex);
+	mfxU16 target_bitrate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	mfxU16 max_bitrate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	if (max_bitrate < target_bitrate)
+		max_bitrate = target_bitrate;
 
-	if (!success)
-		warn("Failed to reconfigure");
+	/*
+	 * Do not wait behind EncodeFrameAsync/SyncOperation on the UI/control
+	 * thread. Coalesce settings changes and apply the latest snapshot from
+	 * this encoder's lane worker after its current frame has been extracted.
+	 */
+	pthread_mutex_lock(&obsqsv->update_mutex);
+	obsqsv->pending_target_bitrate = target_bitrate;
+	obsqsv->pending_max_bitrate = max_bitrate;
+	obsqsv->update_pending = true;
+	pthread_mutex_unlock(&obsqsv->update_mutex);
+	return true;
+}
+
+/* Caller holds encode_mutex, so the QSV session cannot be in Encode/Reset concurrently. */
+static bool obs_qsv_apply_pending_update_locked(struct obs_qsv *obsqsv)
+{
+	bool pending = false;
+	mfxU16 target_bitrate = 0;
+	mfxU16 max_bitrate = 0;
+
+	pthread_mutex_lock(&obsqsv->update_mutex);
+	if (obsqsv->update_pending) {
+		pending = true;
+		target_bitrate = obsqsv->pending_target_bitrate;
+		max_bitrate = obsqsv->pending_max_bitrate;
+		obsqsv->update_pending = false;
+	}
+	pthread_mutex_unlock(&obsqsv->update_mutex);
+
+	if (!pending)
+		return true;
+	if (!obsqsv->context)
+		return false;
+
+	obsqsv->params.nTargetBitRate = target_bitrate;
+	obsqsv->params.nMaxBitRate = max_bitrate;
+
+	/* Reset may release/reacquire the process-wide D3D allocator and update
+	 * its encoder reference count. Serialize that brief lifecycle transition,
+	 * not ordinary frame submission or surface synchronization. */
+	pthread_mutex_lock(&g_QsvLock);
+	const bool success = qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
+	pthread_mutex_unlock(&g_QsvLock);
 	return success;
 }
 
@@ -813,6 +865,11 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		return NULL;
 	}
 	obsqsv->encode_mutex_initialized = true;
+	if (pthread_mutex_init(&obsqsv->update_mutex, NULL) != 0) {
+		obs_qsv_destroy_uninitialized(obsqsv);
+		return NULL;
+	}
+	obsqsv->update_mutex_initialized = true;
 	obsqsv->encoder = encoder;
 	obsqsv->codec = codec;
 
@@ -1299,7 +1356,13 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
+	const bool update_success = obs_qsv_apply_pending_update_locked(obsqsv);
 	pthread_mutex_unlock(&obsqsv->encode_mutex);
+	if (!update_success) {
+		obs_encoder_set_last_error(obsqsv->encoder,
+					   "Quick Sync failed to apply a deferred bitrate update after the current frame.");
+		obs_encoder_signal_failure(obsqsv->encoder);
+	}
 
 	return true;
 }
@@ -1355,7 +1418,13 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
+	const bool update_success = obs_qsv_apply_pending_update_locked(obsqsv);
 	pthread_mutex_unlock(&obsqsv->encode_mutex);
+	if (!update_success) {
+		obs_encoder_set_last_error(obsqsv->encoder,
+					   "Quick Sync failed to apply a deferred bitrate update after the current frame.");
+		obs_encoder_signal_failure(obsqsv->encoder);
+	}
 
 	return true;
 }
