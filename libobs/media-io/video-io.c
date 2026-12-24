@@ -569,8 +569,8 @@ bool video_output_disconnect3(video_t *video, void (*callback)(void *param, stru
 
 	size_t idx = video_get_input_idx(video, callback, param);
 	const bool found = idx != DARRAY_INVALID;
-	if (found && drain_accepted_frames && !os_atomic_load_bool(&video->stop) &&
-	    !pthread_equal(pthread_self(), video->thread)) {
+	bool deferred_self_disconnect = false;
+	if (found && drain_accepted_frames && !os_atomic_load_bool(&video->stop)) {
 		pthread_mutex_lock(&video->data_mutex);
 		const bool queue_empty = video->available_frames == video->info.cache_size;
 		const uint64_t drain_sequence = video->next_sequence;
@@ -581,14 +581,23 @@ bool video_output_disconnect3(video_t *video, void (*callback)(void *param, stru
 			input->disconnect_pending = true;
 			input->disconnect_sequence = drain_sequence;
 
-			while (!os_atomic_load_bool(&video->stop) && video->processed_sequence < drain_sequence &&
-			       video_get_input_idx(video, callback, param) != DARRAY_INVALID)
-				pthread_cond_wait(&video->input_cond, &video->input_mutex);
+			if (pthread_equal(pthread_self(), video->thread)) {
+				/*
+				 * The IO worker cannot wait for itself. Leave the input
+				 * registered; video_output_cur_frame removes it after the
+				 * final accepted interval reaches this sequence boundary.
+				 */
+				deferred_self_disconnect = true;
+			} else {
+				while (!os_atomic_load_bool(&video->stop) && video->processed_sequence < drain_sequence &&
+				       video_get_input_idx(video, callback, param) != DARRAY_INVALID)
+					pthread_cond_wait(&video->input_cond, &video->input_mutex);
+			}
 		}
 	}
 
 	idx = video_get_input_idx(video, callback, param);
-	if (idx != DARRAY_INVALID)
+	if (idx != DARRAY_INVALID && !deferred_self_disconnect)
 		video_output_remove_input_locked(video, idx);
 
 	pthread_mutex_unlock(&video->input_mutex);
