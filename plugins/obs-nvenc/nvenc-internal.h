@@ -124,6 +124,11 @@ struct nvenc_iterative_work {
 	double psnr;
 };
 
+struct nvenc_external_lease {
+	size_t index;
+	uint64_t lease_id;
+};
+
 struct nvenc_input_request {
 	size_t input_surface_index; /* SIZE_MAX while a deferred D3D11 frame awaits a registered surface. */
 	size_t staging_surface_index; /* SIZE_MAX when input comes from a shared texture. */

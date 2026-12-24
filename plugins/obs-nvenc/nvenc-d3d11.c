@@ -511,20 +511,32 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		}
 	}
 
-	const bool released = obs_encoder_release_gpu_texture(enc->encoder, input->lease_id, input->next_key,
-						       reusable);
-	if (!released) {
-		error("Could not complete libobs texture lease %llu during NVENC input cancellation.",
-		      (unsigned long long)input->lease_id);
-		return false;
-	}
+	const uint64_t lease_id = input->lease_id;
 	if (reusable) {
+		/*
+		 * Publish the input slot as free before releasing the core lease. The
+		 * core may wake its lane worker as soon as the lease enters the
+		 * available queue, so the backend slot must already be reusable then.
+		 */
 		pthread_mutex_lock(&enc->output_mutex);
 		input->busy = false;
 		input->lease_id = 0;
 		input->mapped_res = NULL;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
+	}
+
+	const bool released = obs_encoder_release_gpu_texture(enc->encoder, lease_id, input->next_key, reusable);
+	if (!released) {
+		if (reusable) {
+			pthread_mutex_lock(&enc->output_mutex);
+			input->busy = true;
+			input->lease_id = lease_id;
+			pthread_mutex_unlock(&enc->output_mutex);
+		}
+		error("Could not complete libobs texture lease %llu during NVENC input cancellation.",
+		      (unsigned long long)lease_id);
+		return false;
 	}
 	return reusable;
 }
@@ -539,14 +551,14 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 	if (!enc || !enc->output_sync_initialized)
 		return;
 
-	DARRAY(struct { size_t index; uint64_t lease_id; }) leases;
+	DARRAY(struct nvenc_external_lease) leases;
 	da_init(leases);
 	pthread_mutex_lock(&enc->output_mutex);
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *input = &enc->input_textures.array[i];
 		if (!input->busy || !input->lease_id)
 			continue;
-		struct { size_t index; uint64_t lease_id; } lease = {i, input->lease_id};
+		struct nvenc_external_lease lease = {.index = i, .lease_id = input->lease_id};
 		da_push_back(leases, &lease);
 	}
 	pthread_mutex_unlock(&enc->output_mutex);
