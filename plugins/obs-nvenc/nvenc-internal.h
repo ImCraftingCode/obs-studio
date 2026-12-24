@@ -125,8 +125,9 @@ struct nvenc_iterative_work {
 };
 
 struct nvenc_input_request {
-	size_t input_surface_index;
+	size_t input_surface_index; /* SIZE_MAX while a deferred D3D11 frame awaits a registered surface. */
 	size_t staging_surface_index; /* SIZE_MAX when input comes from a shared texture. */
+	size_t pending_texture_index; /* D3D11-only retained input; SIZE_MAX when not deferred. */
 	int64_t pts;
 	int32_t timebase_num;
 	int32_t timebase_den;
@@ -186,6 +187,8 @@ struct nvenc_pipeline_stats {
 	uint64_t input_callbacks;
 	uint64_t texture_callback_failures;
 	uint64_t input_slots_unavailable;
+	uint64_t deferred_frames_queued;
+	uint64_t deferred_frame_queue_exhausted;
 	uint64_t keyed_mutex_timeouts;
 	uint64_t keyed_mutex_failures;
 	uint64_t requests_queued;
@@ -302,6 +305,8 @@ struct nvenc_data {
 
 #ifdef _WIN32
 	DARRAY(struct nv_texture) textures;
+	DARRAY(struct nv_pending_texture) pending_textures;
+	uint32_t pending_texture_count;
 	ID3D11Device *device;
 	ID3D11DeviceContext *context;
 #endif
@@ -385,6 +390,12 @@ struct nv_texture {
 	void *mapped_res;
 	bool busy;
 };
+
+/* A copied frame held here no longer depends on OBS's shared-texture lifetime. */
+struct nv_pending_texture {
+	ID3D11Texture2D *tex;
+	bool busy; /* Protected by output_mutex. */
+};
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -397,6 +408,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
 bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
+#ifdef _WIN32
+bool nvenc_acquire_pending_texture_slot(struct nvenc_data *enc, size_t *pending_texture_index);
+void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_texture_index);
+bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
+				struct encoder_packet *packet, bool *received_packet);
+#endif
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
 void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
