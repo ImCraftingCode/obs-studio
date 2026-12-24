@@ -486,8 +486,9 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		}
 		queued->count++;
 		video->gpu_encoder_next_sequence++;
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		/* Publish the wake before stop can destroy the semaphore. */
 		os_sem_post(video->gpu_encode_semaphore);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		goto finish;
 	}
 
@@ -589,11 +590,11 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	tf.sequence = ++video->gpu_encoder_next_sequence;
 	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
+	/* The producer remains in-flight until its semaphore publication completes. */
+	os_sem_post(video->gpu_encode_semaphore);
 	video->gpu_encoder_producers--;
 	pthread_cond_broadcast(&video->gpu_encoder_cond);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-
-	os_sem_post(video->gpu_encode_semaphore);
 
 finish:
 	return --vframe_info->count;
