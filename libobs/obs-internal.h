@@ -330,6 +330,42 @@ struct obs_tex_frame {
 	int count;
 	bool released;
 	bool sync_error_logged;
+#ifdef _WIN32
+	/* Opened on the isolated GPU fan-out device, never used by the render thread. */
+	void *dispatch_texture;
+	void *dispatch_mutex;
+#endif
+};
+
+/*
+ * One ordered execution lane per GPU texture encoder. The lane owns its
+ * texture pool and callback worker; the mix dispatcher only publishes copies.
+ */
+struct obs_gpu_encoder_lane {
+	struct obs_core_video_mix *video;
+	obs_encoder_t *encoder;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	struct deque queue;
+	struct deque available;
+	struct deque retired;
+	pthread_t thread;
+	bool mutex_initialized;
+	bool cond_initialized;
+	bool thread_started;
+	bool active;
+	bool stop_pending;
+	bool stop_requested;
+	bool overflowed;
+	bool failed;
+	bool failure_reported;
+	bool cleanup_failed;
+	const char *failure_reason;
+	uint64_t stop_sequence;
+	uint64_t dispatched_sequence;
+	uint64_t completed_sequence;
+	uint32_t surface_capacity;
+	uint32_t queue_peak;
 };
 
 struct obs_task_info {
@@ -374,10 +410,22 @@ struct obs_core_video_mix {
 	struct deque gpu_encoder_avail_queue;
 	struct deque gpu_encoder_retired_queue;
 	DARRAY(obs_encoder_t *) gpu_encoders;
+	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_lanes;
+	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_retired_lanes;
 	uint64_t gpu_encoder_next_sequence;
 	uint64_t gpu_encoder_completed_sequence;
 	uint64_t gpu_encoder_active_sequence;
 	size_t gpu_encoder_producers;
+	size_t gpu_encoder_dispatching;
+	size_t gpu_encoder_frame_bytes;
+	size_t gpu_encoder_surface_budget;
+	size_t gpu_encoder_surface_count;
+	size_t gpu_encoder_source_capacity;
+#ifdef _WIN32
+	void *gpu_dispatch_device;
+	void *gpu_dispatch_context;
+	void *gpu_dispatch_module;
+#endif
 	volatile bool gpu_encoder_overflowed;
 	volatile bool gpu_encoder_drain_requested;
 	bool gpu_encoder_failure_reported;
@@ -1438,6 +1486,8 @@ struct obs_encoder {
 	volatile long connection_generation;
 	volatile long failure_stop_generation;
 	bool gpu_texture_cleanup_failed;
+	/* The lane remains attached when backend texture cleanup must be retried. */
+	struct obs_gpu_encoder_lane *gpu_lane;
 	/* Protected by the owning video mix's gpu_encoder_mutex. */
 	bool gpu_encode_stop_pending;
 	uint64_t gpu_encode_stop_sequence;
