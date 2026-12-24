@@ -3428,10 +3428,11 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 
 		if (!encoder->info.texture_handle_only)
 			obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		if (lane) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
 			da_erase_item(video->gpu_encoder_retired_lanes, &lane);
 			encoder->gpu_lane = NULL;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			destroy_gpu_encoder_lane(video, lane);
 		}
 
@@ -3448,10 +3449,11 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 		 * them only after every backend has confirmed that its registrations are gone. */
 		if (!video->gpu_encoder_cleanup_failed && !video->gpu_encoder_lanes.num &&
 		    !video->gpu_encoder_retired_lanes.num && !video->gpu_encode_thread_initialized &&
-		    video->gpu_encoder_mutex_initialized)
+		    video->gpu_encoder_mutex_initialized) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
 			free_gpu_encoding(video);
-
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		}
 		if (!encoder->info.texture_handle_only)
 			obs_leave_graphics();
 	}
@@ -3627,9 +3629,7 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	if (cleanup_success) {
 		if (!encoder->info.texture_handle_only)
 			obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		destroy_gpu_encoder_lane(video, lane);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		if (!encoder->info.texture_handle_only)
 			obs_leave_graphics();
 	} else if (!worker_joined) {
