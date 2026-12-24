@@ -276,6 +276,7 @@ struct nvenc_data {
 	bool retention_failed; /* Protected by output_mutex; closes the lane to new source frames. */
 	uint64_t retention_stall_started_ns; /* Protected by output_mutex; one continuous pressure episode. */
 	uint64_t retention_drain_started_ns; /* Protected by output_mutex; drains already accepted lane frames. */
+	bool retention_drain_timed_out; /* Protected by output_mutex; stop repeating a failed drain wait. */
 	bool output_processing;
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
