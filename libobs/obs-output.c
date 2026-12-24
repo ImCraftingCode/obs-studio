@@ -2572,6 +2572,7 @@ static inline void start_raw_audio(obs_output_t *output)
 static void reset_packet_data(obs_output_t *output)
 {
 	output->received_audio = false;
+	output->interleaver_max_batch_size = 0;
 	output->interleaved_packet_bytes = 0;
 	output->interleaver_rejected_packets = 0;
 	output->interleaver_rejected_bytes = 0;
