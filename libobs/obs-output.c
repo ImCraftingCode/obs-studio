@@ -2346,6 +2346,34 @@ static void default_raw_video_callback(void *param, struct video_data *frame)
 	output->total_frames++;
 }
 
+/*
+ * Raw-video cache exhaustion is reported from video-io's worker while it
+ * protects its input list. Defer output shutdown so disconnect/drain cannot
+ * re-enter that same input mutex from the failure callback.
+ */
+static void raw_video_cache_failure_task(void *data)
+{
+	obs_output_t *output = data;
+
+	if (data_active(output) && !os_atomic_load_bool(&output->draining)) {
+		obs_output_set_last_error(output,
+					  "The raw video frame cache was exhausted. Previously accepted frames were drained, but new frames could not be retained.");
+		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+	}
+
+	obs_output_release(output);
+}
+
+static void raw_video_cache_failure_callback(void *param)
+{
+	obs_output_t *output = param;
+	obs_output_t *output_ref = obs_output_get_ref(output);
+	if (!output_ref)
+		return;
+
+	obs_queue_task(OBS_TASK_DESTROY, raw_video_cache_failure_task, output_ref, false);
+}
+
 static bool prepare_audio(struct obs_output *output, const struct audio_data *old, struct audio_data *new)
 {
 	if ((output->info.flags & OBS_OUTPUT_VIDEO) == 0) {
@@ -2542,7 +2570,7 @@ static void hook_data_capture(struct obs_output *output)
 	} else {
 		if (has_video)
 			start_raw_video(output->video, obs_output_get_video_conversion(output), 1,
-					default_raw_video_callback, output);
+					default_raw_video_callback, raw_video_cache_failure_callback, output);
 		if (has_audio)
 			start_raw_audio(output);
 	}
