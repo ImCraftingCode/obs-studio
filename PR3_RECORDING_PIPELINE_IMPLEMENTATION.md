@@ -105,4 +105,4 @@ Not verified in this environment:
 
 This environment has no local OBS checkout, no CMocka package and no FFmpeg development headers. A shallow clone failed because GitHub DNS resolution was unavailable. No CI workflow run or combined commit status was reported for the checked PR head. Source review and the standalone helper check are not a successful application build or integration test.
 
-The buffered writer also reports explicit `fflush` count/time at recovery barriers. These barriers move data from the C stdio buffer into the OS-managed file cache; they do not establish durable-media or power-loss guarantees because no `fsync`/`FlushFileBuffers` policy is enabled.
+The buffered writer reports explicit `fflush` count/time at recovery barriers, and the recording diagnostics dock displays average/peak write-call time separately from average/peak flush time. These barriers move data from the C stdio buffer into the OS-managed file cache; they do not establish durable-media or power-loss guarantees because no `fsync`/`FlushFileBuffers` policy is enabled.

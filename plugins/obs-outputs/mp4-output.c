@@ -753,6 +753,9 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	calldata_set_int(cd, "writer_time_ns", (long long)writer.write_time_ns);
 	calldata_set_int(cd, "writer_count", (long long)writer.write_count);
 	calldata_set_int(cd, "writer_max_time_ns", (long long)writer.max_write_time_ns);
+	calldata_set_int(cd, "writer_flush_time_ns", (long long)writer.flush_time_ns);
+	calldata_set_int(cd, "writer_flush_count", (long long)writer.flush_count);
+	calldata_set_int(cd, "writer_max_flush_time_ns", (long long)writer.max_flush_time_ns);
 	calldata_set_int(cd, "writer_producer_wait_ns", (long long)writer.producer_wait_time_ns);
 	calldata_set_int(cd, "writer_producer_wait_count", (long long)writer.producer_wait_count);
 	calldata_set_int(cd, "writer_max_producer_wait_ns", (long long)writer.max_producer_wait_ns);
@@ -848,6 +851,7 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 			 "out int writer_queued_bytes, out int writer_in_flight_bytes, "
 			 "out int writer_peak_pending_bytes, out int writer_bytes_written, "
 			 "out int writer_time_ns, out int writer_count, out int writer_max_time_ns, "
+			 "out int writer_flush_time_ns, out int writer_flush_count, out int writer_max_flush_time_ns, "
 			 "out int writer_producer_wait_ns, out int writer_producer_wait_count, "
 			 "out int writer_max_producer_wait_ns, out int writer_current_producer_wait_ns, "
 			 "out bool writer_producer_waiting, out bool writer_error, "

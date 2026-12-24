@@ -662,6 +662,9 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const uint64_t writeTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_time_ns"));
 	const uint64_t writeCount = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_count"));
 	const uint64_t maxWriteTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_max_time_ns"));
+	const uint64_t flushTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_flush_time_ns"));
+	const uint64_t flushCount = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_flush_count"));
+	const uint64_t maxFlushTimeNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_max_flush_time_ns"));
 	const uint64_t producerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_producer_wait_ns"));
 	const uint64_t producerWaitCount = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_producer_wait_count"));
 	const uint64_t maxProducerWaitNs = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_max_producer_wait_ns"));
@@ -812,10 +815,16 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const long double averageWriteMs =
 		writeCountDelta ? (long double)writeTimeDelta / (long double)writeCountDelta / 1000000.0l : 0.0l;
 	const long double peakWriteMs = (long double)maxWriteTimeNs / 1000000.0l;
+	const long double averageFlushMs =
+		flushCount ? (long double)flushTimeNs / (long double)flushCount / 1000000.0l : 0.0l;
+	const long double peakFlushMs = (long double)maxFlushTimeNs / 1000000.0l;
 	storageWriterLatency->setText(
 		QTStr("Basic.Stats.Storage.LatencyValue")
 			.arg((double)averageWriteMs, 0, 'f', 3)
-			.arg((double)peakWriteMs, 0, 'f', 3));
+			.arg((double)peakWriteMs, 0, 'f', 3)
+			.arg((double)averageFlushMs, 0, 'f', 3)
+			.arg((double)peakFlushMs, 0, 'f', 3)
+			.arg((qulonglong)flushCount));
 
 	const long double waitMs = (long double)waitTimeDelta / 1000000.0l;
 	const long double currentWaitMs = (long double)currentProducerWaitNs / 1000000.0l;
