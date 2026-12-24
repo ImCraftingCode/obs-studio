@@ -4205,11 +4205,18 @@ static bool nvenc_retry_texture_resources(struct nvenc_data *enc)
 #endif
 }
 
+struct nvenc_texture_cleanup_retry_context {
+	struct nvenc_data *enc;
+	obs_encoder_t *encoder_ref;
+};
+
 static void *nvenc_texture_cleanup_retry_thread(void *data)
 {
-	struct nvenc_data *enc = data;
-	os_set_thread_name("NVENC texture cleanup retry");
+	struct nvenc_texture_cleanup_retry_context *retry = data;
+	struct nvenc_data *enc = retry->enc;
+	obs_encoder_t *encoder_ref = retry->encoder_ref;
 	uint32_t retry_delay_ms = 250;
+	os_set_thread_name("NVENC texture cleanup retry");
 
 	for (;;) {
 		if (nvenc_abort_texture_pipeline(enc) && nvenc_retry_texture_resources(enc))
@@ -4219,22 +4226,25 @@ static void *nvenc_texture_cleanup_retry_thread(void *data)
 			retry_delay_ms = retry_delay_ms > 2500 ? 5000 : retry_delay_ms * 2;
 	}
 
-	pthread_mutex_lock(&enc->output_mutex);
-	enc->texture_cleanup_retry_started = false;
-	pthread_cond_broadcast(&enc->output_cond);
-	pthread_mutex_unlock(&enc->output_mutex);
-
 	enc->texture_cleanup_failed = false;
 
 	/*
-	 * The core may still be finishing its lane-worker join when backend
-	 * resources become releasable. Keep the encoder/backend alive until the
-	 * core confirms that it actually removed the retained lane; a fire-and-
-	 * forget clear can otherwise strand a lane after this worker exits.
+	 * Hold an explicit encoder reference independently of the retained lane.
+	 * stop_gpu_encode() can consume an earlier clear request concurrently;
+	 * without this reference it could release the lane just before this worker
+	 * enters the core API, destroying enc->encoder and this backend context.
 	 */
 	for (;;) {
-		if (obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder))
+		if (obs_encoder_clear_gpu_texture_cleanup_failure(encoder_ref)) {
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->texture_cleanup_retry_started = false;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+			bfree(retry);
+			/* This may run nvenc_destroy(); do not access enc or retry afterwards. */
+			obs_encoder_release(encoder_ref);
 			return NULL;
+		}
 		os_sleep_ms(retry_delay_ms);
 		if (retry_delay_ms < 5000)
 			retry_delay_ms = retry_delay_ms > 2500 ? 5000 : retry_delay_ms * 2;
@@ -4252,10 +4262,29 @@ static bool nvenc_start_texture_cleanup_retry(struct nvenc_data *enc)
 		return true;
 	}
 
+	obs_encoder_t *encoder_ref = obs_encoder_get_ref(enc->encoder);
+	if (!encoder_ref) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		error("Unable to retain the OBS encoder for NVENC texture-cleanup recovery.");
+		return false;
+	}
+
+	struct nvenc_texture_cleanup_retry_context *retry = bzalloc(sizeof(*retry));
+	if (!retry) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		obs_encoder_release(encoder_ref);
+		error("Unable to allocate the NVENC texture-cleanup retry context.");
+		return false;
+	}
+	retry->enc = enc;
+	retry->encoder_ref = encoder_ref;
+
 	pthread_attr_t attr;
 	int ret = pthread_attr_init(&attr);
 	if (ret != 0) {
 		pthread_mutex_unlock(&enc->output_mutex);
+		bfree(retry);
+		obs_encoder_release(encoder_ref);
 		error("Unable to initialize the NVENC texture-cleanup retry worker attributes: %s", strerror(ret));
 		return false;
 	}
@@ -4264,15 +4293,19 @@ static bool nvenc_start_texture_cleanup_retry(struct nvenc_data *enc)
 	if (ret != 0) {
 		pthread_attr_destroy(&attr);
 		pthread_mutex_unlock(&enc->output_mutex);
+		bfree(retry);
+		obs_encoder_release(encoder_ref);
 		error("Unable to configure the NVENC texture-cleanup retry worker: %s", strerror(ret));
 		return false;
 	}
 
 	pthread_t thread;
-	ret = pthread_create(&thread, &attr, nvenc_texture_cleanup_retry_thread, enc);
+	ret = pthread_create(&thread, &attr, nvenc_texture_cleanup_retry_thread, retry);
 	pthread_attr_destroy(&attr);
 	if (ret != 0) {
 		pthread_mutex_unlock(&enc->output_mutex);
+		bfree(retry);
+		obs_encoder_release(encoder_ref);
 		error("Unable to create the NVENC texture-cleanup retry worker: %s", strerror(ret));
 		return false;
 	}
