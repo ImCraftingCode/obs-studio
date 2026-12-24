@@ -115,6 +115,8 @@ bool cuda_ctx_free(struct nvenc_data *enc)
 /* ------------------------------------------------------------------------- */
 /* CUDA Surface management                                                   */
 
+static bool cuda_surface_free(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf);
+
 static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nvsurf)
 {
 	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
@@ -157,8 +159,8 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 	if (!enc->non_texture &&
 	    !cuda_error_check(enc, cu->cuStreamCreate(&nvsurf->stream, CU_STREAM_NON_BLOCKING), __FUNCTION__,
 			      "cuStreamCreate(input surface)")) {
-		cu->cuArrayDestroy(nvsurf->tex);
-		nvsurf->tex = NULL;
+		if (!cuda_surface_free(enc, nvsurf))
+			warn("Unable to clean a partially created CUDA input surface; retaining it for encoder teardown.");
 		return false;
 	}
 #endif
@@ -176,15 +178,11 @@ static bool cuda_surface_init(struct nvenc_data *enc, struct nv_cuda_surface *nv
 		res.bufferFormat = enc->surface_format;
 	}
 
-	if (NV_FAILED(nv.nvEncRegisterResource(enc->session, &res))) {
-#ifndef _WIN32
-		if (nvsurf->stream) {
-			cu->cuStreamDestroy(nvsurf->stream);
-			nvsurf->stream = NULL;
-		}
-#endif
-		cu->cuArrayDestroy(nvsurf->tex);
-		nvsurf->tex = NULL;
+	NVENCSTATUS status = nv.nvEncRegisterResource(enc->session, &res);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncRegisterResource(CUDA input surface)");
+		if (!cuda_surface_free(enc, nvsurf))
+			warn("Unable to clean a CUDA input surface after NVENC registration failed; retaining it for encoder teardown.");
 		return false;
 	}
 
@@ -329,6 +327,13 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
 		struct nv_cuda_surface buf = {0};
 		if (!cuda_surface_init(enc, &buf)) {
+			/*
+			 * Keep a descriptor for any resource the initializer could not
+			 * release. nvenc_destroy() retries it before and after session
+			 * teardown rather than losing a partially-created CUDA object.
+			 */
+			if (buf.stream || buf.tex || buf.res || buf.mapped_res)
+				da_push_back(enc->surfaces, &buf);
 			success = false;
 			break;
 		}
