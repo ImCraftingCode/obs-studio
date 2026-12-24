@@ -827,6 +827,13 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 	uint64_t service_avg_us = lane->worker_service_time_samples
 				  ? lane->worker_service_time_ns_total / lane->worker_service_time_samples / 1000
 				  : 0;
+	const char *encoder_name = lane->encoder ? lane->encoder->context.name : "(released)";
+	const uint32_t leased_capacity = lane->surface_capacity;
+	const uint32_t queue_peak = lane->queue_peak;
+	const bool worker_processing = lane->worker_processing;
+	const uint64_t callback_max_us = lane->callback_time_ns_max / 1000;
+	const uint64_t service_max_us = lane->worker_service_time_ns_max / 1000;
+	const uint64_t service_samples = lane->worker_service_time_samples;
 
 	if (!lane->overflowed && !lane->failed) {
 		if (queue_saturation)
@@ -849,38 +856,61 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 		     "available=%zu queued=%zu retired=%zu leased_capacity=%u/%u shared_lane_reserve=%zu "
 		     "worker_processing=%s queue_peak=%u callback_us(avg/max)=%llu/%llu "
 		     "service_us(avg/max)=%llu/%llu service_samples=%llu.",
-		     lane->encoder ? lane->encoder->context.name : "(released)", reason ? reason : "(unspecified)",
-		     (unsigned long long)sequence, available, queued, retired, lane->surface_capacity,
-		     GPU_ENCODE_LANE_MAX_TEXTURES, shared_reserve, lane->worker_processing ? "true" : "false",
-		     lane->queue_peak, (unsigned long long)callback_avg_us,
-		     (unsigned long long)(lane->callback_time_ns_max / 1000),
-		     (unsigned long long)service_avg_us,
-		     (unsigned long long)(lane->worker_service_time_ns_max / 1000),
-		     (unsigned long long)lane->worker_service_time_samples);
+		     encoder_name, reason ? reason : "(unspecified)",
+		     (unsigned long long)sequence, available, queued, retired, leased_capacity,
+		     GPU_ENCODE_LANE_MAX_TEXTURES, shared_reserve, worker_processing ? "true" : "false",
+		     queue_peak, (unsigned long long)callback_avg_us, (unsigned long long)callback_max_us,
+		     (unsigned long long)service_avg_us, (unsigned long long)service_max_us,
+		     (unsigned long long)service_samples);
 	}
 }
 
 #ifdef _WIN32
+/*
+ * Acquire an already leased lane surface first. If the lane is temporarily
+ * using every surface in its initial four-texture allotment, grow it from the
+ * mix-wide preallocated reserve. This is descriptor movement only: no GPU
+ * resource creation, queue allocation, waiting, or graphics-context entry.
+ *
+ * Lock order is the scheduler mutex followed by the lane mutex, matching
+ * dispatcher snapshots and mix-wide failure handling.
+ */
+static bool try_acquire_lane_surface(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane,
+				     struct obs_tex_frame *surface, uint64_t sequence, bool *eligible)
+{
+	bool acquired = false;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	pthread_mutex_lock(&lane->mutex);
+	*eligible = !lane->overflowed && !lane->failed &&
+		    (lane->active || (lane->stop_pending && sequence <= lane->stop_sequence));
+	if (*eligible) {
+		if (lane->available.size >= sizeof(*surface)) {
+			deque_pop_front(&lane->available, surface, sizeof(*surface));
+			acquired = true;
+		} else if (lane->preallocated_pool && lane->surface_capacity < GPU_ENCODE_LANE_MAX_TEXTURES &&
+			   video->gpu_encoder_lane_avail_queue.size >= sizeof(*surface)) {
+			deque_pop_front(&video->gpu_encoder_lane_avail_queue, surface, sizeof(*surface));
+			lane->surface_capacity++;
+			acquired = true;
+		}
+	}
+	pthread_mutex_unlock(&lane->mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return acquired;
+}
+
 static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane,
 				    const struct obs_tex_frame *source)
 {
 	struct obs_tex_frame surface = {0};
-	bool eligible;
-	pthread_mutex_lock(&lane->mutex);
-	eligible = !lane->overflowed && !lane->failed &&
-		   (lane->active || (lane->stop_pending && source->sequence <= lane->stop_sequence));
-	if (!eligible) {
-		pthread_mutex_unlock(&lane->mutex);
-		return true;
-	}
-	if (lane->available.size < sizeof(surface)) {
-		pthread_mutex_unlock(&lane->mutex);
+	bool eligible = false;
+	if (!try_acquire_lane_surface(video, lane, &surface, source->sequence, &eligible)) {
+		if (!eligible)
+			return true;
 		mark_lane_overflow(lane, source->sequence,
 				   "This encoder's isolated GPU texture pool is saturated. Its accepted frames will drain before it is stopped.", true);
 		return false;
 	}
-	deque_pop_front(&lane->available, &surface, sizeof(surface));
-	pthread_mutex_unlock(&lane->mutex);
 
 	IDXGIKeyedMutex *keyed_mutex = (IDXGIKeyedMutex *)surface.dispatch_mutex;
 	/*
