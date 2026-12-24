@@ -2188,8 +2188,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "retention_wait_timeouts=%llu retention_drain_timeouts=%llu "
 	     "input_slots_unavailable=%llu deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu "
 	     "keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
-	     "requests_queued=%llu submission_requests_started=%llu encode_picture_attempts=%llu "
-	     "submissions_accepted=%llu need_more_input=%llu submission_busy=%llu submission_errors=%llu "
+	     "requests_queued=%llu submission_requests_started=%llu unsubmitted_requests_abandoned=%llu "
+	     "encode_picture_attempts=%llu submissions_accepted=%llu need_more_input=%llu submission_busy=%llu "
+	     "submission_errors=%llu "
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
@@ -2213,6 +2214,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.keyed_mutex_failures,
 	     (unsigned long long)stats.requests_queued,
 	     (unsigned long long)stats.submission_requests_started,
+	     (unsigned long long)stats.submission_requests_abandoned,
 	     (unsigned long long)stats.encode_picture_attempts,
 	     (unsigned long long)stats.submissions_accepted,
 	     (unsigned long long)stats.submissions_need_more_input,
@@ -3911,6 +3913,20 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 			error("Unable to detach exited NVENC submission worker: %s", strerror(detach_ret));
 	}
 	enc->submit_thread_started = false;
+
+	/*
+	 * Requests remaining here were accepted into the bounded backend queue but
+	 * never crossed the NVENC submission boundary. Count them separately from
+	 * driver-accepted buffers before releasing their producer-owned slots.
+	 */
+	pthread_mutex_lock(&enc->output_mutex);
+	const size_t abandoned_requests = enc->submit_queue.num;
+	enc->pipeline_stats.submission_requests_abandoned += abandoned_requests;
+	pthread_mutex_unlock(&enc->output_mutex);
+	if (abandoned_requests) {
+		warn("NVENC stopped with %zu queued input request(s) not submitted to the driver; counted as abandoned.",
+		     abandoned_requests);
+	}
 
 	/* Failed submissions may leave requests staged but never accepted by NVENC.
 	 * Release producer-owned pinned staging and input surfaces only after the

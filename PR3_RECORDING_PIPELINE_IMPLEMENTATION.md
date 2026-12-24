@@ -38,7 +38,7 @@ The ownership sequence is:
 
 1. The lane worker acquires the texture's keyed mutex and queues an input request to the NVENC submission worker.
 2. The submission worker maps the registered external D3D11 resource and submits it to NVENC.
-3. A transient `NV_ENC_ERR_ENCODER_BUSY` leaves the input mapped and leased while the submission worker retries. Each completed output resets a 20-second no-progress timer; steady completion progress can therefore continue beyond 100 retries, while a continuous stall remains a terminal encoder failure. Busy retry policy tests cover the timeout boundary and progress reset. It is not treated as a successful submission.
+3. A transient `NV_ENC_ERR_ENCODER_BUSY` leaves the input mapped and leased while the submission worker retries. Each completed output resets a 20-second no-progress timer; steady completion progress can therefore continue beyond 100 retries, while a continuous stall remains a terminal encoder failure. Busy retry policy tests cover the timeout boundary and progress reset. It is not treated as a successful submission. If a terminal failure stops the submission worker with requests still queued, those unsubmitted requests are counted separately as `unsubmitted_requests_abandoned` in the final pipeline summary.
 4. The completion worker waits for the output event, locks/copies/unlocks the bitstream, unmaps the external input, releases the keyed mutex and completes the libobs lease.
 5. Only after that completion does libobs make the lane texture reusable. Failed unmap or uncertain ownership retires the texture; it is not speculatively reused.
 
