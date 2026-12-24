@@ -370,6 +370,9 @@ struct obs_gpu_encoder_lane {
 	uint64_t callback_time_ns_total;
 	uint64_t callback_time_ns_max;
 	uint64_t callback_time_samples;
+	uint64_t worker_service_time_ns_total;
+	uint64_t worker_service_time_ns_max;
+	uint64_t worker_service_time_samples;
 	uint64_t dispatch_failures;
 	uint64_t queue_saturations;
 	uint64_t callback_failures;
