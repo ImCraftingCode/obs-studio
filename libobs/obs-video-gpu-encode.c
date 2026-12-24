@@ -350,7 +350,7 @@ static void *gpu_encoder_lane_thread(void *data)
 #endif
 				pthread_mutex_lock(&lane->mutex);
 #ifdef _WIN32
-				if (lane->preallocated_pool && !lane->queue.size) {
+				if (lane->preallocated_pool && !lane->queue.size && !lane->surface_dispatching) {
 					while (lane->surface_capacity > GPU_ENCODE_LANE_INITIAL_TEXTURES &&
 					       lane->available.size >= sizeof(frame)) {
 						struct obs_tex_frame excess = {0};
@@ -459,7 +459,7 @@ static void *gpu_encoder_lane_thread(void *data)
 				frame.lock_key = next_key;
 				frame.released = true;
 #ifdef _WIN32
-				if (lane->preallocated_pool && !lane->queue.size) {
+				if (lane->preallocated_pool && !lane->queue.size && !lane->surface_dispatching) {
 					while (lane->surface_capacity > GPU_ENCODE_LANE_INITIAL_TEXTURES &&
 					       lane->available.size >= sizeof(frame)) {
 						struct obs_tex_frame excess = {0};
@@ -861,6 +861,7 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 	size_t available = lane->available.size / sizeof(struct obs_tex_frame);
 	size_t queued = lane->queue.size / sizeof(struct obs_tex_frame);
 	size_t retired = lane->retired.size / sizeof(struct obs_tex_frame);
+	uint32_t surface_dispatching = lane->surface_dispatching;
 	size_t shared_reserve = video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
 	uint64_t callback_avg_us = lane->callback_time_samples
 				   ? lane->callback_time_ns_total / lane->callback_time_samples / 1000
@@ -894,11 +895,11 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 	if (report) {
 		blog(LOG_ERROR,
 		     "GPU encoder lane '%s' entering draining failure: reason='%s' source_sequence=%llu "
-		     "available=%zu queued=%zu retired=%zu leased_capacity=%u/%u shared_lane_reserve=%zu "
+		     "available=%zu queued=%zu retired=%zu dispatcher_owned=%u leased_capacity=%u/%u shared_lane_reserve=%zu "
 		     "worker_processing=%s queue_peak=%u callback_us(avg/max)=%llu/%llu "
 		     "service_us(avg/max)=%llu/%llu service_samples=%llu.",
 		     encoder_name, reason ? reason : "(unspecified)",
-		     (unsigned long long)sequence, available, queued, retired, leased_capacity,
+		     (unsigned long long)sequence, available, queued, retired, surface_dispatching, leased_capacity,
 		     GPU_ENCODE_LANE_MAX_TEXTURES, shared_reserve, worker_processing ? "true" : "false",
 		     queue_peak, (unsigned long long)callback_avg_us, (unsigned long long)callback_max_us,
 		     (unsigned long long)service_avg_us, (unsigned long long)service_max_us,
@@ -927,11 +928,13 @@ static bool try_acquire_lane_surface(struct obs_core_video_mix *video, struct ob
 	if (*eligible) {
 		if (lane->available.size >= sizeof(*surface)) {
 			deque_pop_front(&lane->available, surface, sizeof(*surface));
+			lane->surface_dispatching++;
 			acquired = true;
 		} else if (lane->preallocated_pool && lane->surface_capacity < GPU_ENCODE_LANE_MAX_TEXTURES &&
 			   video->gpu_encoder_lane_avail_queue.size >= sizeof(*surface)) {
 			deque_pop_front(&video->gpu_encoder_lane_avail_queue, surface, sizeof(*surface));
 			lane->surface_capacity++;
+			lane->surface_dispatching++;
 			acquired = true;
 		}
 	}
@@ -962,7 +965,10 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	 */
 	if (!surface.released || !keyed_mutex || !surface.dispatch_texture || surface.lock_key == UINT64_MAX) {
 		pthread_mutex_lock(&lane->mutex);
+		if (lane->surface_dispatching)
+			lane->surface_dispatching--;
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_cond_broadcast(&lane->cond);
 		pthread_mutex_unlock(&lane->mutex);
 		mark_lane_overflow(lane, source->sequence,
 				   "The isolated GPU input texture has invalid ownership state.", false);
@@ -976,7 +982,10 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 		     lane->encoder->context.name, (unsigned long long)surface.lock_key,
 		     (unsigned long long)source->sequence, (unsigned long)acquire_hr);
 		pthread_mutex_lock(&lane->mutex);
+		if (lane->surface_dispatching)
+			lane->surface_dispatching--;
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_cond_broadcast(&lane->cond);
 		pthread_mutex_unlock(&lane->mutex);
 		mark_lane_overflow(lane, source->sequence,
 				   "The isolated GPU input texture could not be acquired at its expected keyed-mutex boundary.", false);
@@ -991,7 +1000,10 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	const HRESULT release_hr = keyed_mutex->lpVtbl->ReleaseSync(keyed_mutex, next_key);
 	if (release_hr != S_OK) {
 		pthread_mutex_lock(&lane->mutex);
+		if (lane->surface_dispatching)
+			lane->surface_dispatching--;
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_cond_broadcast(&lane->cond);
 		pthread_mutex_unlock(&lane->mutex);
 		mark_lane_overflow(lane, source->sequence,
 				   "The isolated GPU input texture could not return ownership after fan-out.", false);
@@ -1005,6 +1017,8 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	surface.count = 1;
 
 	pthread_mutex_lock(&lane->mutex);
+	if (lane->surface_dispatching)
+		lane->surface_dispatching--;
 	if (lane->overflowed || lane->failed || (lane->stop_pending && source->sequence > lane->stop_sequence)) {
 		deque_push_back(&lane->available, &surface, sizeof(surface));
 	} else {
