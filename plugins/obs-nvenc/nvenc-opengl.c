@@ -108,39 +108,34 @@ unmap:
 	return success;
 }
 
-static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint tex[2], struct nv_cuda_surface *surf)
+static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint tex[2],
+				   CUarray destination, CUstream stream)
 {
 	bool success = true;
 	CUgraphicsResource mapped_tex[2] = {0};
 	CUarray mapped_cuda;
-
-	if (!surf->stream || !get_res_for_tex_ids(enc, tex[0], tex[1], &mapped_tex[0], &mapped_tex[1]))
+	if (!destination || !stream || !get_res_for_tex_ids(enc, tex[0], tex[1], &mapped_tex[0], &mapped_tex[1]))
 		return false;
-
-	if (!cuda_error_check(enc, cu->cuGraphicsMapResources(2, mapped_tex, surf->stream), __FUNCTION__,
+	if (!cuda_error_check(enc, cu->cuGraphicsMapResources(2, mapped_tex, stream), __FUNCTION__,
 			      "cuGraphicsMapResources"))
 		return false;
-
 	CUDA_MEMCPY2D m = {0};
 	m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
 	m.srcMemoryType = CU_MEMORYTYPE_ARRAY;
-	m.dstArray = surf->tex;
+	m.dstArray = destination;
 	m.WidthInBytes = p010 ? enc->cx * 2 : enc->cx;
 	m.Height = enc->cy;
-
-	/* Both copies and the unmap share one stream. CUDA orders prior graphics
-	 * work before these copies and later graphics access after the unmap. */
+	/* Copies and unmap share one stream, preserving source ownership ordering. */
 	if (!cuda_error_check(enc, cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[0], 0, 0),
 			      __FUNCTION__, "cuGraphicsSubResourceGetMappedArray(Y)")) {
 		success = false;
 		goto unmap;
 	}
 	m.srcArray = mapped_cuda;
-	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, surf->stream), __FUNCTION__, "cuMemcpy2DAsync(Y)")) {
+	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, stream), __FUNCTION__, "cuMemcpy2DAsync(Y)")) {
 		success = false;
 		goto unmap;
 	}
-
 	if (!cuda_error_check(enc, cu->cuGraphicsSubResourceGetMappedArray(&mapped_cuda, mapped_tex[1], 0, 0),
 			      __FUNCTION__, "cuGraphicsSubResourceGetMappedArray(UV)")) {
 		success = false;
@@ -149,22 +144,18 @@ static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint
 	m.srcArray = mapped_cuda;
 	m.dstY += enc->cy;
 	m.Height = enc->cy / 2;
-	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, surf->stream), __FUNCTION__, "cuMemcpy2DAsync(UV)"))
+	if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&m, stream), __FUNCTION__, "cuMemcpy2DAsync(UV)"))
 		success = false;
-
 unmap:
-	if (!cuda_error_check(enc, cu->cuGraphicsUnmapResources(2, mapped_tex, surf->stream), __FUNCTION__,
+	if (!cuda_error_check(enc, cu->cuGraphicsUnmapResources(2, mapped_tex, stream), __FUNCTION__,
 			      "cuGraphicsUnmapResources")) {
 		success = false;
-		/* Unmap failure leaves source ownership uncertain. Do not reuse this
-		 * CUDA/GL resource pair; teardown drains the stream off the graphics thread. */
 		pthread_mutex_lock(&enc->output_mutex);
 		enc->output_failed = true;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 		error("CUDA/OpenGL resource unmap failed; stopping further NVENC submissions.");
 	}
-
 	return success;
 }
 
@@ -173,11 +164,11 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 			  bool *texture_returned, bool *frame_submitted)
 {
 	struct nvenc_data *enc = data;
-	struct nv_cuda_surface *surf;
 	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
 	GLuint input_tex[2];
-	size_t input_surface_index = 0;
-
+	size_t input_surface_index = SIZE_MAX;
+	size_t staging_surface_index = SIZE_MAX;
+	bool deferred = false;
 	*texture_returned = false;
 	*frame_submitted = false;
 	if (!tex || !tex->tex[0]) {
@@ -187,37 +178,63 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 		return false;
 	}
 	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		/*
-		 * This callback runs on OBS's dedicated GPU-encode worker. Preserve
-		 * the current shared GL frame until a CUDA/NVENC input surface is
-		 * released; never claim it was accepted while silently omitting it.
-		 * The render thread and UI do not wait here.
-		 */
-		if (!nvenc_wait_acquire_input_slot(enc, &input_surface_index)) {
+		/* Do not hold OBS's shared GPU worker while waiting for NVENC ownership.
+		 * Retain this frame in a bounded device-local staging slot instead. */
+		if (!nvenc_acquire_staging_slot(enc, &staging_surface_index)) {
+			nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+			obs_encoder_set_last_error(enc->encoder,
+				"CUDA/OpenGL deferred staging capacity was exhausted before the current frame could be retained. Recording was stopped rather than silently dropping it.");
 			*next_key = lock_key;
 			*texture_returned = true;
 			return false;
 		}
+		deferred = true;
 	}
-	surf = &enc->surfaces.array[input_surface_index];
-
-	CU_FAILED(cu->cuCtxPushCurrent(enc->cu_ctx))
+	CUarray destination = deferred ? enc->staging_surfaces.array[staging_surface_index].device_array
+				       : enc->surfaces.array[input_surface_index].tex;
+	CUstream stream = deferred ? enc->staging_surfaces.array[staging_surface_index].stream
+				   : enc->surfaces.array[input_surface_index].stream;
+	if (!destination || !stream ||
+	    !cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__, "cuCtxPushCurrent")) {
+		if (deferred)
+			nvenc_release_staging_slot(enc, staging_surface_index);
+		else
+			nvenc_release_input_slot(enc, input_surface_index);
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+		obs_encoder_set_last_error(enc->encoder, "Unable to prepare CUDA/OpenGL input staging resources.");
+		*next_key = lock_key;
+		*texture_returned = true;
+		return false;
+	}
 	obs_enter_graphics();
 	input_tex[0] = *(GLuint *)gs_texture_get_obj(tex->tex[0]);
 	input_tex[1] = *(GLuint *)gs_texture_get_obj(tex->tex[1]);
-	bool success = copy_tex_data(enc, p010, input_tex, surf);
+	bool success = copy_tex_data(enc, p010, input_tex, destination, stream);
 	obs_leave_graphics();
-	CU_FAILED(cu->cuCtxPopCurrent(NULL))
-
+	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
+		success = false;
 	if (!success) {
+		/* A failed asynchronous copy must drain before its slot is reusable. */
+		const bool drained = deferred ? cuda_wait_for_staging(enc, staging_surface_index)
+					      : cuda_wait_for_surface(enc, input_surface_index);
+		if (drained) {
+			if (deferred)
+				nvenc_release_staging_slot(enc, staging_surface_index);
+			else
+				nvenc_release_input_slot(enc, input_surface_index);
+		} else {
+			pthread_mutex_lock(&enc->output_mutex);
+			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->output_cond);
+			pthread_mutex_unlock(&enc->output_mutex);
+		}
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		nvenc_release_input_slot(enc, input_surface_index);
 		return false;
 	}
-
 	*texture_returned = true;
-	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, 0, packet,
-					 received_packet);
+	const bool queued = deferred
+			    ? nvenc_queue_input_staged_deferred(enc, staging_surface_index, pts, packet, received_packet)
+			    : nvenc_queue_input(enc, input_surface_index, pts, 0, packet, received_packet);
 	*frame_submitted = queued;
 	if (!queued)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);

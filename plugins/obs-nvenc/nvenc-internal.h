@@ -138,6 +138,7 @@ struct nvenc_input_request {
 struct nvenc_staging_surface {
 	uint8_t *host_buffer;
 	size_t host_buffer_size;
+	CUarray device_array; /* Device-local retained source for deferred OpenGL input. */
 	size_t plane_offset[3];
 	size_t plane_pitch[3];
 	size_t plane_row_bytes[3];

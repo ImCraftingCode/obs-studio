@@ -197,26 +197,28 @@ static bool cuda_staging_surface_free(struct nvenc_data *enc, struct nvenc_stagi
 {
 	if (!enc || !staging)
 		return false;
-
 	if (staging->stream &&
 	    !cuda_error_check(enc, cu->cuStreamSynchronize(staging->stream), __FUNCTION__,
 			      "cuStreamSynchronize(staging destroy)"))
 		return false;
-
 	if (staging->host_registered) {
 		if (!cuda_error_check(enc, cu->cuMemHostUnregister(staging->host_buffer), __FUNCTION__,
 				      "cuMemHostUnregister(staging buffer)"))
 			return false;
 		staging->host_registered = false;
 	}
-
 	if (staging->stream) {
 		if (!cuda_error_check(enc, cu->cuStreamDestroy(staging->stream), __FUNCTION__,
 				      "cuStreamDestroy(staging buffer)"))
 			return false;
 		staging->stream = NULL;
 	}
-
+	if (staging->device_array) {
+		if (!cuda_error_check(enc, cu->cuArrayDestroy(staging->device_array), __FUNCTION__,
+				      "cuArrayDestroy(deferred OpenGL staging)"))
+			return false;
+		staging->device_array = NULL;
+	}
 	bfree(staging->host_buffer);
 	staging->host_buffer = NULL;
 	staging->host_buffer_size = 0;
@@ -264,6 +266,49 @@ fail:
 	return false;
 }
 
+static bool cuda_texture_staging_surface_init(struct nvenc_data *enc, struct nvenc_staging_surface *staging)
+{
+	if (!enc || !staging)
+		return false;
+	const bool ten_bit = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+	struct nvenc_frame_staging_layout layout = {0};
+	if (!nvenc_frame_staging_layout_init(enc->cx, enc->cy, ten_bit ? 2U : 1U, false, &layout)) {
+		NV_FAIL("Invalid dimensions for the bounded OpenGL texture staging pool.");
+		return false;
+	}
+	size_t array_height = 0;
+	for (uint32_t plane = 0; plane < layout.plane_count; plane++) {
+		if (layout.plane_rows[plane] > SIZE_MAX - array_height)
+			return false;
+		array_height += layout.plane_rows[plane];
+	}
+	if (!array_height || array_height > UINT32_MAX)
+		return false;
+	CUDA_ARRAY3D_DESCRIPTOR desc = {0};
+	desc.Width = enc->cx;
+	desc.Height = array_height;
+	desc.Depth = 0;
+	desc.Format = ten_bit ? CU_AD_FORMAT_UNSIGNED_INT16 : CU_AD_FORMAT_UNSIGNED_INT8;
+	desc.NumChannels = 1;
+	desc.Flags = CUDA_ARRAY3D_SURFACE_LDST | CUDA_ARRAY3D_VIDEO_ENCODE_DECODE;
+	if (!cuda_error_check(enc, cu->cuArray3DCreate(&staging->device_array, &desc), __FUNCTION__,
+			      "cuArray3DCreate(deferred OpenGL staging)"))
+		goto fail;
+	staging->plane_count = layout.plane_count;
+	memcpy(staging->plane_offset, layout.plane_offset, sizeof(staging->plane_offset));
+	memcpy(staging->plane_pitch, layout.plane_pitch, sizeof(staging->plane_pitch));
+	memcpy(staging->plane_row_bytes, layout.plane_row_bytes, sizeof(staging->plane_row_bytes));
+	memcpy(staging->plane_rows, layout.plane_rows, sizeof(staging->plane_rows));
+	if (!cuda_error_check(enc, cu->cuStreamCreate(&staging->stream, CU_STREAM_NON_BLOCKING), __FUNCTION__,
+			      "cuStreamCreate(deferred OpenGL staging)"))
+		goto fail;
+	return true;
+fail:
+	if (!cuda_staging_surface_free(enc, staging))
+		warn("CUDA texture staging cleanup failed during initialization; retaining it for encoder teardown.");
+	return false;
+}
+
 bool cuda_init_surfaces(struct nvenc_data *enc)
 {
 	switch (enc->in_format) {
@@ -290,33 +335,40 @@ bool cuda_init_surfaces(struct nvenc_data *enc)
 		da_push_back(enc->surfaces, &buf);
 	}
 
-	/* Keep pinned host memory bounded independently of the NVENC input ring.
-	 * The pool is capped at 64 MiB in total (or one frame when a single source
-	 * frame itself exceeds that budget), with at most three queue slots. */
-	if (success && enc->non_texture) {
-		const bool ten_bit = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
-		const bool yuv444 = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
+	/* Bound retained source staging independently of the NVENC input ring.
+	 * CPU input uses pinned host buffers; OpenGL texture input uses device-local
+	 * CUDA arrays so the shared OBS texture can be returned while input surfaces
+	 * are busy. The pool is capped at 64 MiB or one irreducible frame, with at
+	 * most three staging slots. */
+	if (success) {
+		const bool texture_input = !enc->non_texture;
+		const bool ten_bit = texture_input
+				     ? obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010)
+				     : enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+		const bool yuv444 = !texture_input && enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV444;
 		struct nvenc_frame_staging_layout layout = {0};
 		if (!nvenc_frame_staging_layout_init(enc->cx, enc->cy, ten_bit ? 2U : 1U, yuv444, &layout)) {
-			NV_FAIL("Invalid dimensions for the CUDA input staging pool.");
+			NV_FAIL("Invalid dimensions for the bounded CUDA input staging pool.");
 			success = false;
 		} else {
-			const size_t pinned_memory_budget = 64U * 1024U * 1024U;
+			const size_t staging_memory_budget = 64U * 1024U * 1024U;
 			enc->staging_surface_count =
 				nvenc_frame_staging_slot_count(layout.total_size, enc->input_surface_count,
-						       pinned_memory_budget);
+						       staging_memory_budget);
 			da_reserve(enc->staging_surfaces, enc->staging_surface_count);
-			/* An input request can outlive its short-lived staging slot while
-			 * NVENC retries a busy submission. Bound queue capacity by the input
-			 * surface count, not the smaller staging pool, so the video-IO
-			 * callback never reallocates the queue while a worker owns a request. */
-			da_reserve(enc->submit_queue, enc->input_surface_count);
+			/* The queue can hold both input-ring requests and deferred staging
+			 * requests; reserve the sum so producer callbacks never reallocate it. */
+			const size_t request_capacity =
+				(size_t)enc->input_surface_count + (size_t)enc->staging_surface_count;
+			da_reserve(enc->submit_queue, request_capacity);
 			for (uint32_t i = 0; i < enc->staging_surface_count; i++) {
 				struct nvenc_staging_surface staging = {0};
-				if (!cuda_staging_surface_init(enc, &staging)) {
-					/* Preserve any resource that failed to clean up so teardown
-					 * can retry unregistering or destroying it. */
-					if (staging.host_buffer || staging.host_registered || staging.stream)
+				const bool initialized = enc->non_texture
+							 ? cuda_staging_surface_init(enc, &staging)
+							 : cuda_texture_staging_surface_init(enc, &staging);
+				if (!initialized) {
+					if (staging.host_buffer || staging.host_registered || staging.stream ||
+					    staging.device_array)
 						da_push_back(enc->staging_surfaces, &staging);
 					success = false;
 					break;
@@ -644,7 +696,7 @@ bool cuda_free_surfaces(struct nvenc_data *enc)
 		}
 		for (size_t i = 0; i < enc->staging_surfaces.num; i++) {
 			const struct nvenc_staging_surface *staging = &enc->staging_surfaces.array[i];
-			if (staging->stream || staging->host_buffer || staging->host_registered)
+			if (staging->stream || staging->host_buffer || staging->host_registered || staging->device_array)
 				return false;
 		}
 		return true;
@@ -698,38 +750,42 @@ bool cuda_copy_staged_frame(struct nvenc_data *enc, size_t input_surface_index, 
 {
 	if (!enc || input_surface_index >= enc->surfaces.num || staging_index >= enc->staging_surfaces.num)
 		return false;
-
 	struct nv_cuda_surface *surface = &enc->surfaces.array[input_surface_index];
 	struct nvenc_staging_surface *staging = &enc->staging_surfaces.array[staging_index];
-	if (!surface->tex || !staging->host_buffer || !staging->host_registered || !staging->stream ||
-	    !staging->plane_count)
+	const bool device_staged = staging->device_array != NULL;
+	const bool host_staged = staging->host_buffer && staging->host_registered;
+	if (!surface->tex || !staging->stream || !staging->plane_count ||
+	    (!device_staged && !host_staged))
 		return false;
-
 	if (!cuda_error_check(enc, cu->cuCtxPushCurrent(enc->cu_ctx), __FUNCTION__,
 			      "cuCtxPushCurrent(staged frame copy)"))
 		return false;
-
 	bool success = true;
 	size_t destination_y = 0;
 	for (uint32_t plane = 0; plane < staging->plane_count; plane++) {
 		CUDA_MEMCPY2D copy = {0};
-		copy.srcMemoryType = CU_MEMORYTYPE_HOST;
-		copy.srcHost = staging->host_buffer + staging->plane_offset[plane];
-		copy.srcPitch = staging->plane_pitch[plane];
 		copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
 		copy.dstArray = surface->tex;
 		copy.dstY = destination_y;
 		copy.WidthInBytes = staging->plane_row_bytes[plane];
 		copy.Height = staging->plane_rows[plane];
-
+		if (device_staged) {
+			copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+			copy.srcArray = staging->device_array;
+			copy.srcY = destination_y;
+		} else {
+			copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+			copy.srcHost = staging->host_buffer + staging->plane_offset[plane];
+			copy.srcPitch = staging->plane_pitch[plane];
+		}
 		if (!cuda_error_check(enc, cu->cuMemcpy2DAsync(&copy, staging->stream), __FUNCTION__,
-				      "cuMemcpy2DAsync(staged input)")) {
+				      device_staged ? "cuMemcpy2DAsync(deferred texture promotion)"
+						    : "cuMemcpy2DAsync(staged input)")) {
 			success = false;
 			break;
 		}
 		destination_y += staging->plane_rows[plane];
 	}
-
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__,
 			      "cuCtxPopCurrent(staged frame copy)"))
 		success = false;

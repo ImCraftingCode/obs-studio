@@ -2764,7 +2764,7 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
 
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index)
 {
-	if (!enc || !staging_surface_index || !enc->non_texture)
+	if (!enc || !staging_surface_index || !enc->staging_surfaces.num)
 		return false;
 
 	pthread_mutex_lock(&enc->output_mutex);
