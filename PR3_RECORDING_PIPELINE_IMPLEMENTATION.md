@@ -95,7 +95,7 @@ Committed deterministic logic checks include:
 - signed rational encoder timestamp conversion, fractional-FPS and frame-rate-divisor coverage in `test_packet_timebase`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
-The GPU budget selection helper, output-interleaver helper, and NVENC busy-timeout policy were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka or NVENC plugin targets.
+The GPU budget selection helper, output-interleaver helper, NVENC busy-timeout policy, and rational packet-timebase conversion helper were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. The timestamp helper check covered 14 cases, including 30000/1001 and 60000/1001 rates, frame-rate-divisor steps, negative DTS, invalid rational values and signed saturation. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka or NVENC plugin targets.
 
 Not verified in this environment:
 
