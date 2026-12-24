@@ -4225,8 +4225,20 @@ static void *nvenc_texture_cleanup_retry_thread(void *data)
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	enc->texture_cleanup_failed = false;
-	obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
-	return NULL;
+
+	/*
+	 * The core may still be finishing its lane-worker join when backend
+	 * resources become releasable. Keep the encoder/backend alive until the
+	 * core confirms that it actually removed the retained lane; a fire-and-
+	 * forget clear can otherwise strand a lane after this worker exits.
+	 */
+	for (;;) {
+		if (obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder))
+			return NULL;
+		os_sleep_ms(retry_delay_ms);
+		if (retry_delay_ms < 5000)
+			retry_delay_ms = retry_delay_ms > 2500 ? 5000 : retry_delay_ms * 2;
+	}
 }
 
 static bool nvenc_start_texture_cleanup_retry(struct nvenc_data *enc)

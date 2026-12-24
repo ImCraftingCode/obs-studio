@@ -3552,18 +3552,18 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	return success;
 }
-void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
+bool obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 {
 	if (!obs_encoder_valid(encoder, "obs_encoder_clear_gpu_texture_cleanup_failure") ||
 	    encoder->info.type != OBS_ENCODER_VIDEO)
-		return;
+		return false;
 
 	/* A failed encoder-only mix may already be detached from encoder->media. */
 	struct obs_gpu_encoder_lane *retained_lane = encoder->gpu_lane;
 	struct obs_core_video_mix *video =
 		retained_lane ? retained_lane->video : (encoder->media ? get_mix_for_video(encoder->media) : NULL);
 	if (!video)
-		return;
+		return encoder->gpu_lane == NULL;
 	obs_canvas_t *retained_canvas = video->canvas;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
@@ -3576,11 +3576,12 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	if (stop_pending) {
 		encoder->gpu_texture_cleanup_clear_requested = true;
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-		return;
+		return false;
 	}
 	if (!encoder->gpu_texture_cleanup_failed) {
+		const bool released = encoder->gpu_lane == NULL;
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-		return;
+		return released;
 	}
 	encoder->gpu_texture_cleanup_clear_requested = false;
 	if (encoder->gpu_texture_cleanup_failed) {
@@ -3597,7 +3598,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			blog(LOG_ERROR, "Retaining encoder lane '%s' because its worker join is incomplete.",
 			     encoder->context.name);
 			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-			return;
+			return false;
 		}
 
 		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
@@ -3673,6 +3674,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 		if (mix_freed && retained_canvas && retained_canvas->destroy_pending)
 			obs_canvas_release(retained_canvas);
 	}
+
+	return true;
 }
 
 void activate_gpu_encode(obs_encoder_t *encoder)
