@@ -54,8 +54,9 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
-#define GPU_ENCODE_LANE_MAX_TEXTURES 4
-#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES (GPU_ENCODE_LANE_MAX_TEXTURES * 4)
+#define GPU_ENCODE_LANE_INITIAL_TEXTURES 4
+#define GPU_ENCODE_LANE_MAX_TEXTURES 16
+#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES GPU_ENCODE_LANE_MAX_TEXTURES
 #define NBSP "\xC2\xA0"
 
 #ifdef _WIN32
@@ -340,6 +341,7 @@ static void *gpu_encoder_lane_thread(void *data)
 			lane->worker_processing = true;
 			pthread_mutex_unlock(&lane->mutex);
 
+			const uint64_t worker_service_start_ns = os_gettime_ns();
 			profile_start(profile_name);
 			if (!lane_prepare_frame(lane, &frame)) {
 				/* No callback acquired this lane surface. Return it at the same key. */
@@ -410,6 +412,7 @@ static void *gpu_encoder_lane_thread(void *data)
 			}
 
 			send_off_encoder_packet_gpu(encoder, success && texture_returned, received, &packet);
+			const uint64_t worker_service_ns = os_gettime_ns() - worker_service_start_ns;
 			if (frame_submitted)
 				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 
@@ -418,6 +421,10 @@ static void *gpu_encoder_lane_thread(void *data)
 			lane->callback_time_samples++;
 			if (callback_time_ns > lane->callback_time_ns_max)
 				lane->callback_time_ns_max = callback_time_ns;
+			lane->worker_service_time_ns_total += worker_service_ns;
+			lane->worker_service_time_samples++;
+			if (worker_service_ns > lane->worker_service_time_ns_max)
+				lane->worker_service_time_ns_max = worker_service_ns;
 			if (!success || !ownership_returned)
 				lane->callback_failures++;
 			if (ownership_returned) {
@@ -502,9 +509,9 @@ static bool reserve_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	const size_t available = video->gpu_encoder_lane_avail_queue.size / sizeof(frame);
-	const size_t capacity = available < GPU_ENCODE_LANE_MAX_TEXTURES
+	const size_t capacity = available < GPU_ENCODE_LANE_INITIAL_TEXTURES
 				? available
-					: GPU_ENCODE_LANE_MAX_TEXTURES;
+					: GPU_ENCODE_LANE_INITIAL_TEXTURES;
 	if (capacity >= GPU_ENCODE_LANE_MIN_TEXTURES) {
 		for (size_t i = 0; i < capacity; i++) {
 			deque_pop_front(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
@@ -579,6 +586,10 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 #ifndef _WIN32
 	size_t surface_count = 0;
 #endif
+	/* Reserve the full per-lane limit before frame dispatch. The dispatcher
+	 * may lease more of the mix-wide preallocated reserve when a lane's initial
+	 * four surfaces are occupied; that growth must never allocate on the
+	 * dispatcher or render threads. */
 	deque_reserve(&lane->available, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->queue, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->retired, GPU_ENCODE_LANE_MAX_TEXTURES);
@@ -793,7 +804,30 @@ obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct
 static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t sequence, const char *reason,
 				 bool queue_saturation)
 {
+	if (!lane || !lane->video)
+		return;
+
+	/*
+	 * Lock in the scheduler's global-then-lane order so the diagnostic is one
+	 * coherent snapshot of this lane and the unleased mix-wide lane reserve.
+	 * The dispatcher calls this only after releasing both locks from surface
+	 * acquisition/copy, so this remains a short bookkeeping section.
+	 */
+	struct obs_core_video_mix *video = lane->video;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	pthread_mutex_lock(&lane->mutex);
+	bool report = false;
+	size_t available = lane->available.size / sizeof(struct obs_tex_frame);
+	size_t queued = lane->queue.size / sizeof(struct obs_tex_frame);
+	size_t retired = lane->retired.size / sizeof(struct obs_tex_frame);
+	size_t shared_reserve = video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
+	uint64_t callback_avg_us = lane->callback_time_samples
+				   ? lane->callback_time_ns_total / lane->callback_time_samples / 1000
+				   : 0;
+	uint64_t service_avg_us = lane->worker_service_time_samples
+				  ? lane->worker_service_time_ns_total / lane->worker_service_time_samples / 1000
+				  : 0;
+
 	if (!lane->overflowed && !lane->failed) {
 		if (queue_saturation)
 			lane->queue_saturations++;
@@ -804,8 +838,26 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 		lane->stop_sequence = sequence ? sequence - 1 : 0;
 		lane->failure_reason = reason;
 		pthread_cond_broadcast(&lane->cond);
+		report = true;
 	}
 	pthread_mutex_unlock(&lane->mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	if (report) {
+		blog(LOG_ERROR,
+		     "GPU encoder lane '%s' entering draining failure: reason='%s' source_sequence=%llu "
+		     "available=%zu queued=%zu retired=%zu leased_capacity=%u/%u shared_lane_reserve=%zu "
+		     "worker_processing=%s queue_peak=%u callback_us(avg/max)=%llu/%llu "
+		     "service_us(avg/max)=%llu/%llu service_samples=%llu.",
+		     lane->encoder ? lane->encoder->context.name : "(released)", reason ? reason : "(unspecified)",
+		     (unsigned long long)sequence, available, queued, retired, lane->surface_capacity,
+		     GPU_ENCODE_LANE_MAX_TEXTURES, shared_reserve, lane->worker_processing ? "true" : "false",
+		     lane->queue_peak, (unsigned long long)callback_avg_us,
+		     (unsigned long long)(lane->callback_time_ns_max / 1000),
+		     (unsigned long long)service_avg_us,
+		     (unsigned long long)(lane->worker_service_time_ns_max / 1000),
+		     (unsigned long long)lane->worker_service_time_samples);
+	}
 }
 
 #ifdef _WIN32
