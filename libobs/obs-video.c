@@ -17,6 +17,7 @@
 
 #include <time.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "obs.h"
 #include "obs-internal.h"
@@ -495,8 +496,22 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			return false;
 		}
-		queued->count++;
-		video->gpu_encoder_next_sequence++;
+		const int duplicate_count = vframe_info->count - 1;
+		if (queued->count > INT_MAX - duplicate_count ||
+		    video->gpu_encoder_next_sequence > UINT64_MAX - (uint64_t)duplicate_count) {
+			mark_gpu_encoder_overflow(video, vframe_info->count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			return false;
+		}
+
+		/*
+		 * All remaining scheduler catch-up intervals reuse this retained
+		 * composition. Account for them in one descriptor update and one wake
+		 * rather than taking the render-thread mutex once per duplicate.
+		 */
+		queued->count += duplicate_count;
+		video->gpu_encoder_next_sequence += (uint64_t)duplicate_count;
+		vframe_info->count = 1;
 		/* Publish the wake before stop can destroy the semaphore. */
 		os_sem_post(video->gpu_encode_semaphore);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
