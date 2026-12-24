@@ -739,19 +739,29 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	deque_pop_front(&lane->available, &surface, sizeof(surface));
 	pthread_mutex_unlock(&lane->mutex);
 
-	bool acquired = false;
 	IDXGIKeyedMutex *keyed_mutex = (IDXGIKeyedMutex *)surface.dispatch_mutex;
-	if (surface.released) {
-		const HRESULT hr = keyed_mutex->lpVtbl->AcquireSync(keyed_mutex, surface.lock_key, 0);
-		if (hr != S_OK) {
-			pthread_mutex_lock(&lane->mutex);
-			deque_push_back(&lane->retired, &surface, sizeof(surface));
-			pthread_mutex_unlock(&lane->mutex);
-			mark_lane_overflow(lane, source->sequence,
-					   "The isolated GPU input texture could not be reacquired safely.");
-			return false;
-		}
-		acquired = true;
+	/*
+	 * A newly created keyed-mutex resource starts at key zero but is not
+	 * implicitly acquired by the dispatcher. Acquire every lane surface,
+	 * including its first use, before CopyResource.
+	 */
+	if (!keyed_mutex || !surface.dispatch_texture || surface.lock_key == UINT64_MAX) {
+		pthread_mutex_lock(&lane->mutex);
+		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_mutex_unlock(&lane->mutex);
+		mark_lane_overflow(lane, source->sequence,
+				   "The isolated GPU input texture has invalid ownership state.");
+		return false;
+	}
+
+	const HRESULT acquire_hr = keyed_mutex->lpVtbl->AcquireSync(keyed_mutex, surface.lock_key, 0);
+	if (acquire_hr != S_OK) {
+		pthread_mutex_lock(&lane->mutex);
+		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_mutex_unlock(&lane->mutex);
+		mark_lane_overflow(lane, source->sequence,
+				   "The isolated GPU input texture could not be acquired at its expected keyed-mutex boundary.");
+		return false;
 	}
 
 	ID3D11DeviceContext *context = (ID3D11DeviceContext *)video->gpu_dispatch_context;
@@ -760,7 +770,7 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 
 	const uint64_t next_key = surface.lock_key + 1;
 	const HRESULT release_hr = keyed_mutex->lpVtbl->ReleaseSync(keyed_mutex, next_key);
-	if (FAILED(release_hr)) {
+	if (release_hr != S_OK) {
 		pthread_mutex_lock(&lane->mutex);
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
 		pthread_mutex_unlock(&lane->mutex);
@@ -768,7 +778,6 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 				   "The isolated GPU input texture could not return ownership after fan-out.");
 		return false;
 	}
-	UNUSED_PARAMETER(acquired);
 
 	surface.lock_key = next_key;
 	surface.released = true;
@@ -1077,6 +1086,26 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_failure_reported = false;
 
 #ifdef _WIN32
+	/*
+	 * The fan-out copies a single native NV12/P010 resource, not a pair of
+	 * fallback R8/RG8 planes. Refuse to start if the active format cannot be
+	 * represented by the D3D11 shared-resource path.
+	 */
+	if (info->format == VIDEO_FORMAT_P010) {
+		if (!gs_p010_available()) {
+			blog(LOG_ERROR, "P010 shared-texture encoding is unavailable on this D3D11 device.");
+			goto fail;
+		}
+	} else if (info->format == VIDEO_FORMAT_NV12) {
+		if (!gs_nv12_available()) {
+			blog(LOG_ERROR, "NV12 shared-texture encoding is unavailable on this D3D11 device.");
+			goto fail;
+		}
+	} else {
+		blog(LOG_ERROR, "The D3D11 GPU encoder dispatcher received an unsupported video format (%d).",
+		     info->format);
+		goto fail;
+	}
 	if (!gpu_dispatch_initialize_device(video))
 		goto fail;
 #endif
