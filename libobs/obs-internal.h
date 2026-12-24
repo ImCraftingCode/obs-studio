@@ -429,6 +429,7 @@ struct obs_core_video_mix {
 	uint64_t gpu_encoder_next_sequence;
 	uint64_t gpu_encoder_completed_sequence;
 	uint64_t gpu_encoder_active_sequence;
+	uint64_t gpu_encoder_active_since_ns;
 	size_t gpu_encoder_producers;
 	size_t gpu_encoder_dispatching;
 	size_t gpu_encoder_surface_budget;
