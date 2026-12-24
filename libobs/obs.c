@@ -3439,10 +3439,16 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 {
 	if (!obs_encoder_valid(encoder, "obs_encoder_clear_gpu_texture_cleanup_failure") ||
-	    encoder->info.type != OBS_ENCODER_VIDEO || !encoder->media)
+	    encoder->info.type != OBS_ENCODER_VIDEO)
 		return;
 
-	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+	/* A failed encoder-only mix may already be detached from encoder->media. */
+	struct obs_gpu_encoder_lane *retained_lane = encoder->gpu_lane;
+	struct obs_core_video_mix *video =
+		retained_lane ? retained_lane->video : (encoder->media ? get_mix_for_video(encoder->media) : NULL);
+	if (!video)
+		return;
+
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	obs_encoder_t *lane_encoder_ref = NULL;
 
@@ -3497,6 +3503,28 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	}
 
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	/* The lane's strong encoder reference is released only after both locks
+	 * have been dropped, so final encoder destruction cannot re-enter them. */
+	if (lane_encoder_ref)
+		obs_encoder_release(lane_encoder_ref);
+
+	/*
+	 * maybe_clear_encoder_core_video_mix() keeps an encoder-only mix registered
+	 * when this cleanup could not complete. If this was its final retired lane,
+	 * make one more attempt now that its external registrations are gone.
+	 */
+	if (video->encoder_only_mix) {
+		pthread_mutex_lock(&obs->video.mixes_mutex);
+		for (size_t i = 0; i < obs->video.mixes.num; i++) {
+			if (obs->video.mixes.array[i] != video)
+				continue;
+			if (!video->encoder_refs && obs_free_video_mix(video))
+				da_erase(obs->video.mixes, i);
+			break;
+		}
+		pthread_mutex_unlock(&obs->video.mixes_mutex);
+	}
 }
 
 void activate_gpu_encode(obs_encoder_t *encoder)
