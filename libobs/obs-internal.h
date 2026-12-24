@@ -1499,6 +1499,7 @@ struct obs_encoder {
 	volatile long connection_generation;
 	volatile long failure_stop_generation;
 	bool gpu_texture_cleanup_failed;
+	bool shutdown_owner_ref_released;
 	/* The lane remains attached when backend texture cleanup must be retried. */
 	struct obs_gpu_encoder_lane *gpu_lane;
 	/* Protected by the owning video mix's gpu_encoder_mutex. */
