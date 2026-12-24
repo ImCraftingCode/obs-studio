@@ -1700,6 +1700,20 @@ static inline void send_packet_callbacks(struct obs_output *output, struct encod
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
+static void flush_interleaved_packets(struct obs_output *output)
+{
+	/*
+	 * The look-ahead rule intentionally retains the newest packet from one
+	 * or more tracks during normal capture. Once every encoder has completed
+	 * its drain, no later timestamp can arrive; release the remaining packets
+	 * in the already sorted order instead of losing the tail on reset.
+	 */
+	pthread_mutex_lock(&output->interleaved_mutex);
+	while (output->interleaved_packets.num)
+		send_interleaved(output);
+	pthread_mutex_unlock(&output->interleaved_mutex);
+}
+
 static inline void send_interleaved(struct obs_output *output)
 {
 	struct encoder_packet out = output->interleaved_packets.array[0];
@@ -2915,6 +2929,8 @@ static void end_data_capture_work(obs_output_t *output, bool task_queue)
 			stop_video_encoders(output, encoded_callback);
 		if (has_audio)
 			stop_audio_encoders(output, encoded_callback);
+		if (has_video && has_audio && !output->active_delay_ns)
+			flush_interleaved_packets(output);
 		/* Drain complete; now stop delivering packets. */
 		os_atomic_set_bool(&output->data_active, false);
 		os_atomic_set_bool(&output->draining, false);

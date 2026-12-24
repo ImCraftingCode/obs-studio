@@ -824,7 +824,7 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 #endif
 	/* Reserve the full per-lane limit before frame dispatch. The dispatcher
 	 * may lease more of the mix-wide preallocated reserve when a lane's initial
-	 * four surfaces are occupied; that growth must never allocate on the
+	 * two surfaces are occupied; that growth must never allocate on the
 	 * dispatcher or render threads. */
 	deque_reserve(&lane->available, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->queue, GPU_ENCODE_LANE_MAX_TEXTURES);
