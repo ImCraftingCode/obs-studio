@@ -1106,7 +1106,6 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_active_sequence = 0;
 	video->gpu_encoder_producers = 0;
 	video->gpu_encoder_dispatching = 0;
-	video->gpu_encoder_frame_bytes = (size_t)frame_bytes;
 	video->gpu_encoder_surface_budget = surface_budget;
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_source_capacity = GPU_ENCODE_SOURCE_TEXTURE_COUNT;
@@ -1317,7 +1316,6 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 #endif
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_surface_budget = 0;
-	video->gpu_encoder_frame_bytes = 0;
 	video->gpu_encoder_source_capacity = 0;
 	da_free(video->gpu_encoder_lanes);
 	da_free(video->gpu_encoder_retired_lanes);
