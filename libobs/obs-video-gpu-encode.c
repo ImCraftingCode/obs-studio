@@ -414,7 +414,7 @@ static void *gpu_encoder_lane_thread(void *data)
 	}
 
 	pthread_mutex_lock(&lane->mutex);
-	lane_retire_queued_frames(lane);
+	lane_return_queued_frames(lane);
 	lane->worker_processing = false;
 	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
