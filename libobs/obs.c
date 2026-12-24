@@ -3420,7 +3420,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			return;
 		}
 
-		obs_enter_graphics();
+		if (!encoder->info.texture_handle_only)
+			obs_enter_graphics();
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		if (lane) {
 			da_erase_item(video->gpu_encoder_retired_lanes, &lane);
@@ -3445,7 +3446,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			free_gpu_encoding(video);
 
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		obs_leave_graphics();
+		if (!encoder->info.texture_handle_only)
+			obs_leave_graphics();
 	}
 
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
