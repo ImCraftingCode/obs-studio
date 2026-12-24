@@ -760,7 +760,7 @@ static bool amf_schedule_update(amf_base *enc, int rc, int64_t bitrate, int64_t 
 	return true;
 }
 
-static void amf_apply_pending_update(amf_base *enc)
+static bool amf_apply_pending_update(amf_base *enc)
 {
 	bool pending = false;
 	int rc = 0;
@@ -777,7 +777,7 @@ static void amf_apply_pending_update(amf_base *enc)
 		}
 	}
 	if (!pending)
-		return;
+		return true;
 
 	bool pipeline_flush = false;
 	switch (enc->codec) {
@@ -792,16 +792,25 @@ static void amf_apply_pending_update(amf_base *enc)
 		break;
 	}
 
+	AMF_RESULT res = AMF_OK;
 	if (pipeline_flush) {
-		AMF_RESULT res = enc->amf_encoder->Flush();
-		if (res != AMF_OK)
-			throw amf_error("AMFComponent::Flush failed while applying a deferred encoder update", res);
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK)
-			throw amf_error("AMFComponent::ReInit failed while applying a deferred encoder update", res);
+		res = enc->amf_encoder->Flush();
+		if (res == AMF_OK)
+			res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
 	} else {
 		enc->force_idr = true;
 	}
+	if (res == AMF_OK)
+		return true;
+
+	/*
+	 * The current frame and packet have already been submitted/extracted.
+	 * Do not throw through the encoder callback and suppress that packet.
+	 * Close only this lane to new fan-out and let its deferred stop drain.
+	 */
+	obs_encoder_set_last_error(enc->encoder, "AMF failed to apply a deferred encoder update.");
+	obs_encoder_signal_failure(enc->encoder);
+	return false;
 }
 
 static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet *packet, bool *received_packet)
