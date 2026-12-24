@@ -1939,7 +1939,7 @@ void obs_encoder_signal_failure(obs_encoder_t *encoder)
 	 * lifecycle/flush work; marking overflow (not failed) preserves its queue
 	 * for ordered draining.
 	 */
-	obs_gpu_encoder_lane_mark_failure();
+	obs_gpu_encoder_lane_mark_failure(encoder);
 
 	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
 	if (!ref)
