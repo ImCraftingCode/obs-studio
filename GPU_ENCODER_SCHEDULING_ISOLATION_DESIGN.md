@@ -68,7 +68,7 @@ The dispatcher must never invoke a plugin encoder callback and must never wait f
 
 Each lane has its own texture resources and keyed-mutex key sequence. The source texture is no longer passed from encoder A to encoder B. Each encoder owns only its lane's surface and cannot hold another encoder's surface hostage.
 
-A lane that cannot reserve a surface is marked locally saturated. The dispatcher continues to the remaining lanes. It does not wait for the saturated lane and does not fail unrelated lanes.
+A lane that cannot reserve a surface is marked locally saturated. The dispatcher continues to the remaining lanes. It does not wait for the saturated lane and does not fail unrelated lanes. A dispatcher-owned surface remains counted as leased until the copy is published, returned, or retired; a lane may shrink its burst allocation only when its queue is empty and no dispatcher copy owns a lane surface.
 
 On Windows D3D11, the dispatcher opens the retained shared source and lane resources on a separate D3D11 device created on the OBS adapter. Fan-out uses that device's immediate context and does not enter OBS's global graphics context. On non-Windows, the dispatcher currently uses the supported OBS graphics-context entry/leave path for the copy. That is worker-thread graphics work, not render/UI-thread work; the non-Windows backend still has shared-context serialization and is not equivalent to the Windows D3D11 isolation path.
 
@@ -195,7 +195,7 @@ Shared dispatcher:
 
 Per encoder:
 - lane queue depth and peak;
-- lane pool capacity, available, in-use, and retired counts;
+- lane pool capacity, available, dispatcher-owned, worker-queued/in-use, and retired counts;
 - last source sequence dispatched and completed;
 - encoder callback duration average/max;
 - full lane-worker service duration average/max, including packet delivery;
