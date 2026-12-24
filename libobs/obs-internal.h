@@ -376,6 +376,7 @@ struct obs_core_video_mix {
 	uint64_t gpu_encoder_next_sequence;
 	uint64_t gpu_encoder_completed_sequence;
 	uint64_t gpu_encoder_active_sequence;
+	size_t gpu_encoder_producers;
 	volatile bool gpu_encoder_overflowed;
 	volatile bool gpu_encoder_drain_requested;
 	bool gpu_encoder_failure_reported;

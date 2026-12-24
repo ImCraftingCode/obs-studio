@@ -298,6 +298,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_next_sequence = 0;
 	video->gpu_encoder_completed_sequence = 0;
 	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_producers = 0;
 	os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
 	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;

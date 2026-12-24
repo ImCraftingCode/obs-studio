@@ -3359,6 +3359,10 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	video_output_dec_texture_encoders(video->video);
 
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	/* A render-thread frame that reserved a surface before the active-count
+	 * transition must publish or fail before the stop boundary is captured. */
+	while (video->gpu_encoder_producers)
+		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
 	registered = da_find(video->gpu_encoders, &encoder, 0) != DARRAY_INVALID;
 	drain_sequence = video->gpu_encoder_next_sequence;
 	if (registered) {

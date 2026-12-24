@@ -457,45 +457,65 @@ static inline void mark_gpu_encoder_overflow(struct obs_core_video_mix *video, i
 
 static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
 {
-	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0 ||
-	    os_atomic_load_bool(&video->gpu_encoder_overflowed))
-		return false;
+	struct obs_tex_frame tf = {0};
+	size_t attempts = 0;
 
 	/*
-	 * A scheduler catch-up batch can repeat a previously composed image for
-	 * timestamps for which no distinct composition was produced. A new
-	 * single-count composition must never be replaced by an older queued one.
+	 * Queue ownership is protected only while reserving/publishing a surface.
+	 * GPU copies and keyed-mutex operations happen outside the mutex. A stop
+	 * waits for gpu_encoder_producers before taking its sequence boundary.
+	 */
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0 ||
+	    os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+
+	/*
+	 * Scheduler catch-up timestamps can reuse the last queued composition;
+	 * a new single-count composition must never be replaced with stale data.
 	 */
 	if (vframe_info->count > 1 && video->gpu_encoder_queue.size) {
 		struct obs_tex_frame *queued =
 			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*queued));
 		if (!queued) {
 			mark_gpu_encoder_overflow(video, vframe_info->count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			return false;
 		}
 		queued->count++;
 		video->gpu_encoder_next_sequence++;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		os_sem_post(video->gpu_encode_semaphore);
 		goto finish;
 	}
 
 	if (!video->gpu_encoder_avail_queue.size) {
 		mark_gpu_encoder_overflow(video, vframe_info->count);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
 
-	struct obs_tex_frame tf = {0};
-	const size_t attempts = video->gpu_encoder_avail_queue.size / sizeof(tf);
-	bool acquired = false;
+	attempts = video->gpu_encoder_avail_queue.size / sizeof(tf);
+	video->gpu_encoder_producers++;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-	/* One delayed keyed-mutex surface must not block use of other returned
-	 * surfaces. Probe the full available pool with a zero-timeout try. */
+	bool acquired = false;
 	for (size_t i = 0; i < attempts; i++) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (!video->gpu_encoder_avail_queue.size) {
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			break;
+		}
 		deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
 #ifdef _WIN32
 		if (tf.released) {
 			const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
 			if (sync_result != 0) {
+				pthread_mutex_lock(&video->gpu_encoder_mutex);
 				if (sync_result == ETIMEDOUT) {
 					if (!tf.sync_error_logged) {
 						blog(LOG_WARNING,
@@ -509,6 +529,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 					     sync_result);
 					deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 				}
+				pthread_mutex_unlock(&video->gpu_encoder_mutex);
 				continue;
 			}
 		}
@@ -519,10 +540,15 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	}
 
 	if (!acquired) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		mark_gpu_encoder_overflow(video, vframe_info->count);
+		video->gpu_encoder_producers--;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
 
+	/* The source composition is consumed here, but no queue mutex is held. */
 	if (raw_active || vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
 #ifndef _WIN32
@@ -538,14 +564,6 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		tf.tex_uv = tex_uv;
 	}
 
-	/*
-	 * Once this function passes its active check, the frame is part of the
-	 * current render-thread critical section. stop_gpu_encode() first drops
-	 * the active count, then waits for gpu_encoder_mutex before snapshotting
-	 * the drain sequence, so this in-progress frame is accepted and drained.
-	 * Do not return tf here: the non-copy path may already have swapped the
-	 * encoder surface with convert_textures_encode.
-	 */
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
 #ifdef _WIN32
@@ -555,8 +573,12 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		blog(LOG_ERROR,
 		     "Failed to release shared encoder texture (error %d); retiring the texture.",
 		     sync_result);
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 		mark_gpu_encoder_overflow(video, vframe_info->count);
+		video->gpu_encoder_producers--;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
 	tf.lock_key = next_lock_key;
@@ -564,8 +586,13 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 #endif
 
 	tf.released = true;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	tf.sequence = ++video->gpu_encoder_next_sequence;
 	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
+	video->gpu_encoder_producers--;
+	pthread_cond_broadcast(&video->gpu_encoder_cond);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
 	os_sem_post(video->gpu_encode_semaphore);
 
 finish:
@@ -593,19 +620,10 @@ static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_activ
 	struct obs_vframe_info vframe_info;
 	deque_pop_front(&video->vframe_info_buffer_gpu, &vframe_info, sizeof(vframe_info));
 
-	/* Rendering never waits for encoder queue ownership. If this brief
-	 * bookkeeping lock is contended, fail the affected recordings after the
-	 * already-accepted queue drains instead of silently skipping this frame. */
-	if (os_atomic_load_bool(&video->gpu_encoder_overflowed))
-		goto end;
-	if (pthread_mutex_trylock(&video->gpu_encoder_mutex) != 0) {
-		mark_gpu_encoder_overflow(video, vframe_info.count);
-		goto end;
-	}
-
+	/* queue_frame reserves/publishes under a short mutex section; graphics
+	 * copies and keyed-mutex operations never hold encoder queue ownership. */
 	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed))
 		encode_gpu(video, raw_active, &vframe_info);
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 end:
 	profile_end(output_gpu_encoders_name);
