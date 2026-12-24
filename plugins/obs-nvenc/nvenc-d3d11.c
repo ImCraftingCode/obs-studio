@@ -213,6 +213,7 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 		}
 		input->handle = GS_INVALID_HANDLE;
 		input->lease_id = 0;
+		input->pending_lease_next_key = 0;
 	}
 	da_clear(enc->input_textures);
 	return true;

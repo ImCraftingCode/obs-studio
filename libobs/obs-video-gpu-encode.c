@@ -595,7 +595,8 @@ static void *gpu_encoder_lane_thread(void *data)
 						lane_remove_inflight(lane, frame.sequence, &leased_frame);
 						async_lease_handled = true;
 						deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
-						ownership_returned = false;					} else {
+						ownership_returned = false;
+					} else {
 						lease->lease_callback_pending = false;
 						async_lease_pending = true;
 						ownership_returned = false;
