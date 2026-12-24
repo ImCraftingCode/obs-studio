@@ -61,7 +61,7 @@ static void budget_arithmetic_rejects_over_limit_inputs(void **state)
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
-		cmocka_unit_test(worker_queue_and_muxer_budget_are_independent),
+		cmocka_unit_test(worker_queue_and_retained_budget_are_independent),
 		cmocka_unit_test(worker_queue_byte_limit_is_enforced),
 		cmocka_unit_test(worker_queue_packet_count_limit_is_enforced),
 		cmocka_unit_test(total_retained_budget_includes_all_stages),
