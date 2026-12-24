@@ -1169,8 +1169,13 @@ static bool obs_free_data(void)
 
 	blog(LOG_INFO, "Freeing OBS context data");
 
-	/* Free main canvas */
-	obs_canvas_release(data->main_canvas);
+	/* Release the core's main-canvas owner reference exactly once. If its
+	 * destruction is deferred, the UUID registry below owns the retry path. */
+	if (data->main_canvas) {
+		obs_canvas_t *main_canvas = data->main_canvas;
+		data->main_canvas = NULL;
+		obs_canvas_release(main_canvas);
+	}
 
 	FREE_OBS_LINKED_LIST(output);
 
@@ -1202,10 +1207,13 @@ static bool obs_free_data(void)
 	 * Do not destroy canvases_mutex or discard either hash table until all
 	 * canvas-owned mixes have crossed the successful teardown boundary. */
 	struct obs_context_data *ctx, *tmp;
-	HASH_ITER(hh, (struct obs_context_data *)data->named_canvases, ctx, tmp)
-		obs_canvas_destroy((obs_canvas_t *)ctx);
-	HASH_ITER(hh_uuid, (struct obs_context_data *)data->canvases, ctx, tmp)
-		obs_canvas_destroy((obs_canvas_t *)ctx);
+	HASH_ITER(hh_uuid, (struct obs_context_data *)data->canvases, ctx, tmp) {
+		obs_canvas_t *canvas = (obs_canvas_t *)ctx;
+		if (canvas->destroy_pending)
+			obs_canvas_release(canvas);
+		else
+			obs_canvas_destroy(canvas);
+	}
 	if (data->canvases || data->named_canvases) {
 		blog(LOG_ERROR, "OBS shutdown deferred because one or more canvases still own retained GPU video mixes.");
 		data->valid = true;
