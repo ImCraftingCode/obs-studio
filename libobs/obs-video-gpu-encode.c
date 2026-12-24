@@ -944,8 +944,9 @@ static void report_shared_source_overflow(struct obs_core_video_mix *video)
 	 * detected. Do not freeze the mix-wide drain boundary until every such
 	 * producer has either published its accepted descriptor or retired it.
 	 */
-	while (os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
-	       !video->gpu_encoder_failure_reported && video->gpu_encoder_producers)
+	while ((os_atomic_load_bool(&video->gpu_encoder_overflowed) ||
+		os_atomic_load_bool(&video->gpu_encode_stop)) &&
+	       video->gpu_encoder_producers)
 		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
 
 	/* A producer may have published while the dispatcher was waiting. Let
@@ -1005,10 +1006,24 @@ static void *gpu_encode_thread(void *data)
 
 			pthread_mutex_lock(&video->gpu_encoder_mutex);
 			if (video->gpu_encoder_queue.size < sizeof(frame)) {
-				should_exit = os_atomic_load_bool(&video->gpu_encode_stop);
 				pthread_mutex_unlock(&video->gpu_encoder_mutex);
 				report_shared_source_overflow(video);
+
+				/*
+				 * The overflow/stop reporter may have waited for producer
+				 * reservations. Those producers can publish accepted descriptors
+				 * while it waits, so the pre-wait empty-queue observation is stale.
+				 * Recheck under the queue mutex before deciding to exit.
+				 */
+				pthread_mutex_lock(&video->gpu_encoder_mutex);
+				const bool queue_pending = video->gpu_encoder_queue.size >= sizeof(frame);
+				should_exit = os_atomic_load_bool(&video->gpu_encode_stop) &&
+					      !queue_pending && !video->gpu_encoder_producers &&
+					      !video->gpu_encoder_dispatching;
+				pthread_mutex_unlock(&video->gpu_encoder_mutex);
 				os_event_signal(video->gpu_encode_inactive);
+				if (queue_pending)
+					continue;
 				if (should_exit)
 					goto exit;
 				break;
