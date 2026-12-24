@@ -89,6 +89,7 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	pthread_mutex_init_value(&encoder->init_mutex);
 	pthread_mutex_init_value(&encoder->audio_stats_mutex);
 	pthread_mutex_init_value(&encoder->video_stats_mutex);
+	pthread_mutex_init_value(&encoder->video_packet_stats_mutex);
 	pthread_mutex_init_value(&encoder->callbacks_mutex);
 	pthread_mutex_init_value(&encoder->outputs_mutex);
 	pthread_mutex_init_value(&encoder->pause.mutex);
@@ -104,6 +105,9 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 	if (pthread_mutex_init(&encoder->video_stats_mutex, NULL) != 0)
 		return false;
 	encoder->video_stats_mutex_initialized = true;
+	if (pthread_mutex_init(&encoder->video_packet_stats_mutex, NULL) != 0)
+		return false;
+	encoder->video_packet_stats_mutex_initialized = true;
 	if (pthread_mutex_init_recursive(&encoder->callbacks_mutex) != 0)
 		return false;
 	if (pthread_mutex_init(&encoder->outputs_mutex, NULL) != 0)
@@ -596,6 +600,8 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 		pthread_mutex_destroy(&encoder->audio_stats_mutex);
 		if (encoder->video_stats_mutex_initialized)
 			pthread_mutex_destroy(&encoder->video_stats_mutex);
+		if (encoder->video_packet_stats_mutex_initialized)
+			pthread_mutex_destroy(&encoder->video_packet_stats_mutex);
 		pthread_mutex_destroy(&encoder->callbacks_mutex);
 		pthread_mutex_destroy(&encoder->outputs_mutex);
 		pthread_mutex_destroy(&encoder->pause.mutex);
@@ -794,6 +800,15 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 		return true;
 
 	obs_encoder_shutdown_internal(encoder);
+
+	pthread_mutex_lock(&encoder->video_packet_stats_mutex);
+	encoder->video_packet_packets_received = 0;
+	encoder->video_packet_bytes_received = 0;
+	encoder->video_packet_dispatches = 0;
+	encoder->video_packet_callback_invocations = 0;
+	encoder->video_packet_dispatch_time_ns_total = 0;
+	encoder->video_packet_dispatch_time_ns_max = 0;
+	pthread_mutex_unlock(&encoder->video_packet_stats_mutex);
 
 	maybe_set_up_gpu_rescale(encoder);
 
@@ -1462,6 +1477,19 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 
 	pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_stats_mutex);
 
+	if (success && pthread_mutex_trylock((pthread_mutex_t *)&encoder->video_packet_stats_mutex) == 0) {
+		stats->core_video_snapshot_valid = true;
+		stats->core_video_packets_received = encoder->video_packet_packets_received;
+		stats->core_video_bytes_received = encoder->video_packet_bytes_received;
+		stats->core_video_packet_dispatches = encoder->video_packet_dispatches;
+		stats->core_video_callback_invocations = encoder->video_packet_callback_invocations;
+		stats->core_video_dispatch_avg_us = encoder->video_packet_dispatches
+			? encoder->video_packet_dispatch_time_ns_total / encoder->video_packet_dispatches / 1000
+			: 0;
+		stats->core_video_dispatch_max_us = encoder->video_packet_dispatch_time_ns_max / 1000;
+		pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_packet_stats_mutex);
+	}
+
 	if (!success)
 		memset(stats, 0, sizeof(*stats));
 	return success;
@@ -1821,8 +1849,11 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 		}
 
 		const bool audio_packet = encoder->info.type == OBS_ENCODER_AUDIO;
+		const bool video_packet = pkt->type == OBS_ENCODER_VIDEO;
 		uint64_t audio_dispatch_start_ns = 0;
+		uint64_t video_dispatch_start_ns = 0;
 		size_t audio_callback_count = 0;
+		size_t video_callback_count = 0;
 		if (audio_packet) {
 			pthread_mutex_lock(&encoder->audio_stats_mutex);
 			encoder->audio_stats.packets_produced++;
@@ -1830,9 +1861,14 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 			pthread_mutex_unlock(&encoder->audio_stats_mutex);
 			audio_dispatch_start_ns = os_gettime_ns();
 		}
+		if (video_packet)
+			video_dispatch_start_ns = os_gettime_ns();
+
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 		if (audio_packet)
 			audio_callback_count = encoder->callbacks.num;
+		if (video_packet)
+			video_callback_count = encoder->callbacks.num;
 
 		for (size_t i = encoder->callbacks.num; i > 0; i--) {
 			struct encoder_callback *cb;
@@ -1850,6 +1886,19 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 			if (elapsed_ns > encoder->audio_stats.packet_dispatch_time_ns_max)
 				encoder->audio_stats.packet_dispatch_time_ns_max = elapsed_ns;
 			pthread_mutex_unlock(&encoder->audio_stats_mutex);
+		}
+		if (video_packet) {
+			const uint64_t elapsed_ns = os_gettime_ns() - video_dispatch_start_ns;
+			pthread_mutex_lock(&encoder->video_packet_stats_mutex);
+			encoder->video_packet_packets_received++;
+			encoder->video_packet_bytes_received += pkt->size;
+			if (video_callback_count)
+				encoder->video_packet_dispatches++;
+			encoder->video_packet_callback_invocations += video_callback_count;
+			encoder->video_packet_dispatch_time_ns_total += elapsed_ns;
+			if (elapsed_ns > encoder->video_packet_dispatch_time_ns_max)
+				encoder->video_packet_dispatch_time_ns_max = elapsed_ns;
+			pthread_mutex_unlock(&encoder->video_packet_stats_mutex);
 		}
 
 		// Count number of video frames successfully encoded

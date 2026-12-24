@@ -100,6 +100,12 @@ struct obs_encoder_video_pipeline_stats {
 	uint32_t shared_gpu_surfaces_in_use, shared_gpu_surfaces_available;
 	uint32_t shared_gpu_surfaces_retired, shared_gpu_producers, shared_gpu_active_encoders;
 	uint64_t shared_gpu_sequence_backlog;
+
+	/* Core packet handoff, after NVENC has produced the packet. */
+	bool core_video_snapshot_valid;
+	uint64_t core_video_packets_received, core_video_bytes_received;
+	uint64_t core_video_packet_dispatches, core_video_callback_invocations;
+	uint64_t core_video_dispatch_avg_us, core_video_dispatch_max_us;
 };
 
 typedef bool (*obs_encoder_video_pipeline_stats_cb)(void *data,

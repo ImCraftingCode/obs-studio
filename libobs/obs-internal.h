@@ -1407,6 +1407,11 @@ struct obs_encoder {
 	/* Detached before destroy so stats readers cannot retain a dying plugin context. */
 	void *video_stats_data;
 	obs_encoder_video_pipeline_stats_cb video_stats_callback;
+	pthread_mutex_t video_packet_stats_mutex;
+	bool video_packet_stats_mutex_initialized;
+	uint64_t video_packet_packets_received, video_packet_bytes_received;
+	uint64_t video_packet_dispatches, video_packet_callback_invocations;
+	uint64_t video_packet_dispatch_time_ns_total, video_packet_dispatch_time_ns_max;
 
 	uint32_t samplerate;
 	size_t planes;
