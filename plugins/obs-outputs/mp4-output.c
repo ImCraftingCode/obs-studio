@@ -115,6 +115,12 @@ struct mp4_output {
 	uint64_t audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
 	uint64_t audio_packets_discarded, audio_bytes_discarded;
 	uint64_t audio_packets_rejected, audio_bytes_rejected;
+	size_t video_queue_packets, video_queue_bytes;
+	size_t video_in_flight_packets, video_in_flight_bytes;
+	uint64_t video_packets_queued, video_bytes_queued;
+	uint64_t video_packets_submitted_to_muxer, video_bytes_submitted_to_muxer;
+	uint64_t video_packets_discarded, video_bytes_discarded;
+	uint64_t video_packets_rejected, video_bytes_rejected;
 	bool record_queue_limit_reached;
 	bool record_fragment_limit_reached;
 	bool record_retained_limit_reached;
@@ -256,6 +262,11 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 				out->audio_queue_bytes += item->packet.size;
 				out->audio_packets_queued++;
 				out->audio_bytes_queued += item->packet.size;
+			} else if (item->packet.type == OBS_ENCODER_VIDEO) {
+				out->video_queue_packets++;
+				out->video_queue_bytes += item->packet.size;
+				out->video_packets_queued++;
+				out->video_bytes_queued += item->packet.size;
 			}
 			if (out->record_queue_count > out->record_queue_peak_count)
 				out->record_queue_peak_count = out->record_queue_count;
@@ -305,10 +316,15 @@ static enum mp4_record_queue_result mp4_record_queue_packet(struct mp4_output *o
 
 	enum mp4_record_queue_result result = mp4_record_queue_push(out, &item);
 	if (result != MP4_RECORD_QUEUE_ACCEPTED) {
-		if (packet->type == OBS_ENCODER_AUDIO) {
+		if (packet->type == OBS_ENCODER_AUDIO || packet->type == OBS_ENCODER_VIDEO) {
 			pthread_mutex_lock(&out->record_queue_mutex);
-			out->audio_packets_rejected++;
-			out->audio_bytes_rejected += packet->size;
+			if (packet->type == OBS_ENCODER_AUDIO) {
+				out->audio_packets_rejected++;
+				out->audio_bytes_rejected += packet->size;
+			} else {
+				out->video_packets_rejected++;
+				out->video_bytes_rejected += packet->size;
+			}
 			pthread_mutex_unlock(&out->record_queue_mutex);
 		}
 		obs_encoder_packet_release(&item.packet);
@@ -336,6 +352,13 @@ static void mp4_record_queue_complete_locked(struct mp4_output *out, struct mp4_
 			out->audio_in_flight_bytes -= item->packet.size;
 		else
 			out->audio_in_flight_bytes = 0;
+	} else if (item->packet.type == OBS_ENCODER_VIDEO) {
+		if (out->video_in_flight_packets)
+			out->video_in_flight_packets--;
+		if (item->packet.size <= out->video_in_flight_bytes)
+			out->video_in_flight_bytes -= item->packet.size;
+		else
+			out->video_in_flight_bytes = 0;
 	}
 	item->queue_accounted = false;
 }
@@ -344,18 +367,23 @@ static void mp4_record_item_release(struct mp4_output *out, struct mp4_record_it
 {
 	const bool discarded_audio = item->packet_ref_owned && !item->packet_muxed &&
 		item->packet.type == OBS_ENCODER_AUDIO;
-	const size_t audio_bytes = item->packet.size;
+	const bool discarded_video = item->packet_ref_owned && !item->packet_muxed &&
+		item->packet.type == OBS_ENCODER_VIDEO;
+	const size_t packet_bytes = item->packet.size;
 
 	/*
 	 * Keep discard and in-flight accounting in one critical section so the
-	 * dock cannot observe a transient double-counted audio packet.
+	 * dock cannot observe a transient double-counted packet.
 	 * Complete accounting before releasing the reference because that may
 	 * invalidate the packet's type and size fields.
 	 */
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (discarded_audio) {
 		out->audio_packets_discarded++;
-		out->audio_bytes_discarded += audio_bytes;
+		out->audio_bytes_discarded += packet_bytes;
+	} else if (discarded_video) {
+		out->video_packets_discarded++;
+		out->video_bytes_discarded += packet_bytes;
 	}
 	mp4_record_queue_complete_locked(out, item);
 	pthread_mutex_unlock(&out->record_queue_mutex);
@@ -659,6 +687,9 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	size_t audio_queue_packets, audio_queue_bytes, audio_in_flight_packets, audio_in_flight_bytes;
 	uint64_t audio_packets_queued, audio_bytes_queued, audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
 	uint64_t audio_packets_discarded, audio_bytes_discarded, audio_packets_rejected, audio_bytes_rejected;
+	size_t video_queue_packets, video_queue_bytes, video_in_flight_packets, video_in_flight_bytes;
+	uint64_t video_packets_queued, video_bytes_queued, video_packets_submitted_to_muxer, video_bytes_submitted_to_muxer;
+	uint64_t video_packets_discarded, video_bytes_discarded, video_packets_rejected, video_bytes_rejected;
 
 	if (pthread_mutex_trylock(&out->record_queue_mutex) != 0) {
 		calldata_set_bool(cd, "snapshot_valid", false);
@@ -693,6 +724,18 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	audio_bytes_discarded = out->audio_bytes_discarded;
 	audio_packets_rejected = out->audio_packets_rejected;
 	audio_bytes_rejected = out->audio_bytes_rejected;
+	video_queue_packets = out->video_queue_packets;
+	video_queue_bytes = out->video_queue_bytes;
+	video_in_flight_packets = out->video_in_flight_packets;
+	video_in_flight_bytes = out->video_in_flight_bytes;
+	video_packets_queued = out->video_packets_queued;
+	video_bytes_queued = out->video_bytes_queued;
+	video_packets_submitted_to_muxer = out->video_packets_submitted_to_muxer;
+	video_bytes_submitted_to_muxer = out->video_bytes_submitted_to_muxer;
+	video_packets_discarded = out->video_packets_discarded;
+	video_bytes_discarded = out->video_bytes_discarded;
+	video_packets_rejected = out->video_packets_rejected;
+	video_bytes_rejected = out->video_bytes_rejected;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	struct buffered_file_serializer_stats writer = {0};
@@ -748,6 +791,18 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	calldata_set_int(cd, "audio_bytes_discarded", (long long)audio_bytes_discarded);
 	calldata_set_int(cd, "audio_packets_rejected", (long long)audio_packets_rejected);
 	calldata_set_int(cd, "audio_bytes_rejected", (long long)audio_bytes_rejected);
+	calldata_set_int(cd, "video_queue_packets", (long long)video_queue_packets);
+	calldata_set_int(cd, "video_queue_bytes", (long long)video_queue_bytes);
+	calldata_set_int(cd, "video_in_flight_packets", (long long)video_in_flight_packets);
+	calldata_set_int(cd, "video_in_flight_bytes", (long long)video_in_flight_bytes);
+	calldata_set_int(cd, "video_packets_queued", (long long)video_packets_queued);
+	calldata_set_int(cd, "video_bytes_queued", (long long)video_bytes_queued);
+	calldata_set_int(cd, "video_packets_submitted_to_muxer", (long long)video_packets_submitted_to_muxer);
+	calldata_set_int(cd, "video_bytes_submitted_to_muxer", (long long)video_bytes_submitted_to_muxer);
+	calldata_set_int(cd, "video_packets_discarded", (long long)video_packets_discarded);
+	calldata_set_int(cd, "video_bytes_discarded", (long long)video_bytes_discarded);
+	calldata_set_int(cd, "video_packets_rejected", (long long)video_packets_rejected);
+	calldata_set_int(cd, "video_bytes_rejected", (long long)video_bytes_rejected);
 }
 
 static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *output, enum mp4_flavor flavor)
@@ -1299,6 +1354,10 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 		item->packet_muxed = true;
 		out->audio_packets_submitted_to_muxer++;
 		out->audio_bytes_submitted_to_muxer += pkt->size;
+	} else if (pkt->type == OBS_ENCODER_VIDEO) {
+		item->packet_muxed = true;
+		out->video_packets_submitted_to_muxer++;
+		out->video_bytes_submitted_to_muxer += pkt->size;
 	}
 	mp4_record_queue_complete_locked(out, item);
 	out->record_mux_pending_bytes = pending_bytes;
@@ -1612,6 +1671,15 @@ static void *mp4_record_worker_thread(void *data)
 					out->audio_queue_bytes = 0;
 				out->audio_in_flight_packets++;
 				out->audio_in_flight_bytes += item.packet.size;
+			} else if (item.packet.type == OBS_ENCODER_VIDEO) {
+				if (out->video_queue_packets)
+					out->video_queue_packets--;
+				if (item.packet.size <= out->video_queue_bytes)
+					out->video_queue_bytes -= item.packet.size;
+				else
+					out->video_queue_bytes = 0;
+				out->video_in_flight_packets++;
+				out->video_in_flight_bytes += item.packet.size;
 			}
 			have_item = true;
 			discard_item = out->record_discard_pending;
