@@ -215,6 +215,7 @@ struct nvenc_pipeline_stats {
 	uint64_t retention_wait_ns_max;
 	uint64_t retention_wait_samples;
 	uint64_t retention_wait_timeouts;
+	uint64_t retention_drain_timeouts;
 };
 
 struct nvenc_data {
@@ -272,8 +273,9 @@ struct nvenc_data {
 	bool output_thread_exited; /* Protected by output_mutex. */
 	bool output_stop;
 	bool output_failed;
-	bool retention_failed; /* Protected by output_mutex; stops new D3D11 input retention. */
+	bool retention_failed; /* Protected by output_mutex; closes the lane to new source frames. */
 	uint64_t retention_stall_started_ns; /* Protected by output_mutex; one continuous pressure episode. */
+	uint64_t retention_drain_started_ns; /* Protected by output_mutex; drains already accepted lane frames. */
 	bool output_processing;
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
