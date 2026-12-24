@@ -53,7 +53,6 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 }
 
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
-#define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX 4
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES (GPU_ENCODE_LANE_MAX_TEXTURES * 4)
@@ -1206,16 +1205,18 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	}
 
 	/*
-	 * Spend available retention capacity on a larger shared source burst
-	 * reserve while preserving at least two private surfaces for one lane.
-	 * At 4K this reserves four source surfaces and sixteen lane surfaces;
-	 * at very large frame sizes it scales source depth down rather than
-	 * starving the minimum encoder lane.
+	 * Keep up to sixteen preallocated surfaces for independent encoder lanes,
+	 * then give every remaining surface to the shared source-frame burst pool.
+	 * Do not cap source retention at four textures: at 1920x1200 NV12 the
+	 * 64-surface budget can hold 48 source surfaces plus 16 lane surfaces.
+	 * At 4K the same byte budget naturally scales this to five source
+	 * surfaces plus sixteen lane surfaces.
 	 */
-	const size_t source_capacity =
-		surface_budget - GPU_ENCODE_LANE_MIN_TEXTURES < GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX
-			? surface_budget - GPU_ENCODE_LANE_MIN_TEXTURES
-			: GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX;
+	const size_t lane_capacity =
+		surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
+			? surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN
+			: GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
+	const size_t source_capacity = surface_budget - lane_capacity;
 
 	video->gpu_encode_stop = false;
 	video->gpu_encode_thread_exited = false;
