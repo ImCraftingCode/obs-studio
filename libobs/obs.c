@@ -860,8 +860,10 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 	 * still be referenced by a driver context. Close the video producer and
 	 * release its render resources, but retain the GPU pool and its owning
 	 * synchronization state rather than destroying backing GL objects. */
-	if (video->gpu_encoder_cleanup_failed) {
-		blog(LOG_ERROR, "Retaining a video mix because GPU encoder texture cleanup failed.");
+	if (video->gpu_encoder_cleanup_failed || video->gpu_encode_thread_initialized ||
+	    video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num) {
+		blog(LOG_ERROR,
+		     "Retaining a video mix because GPU encoder workers or externally registered lane textures remain active.");
 		return;
 	}
 
@@ -878,6 +880,8 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		video->gpu_encoder_mutex_initialized = false;
 	}
 	da_free(video->gpu_encoders);
+	da_free(video->gpu_encoder_lanes);
+	da_free(video->gpu_encoder_retired_lanes);
 
 	video->gpu_encoder_active = 0;
 	video->cur_texture = 0;
