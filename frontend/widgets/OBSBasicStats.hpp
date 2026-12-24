@@ -12,6 +12,7 @@ class QLabel;
 class QGridLayout;
 class QProgressBar;
 class QGroupBox;
+class QVBoxLayout;
 
 class OBSBasicStats : public QFrame {
 	Q_OBJECT
@@ -41,6 +42,7 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageAudioPipeline = nullptr;
 	QGroupBox *audioGroup = nullptr;
 	QLabel *audioStatus = nullptr;
+	QVBoxLayout *audioLayout = nullptr;
 
 	QLabel *renderTime = nullptr;
 	QLabel *skippedFrames = nullptr;

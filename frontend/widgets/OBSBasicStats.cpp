@@ -265,7 +265,7 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	addStorageLabel("Basic.Stats.Storage.AudioPipeline", storageAudioPipeline);
 
 	audioGroup = new QGroupBox(QTStr("Basic.Stats.Audio.Title"), this);
-	auto *audioLayout = new QVBoxLayout(audioGroup);
+	audioLayout = new QVBoxLayout(audioGroup);
 	audioStatus = new QLabel(QTStr("Basic.Stats.Audio.Empty"), audioGroup);
 	audioStatus->setWordWrap(true);
 	audioLayout->addWidget(audioStatus);
@@ -945,6 +945,18 @@ void OBSBasicStats::UpdateAudioStats(obs_output_t *stream, obs_output_t *record)
 	audioStatus->setText(entries.isEmpty()
 		? QTStr("Basic.Stats.Audio.Empty")
 		: QTStr("Basic.Stats.Audio.Monitoring").arg(entries.size()));
+
+	/* Stream and recording can each expose MAX_OUTPUT_AUDIO_ENCODERS tracks.
+	 * Grow the stats rows to the actual distinct encoder count instead of
+	 * silently hiding every encoder after the original fixed twelve. */
+	while (audioStatsRows.size() < entries.size()) {
+		AudioStatsRow row;
+		row.label = new QLabel(audioGroup);
+		row.label->setWordWrap(true);
+		row.label->hide();
+		audioLayout->addWidget(row.label);
+		audioStatsRows.push_back(row);
+	}
 
 	const uint64_t nowNs = os_gettime_ns();
 	for (int i = 0; i < audioStatsRows.size(); i++) {
