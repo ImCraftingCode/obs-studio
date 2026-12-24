@@ -707,7 +707,8 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 		blog(LOG_ERROR,
 		     "Skipping MP4/MOV trailer finalisation after an earlier muxing or storage failure; "
 		     "preserving previously flushed fragments.");
-		return mp4_mux_flush_writer(mux, "preserving completed MP4/MOV fragments after failure") && false;
+		(void)mp4_mux_flush_writer(mux, "preserving completed MP4/MOV fragments after failure");
+		return false;
 	}
 
 	int result = 0;
