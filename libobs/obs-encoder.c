@@ -1451,14 +1451,14 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 			const size_t available_surfaces =
 				mix->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame);
 			const size_t retired = mix->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame);
-			const size_t active = mix->gpu_encoder_active_sequence ? 1U : 0U;
+			const size_t dispatching = mix->gpu_encoder_dispatching;
 			const size_t producers = mix->gpu_encoder_producers;
-			const size_t in_use = queued + retired + active + producers;
-			const size_t capacity = available_surfaces + in_use;
+			const size_t in_use = queued + retired + dispatching + producers;
+			const size_t capacity = mix->gpu_encoder_source_capacity;
 
 			stats->shared_gpu_pool_present = capacity != 0;
 			stats->shared_gpu_overflowed = os_atomic_load_bool(&mix->gpu_encoder_overflowed);
-			stats->shared_gpu_active_sequence = active != 0;
+			stats->shared_gpu_active_sequence = dispatching != 0;
 			stats->shared_gpu_queue_depth = (uint32_t)queued;
 			stats->shared_gpu_surface_capacity = (uint32_t)capacity;
 			stats->shared_gpu_surfaces_in_use = (uint32_t)in_use;
@@ -1472,9 +1472,53 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 					? mix->gpu_encoder_next_sequence - mix->gpu_encoder_completed_sequence
 					: 0;
 
+			struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+			stats->lane_snapshot_valid = true;
+			if (lane) {
+				stats->lane_snapshot_valid = false;
+				if (pthread_mutex_trylock(&lane->mutex) == 0) {
+					const size_t lane_queued = lane->queue.size / sizeof(struct obs_tex_frame);
+					const size_t lane_available =
+						lane->available.size / sizeof(struct obs_tex_frame);
+					const size_t lane_retired = lane->retired.size / sizeof(struct obs_tex_frame);
+					stats->lane_snapshot_valid = true;
+					stats->lane_present = true;
+					stats->lane_worker_active = lane->thread_started && lane->active &&
+								    !lane->stop_requested;
+					stats->lane_worker_processing = lane->worker_processing;
+					stats->lane_overflowed = lane->overflowed;
+					stats->lane_failed = lane->failed;
+					stats->lane_queue_depth = (uint32_t)lane_queued;
+					stats->lane_queue_peak = lane->queue_peak;
+					stats->lane_surface_capacity = lane->surface_capacity;
+					stats->lane_surfaces_available = (uint32_t)lane_available;
+					stats->lane_surfaces_retired = (uint32_t)lane_retired;
+					stats->lane_surfaces_in_use =
+						lane->surface_capacity > lane_available
+							? lane->surface_capacity - (uint32_t)lane_available
+							: 0;
+					stats->lane_dispatch_references = (uint32_t)lane->dispatch_references;
+					stats->lane_dispatched_sequence = lane->dispatched_sequence;
+					stats->lane_completed_sequence = lane->completed_sequence;
+
+					if (stats->bottleneck == OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE) {
+						if (lane->overflowed || lane->failed ||
+						    (lane->surface_capacity && lane_available == 0)) {
+							stats->bottleneck =
+								OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_POOL_EXHAUSTED;
+						} else if (lane->surface_capacity > 1 &&
+							   lane_queued >= (lane->surface_capacity + 1U) / 2U) {
+							stats->bottleneck =
+								OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_QUEUE_BACKED_UP;
+						}
+					}
+					pthread_mutex_unlock(&lane->mutex);
+				}
+			}
+
 			if (stats->bottleneck == OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE) {
 				if (stats->shared_gpu_overflowed ||
-				    (capacity && available_surfaces == 0 && in_use == capacity)) {
+				    (capacity && available_surfaces == 0 && in_use >= capacity)) {
 					stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED;
 				} else if (capacity > 1 && queued >= (capacity + 1U) / 2U) {
 					stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP;
