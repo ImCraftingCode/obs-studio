@@ -1892,12 +1892,13 @@ void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received
 			pthread_mutex_lock(&encoder->video_packet_stats_mutex);
 			encoder->video_packet_packets_received++;
 			encoder->video_packet_bytes_received += pkt->size;
-			if (video_callback_count)
+			if (video_callback_count) {
 				encoder->video_packet_dispatches++;
+				encoder->video_packet_dispatch_time_ns_total += elapsed_ns;
+				if (elapsed_ns > encoder->video_packet_dispatch_time_ns_max)
+					encoder->video_packet_dispatch_time_ns_max = elapsed_ns;
+			}
 			encoder->video_packet_callback_invocations += video_callback_count;
-			encoder->video_packet_dispatch_time_ns_total += elapsed_ns;
-			if (elapsed_ns > encoder->video_packet_dispatch_time_ns_max)
-				encoder->video_packet_dispatch_time_ns_max = elapsed_ns;
 			pthread_mutex_unlock(&encoder->video_packet_stats_mutex);
 		}
 
