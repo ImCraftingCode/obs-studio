@@ -205,13 +205,6 @@ static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_fr
 	return true;
 }
 
-static void lane_signal(struct obs_gpu_encoder_lane *lane)
-{
-	pthread_mutex_lock(&lane->mutex);
-	pthread_cond_broadcast(&lane->cond);
-	pthread_mutex_unlock(&lane->mutex);
-}
-
 static void lane_retire_queued_frames(struct obs_gpu_encoder_lane *lane)
 {
 	struct obs_tex_frame frame;
@@ -418,6 +411,84 @@ static void *gpu_encoder_lane_thread(void *data)
 	return NULL;
 }
 
+#ifdef _WIN32
+/*
+ * D3D11 NVENC consumes the shared handle directly. Create these private lane
+ * resources on the dispatcher device so output start does not enter OBS's
+ * globally serialized graphics context to allocate per-encoder surfaces.
+ */
+static bool create_gpu_lane_frame(struct obs_core_video_mix *video, struct obs_tex_frame *frame)
+{
+	const struct video_output_info *info = video_output_get_info(video->video);
+	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
+	ID3D11Texture2D *texture = NULL;
+	IDXGIResource *resource = NULL;
+	IDXGIKeyedMutex *keyed_mutex = NULL;
+	HRESULT hr;
+
+	memset(frame, 0, sizeof(*frame));
+	if (!device || !info || !info->width || !info->height)
+		return false;
+
+	D3D11_TEXTURE2D_DESC desc = {0};
+	desc.Width = info->width;
+	desc.Height = info->height;
+	desc.MipLevels = 1;
+	desc.ArraySize = 1;
+	desc.Format = info->format == VIDEO_FORMAT_P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+	desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+	hr = device->lpVtbl->CreateTexture2D(device, &desc, NULL, &texture);
+	if (FAILED(hr) || !texture) {
+		if (texture)
+			texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "Failed to create native isolated NVENC lane texture (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+	texture->lpVtbl->SetEvictionPriority(texture, DXGI_RESOURCE_PRIORITY_MAXIMUM);
+
+	hr = texture->lpVtbl->QueryInterface(texture, &IID_IDXGIResource, (void **)&resource);
+	if (FAILED(hr) || !resource) {
+		if (resource)
+			resource->lpVtbl->Release(resource);
+		texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "Failed to query isolated NVENC lane texture as IDXGIResource (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+
+	HANDLE shared_handle = NULL;
+	hr = resource->lpVtbl->GetSharedHandle(resource, &shared_handle);
+	resource->lpVtbl->Release(resource);
+	if (FAILED(hr) || !shared_handle) {
+		texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "Failed to obtain isolated NVENC lane texture handle (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+
+	hr = texture->lpVtbl->QueryInterface(texture, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
+	if (FAILED(hr) || !keyed_mutex) {
+		if (keyed_mutex)
+			keyed_mutex->lpVtbl->Release(keyed_mutex);
+		texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "Isolated NVENC lane texture has no keyed mutex (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+
+	frame->handle = (uint32_t)(uintptr_t)shared_handle;
+	frame->dispatch_texture = texture;
+	frame->dispatch_mutex = keyed_mutex;
+	frame->count = 1;
+	return true;
+}
+#endif
+
 static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t *count)
 {
 	if (video->gpu_encoder_surface_count >= video->gpu_encoder_surface_budget)
@@ -467,7 +538,14 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 
 	for (size_t i = 0; i < surface_count; i++) {
 		struct obs_tex_frame frame = {0};
-		if (!create_gpu_frame(video, &frame)) {
+		bool created = false;
+#ifdef _WIN32
+		if (encoder->info.texture_handle_only)
+			created = create_gpu_lane_frame(video, &frame);
+		else
+#endif
+			created = create_gpu_frame(video, &frame);
+		if (!created) {
 			blog(LOG_ERROR, "Failed to allocate isolated GPU input surface %zu for encoder '%s'.", i,
 			     encoder->context.name);
 			goto fail_budget;
