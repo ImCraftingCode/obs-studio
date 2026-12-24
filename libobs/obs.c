@@ -689,7 +689,6 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 	 * output is started, so the recording-start path only leases surfaces.
 	 */
 	if (video->using_nv12_tex || video->using_p010_tex) {
-		video->gpu_encoder_init_attempted = true;
 		video->gpu_encoder_preinitialized = init_gpu_encoding(video);
 		if (!video->gpu_encoder_preinitialized)
 			blog(LOG_WARNING,
