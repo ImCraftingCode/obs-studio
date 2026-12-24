@@ -1049,7 +1049,8 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.deferredProgress = new QProgressBar(row.container.data());
 			row.submissionProgress = new QProgressBar(row.container.data());
 			row.inFlightProgress = new QProgressBar(row.container.data());
-			row.sharedGpuProgress = new QProgressBar(row.container.data());
+						row.sharedGpuProgress = new QProgressBar(row.container.data());
+			row.laneProgress = new QProgressBar(row.container.data());
 
 			row.inputProgress->setRange(0, 100);
 			row.inputProgress->setTextVisible(true);
@@ -1066,6 +1067,9 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.sharedGpuProgress->setRange(0, 100);
 			row.sharedGpuProgress->setTextVisible(true);
 			row.sharedGpuProgress->setFormat(QTStr("Basic.Stats.NVENC.SharedGPUProgress"));
+			row.laneProgress->setRange(0, 100);
+			row.laneProgress->setTextVisible(true);
+			row.laneProgress->setFormat(QTStr("Basic.Stats.NVENC.LaneProgress"));
 
 			layout->addWidget(row.label.data());
 			layout->addWidget(row.inputProgress.data());
@@ -1073,6 +1077,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			layout->addWidget(row.submissionProgress.data());
 			layout->addWidget(row.inFlightProgress.data());
 			layout->addWidget(row.sharedGpuProgress.data());
+			layout->addWidget(row.laneProgress.data());
 			videoEncoderLayout->addWidget(row.container.data());
 			nvencStatsRows.push_back(row);
 		}
@@ -1216,6 +1221,14 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 							 : (stats.shared_gpu_pool_present
 								    ? QTStr("Basic.Stats.NVENC.SharedGPUProgress")
 								    : QTStr("Basic.Stats.NVENC.SharedGPUInactive")));
+		row.laneProgress->setValue(stats.lane_snapshot_valid && stats.lane_present
+						    ? StorageUsagePercent(stats.lane_surfaces_in_use,
+									   stats.lane_surface_capacity)
+						    : 0);
+		row.laneProgress->setFormat(!stats.lane_snapshot_valid
+						 ? QTStr("Basic.Stats.NVENC.LaneDeferred")
+						 : (stats.lane_present ? QTStr("Basic.Stats.NVENC.LaneProgress")
+									: QTStr("Basic.Stats.NVENC.LaneInactive")));
 		const char *style = stats.output_failed ? "text-danger"
 						    : (stats.bottleneck != OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE
 							       ? "text-warning" : "");
