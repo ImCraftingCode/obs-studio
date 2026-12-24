@@ -3753,10 +3753,8 @@ static void *nvenc_submission_thread(void *data)
 			if (!enc->iterative_enabled && request.input_surface_index != SIZE_MAX)
 				nvenc_unmap_input_surface(enc, request.input_surface_index);
 #ifdef _WIN32
-			if (request.external_texture_index != SIZE_MAX) {
-				if (!d3d11_cancel_external_input(enc, request.external_texture_index, true))
-					d3d11_retire_external_inputs(enc);
-			}
+			if (request.external_texture_index != SIZE_MAX)
+				(void)d3d11_cancel_external_input(enc, request.external_texture_index, false);
 #endif
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->pipeline_stats.input_pipeline_errors++;
