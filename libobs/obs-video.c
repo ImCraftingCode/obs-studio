@@ -443,100 +443,128 @@ static inline void stage_output_texture(struct obs_core_video_mix *video, int cu
 	profile_end(stage_output_texture_name);
 }
 
+/* Signal the GPU worker to drain accepted frames and stop encoders if the
+ * bounded shared-texture pool cannot retain the next composed frame. */
+static inline void mark_gpu_encoder_overflow(struct obs_core_video_mix *video, int skipped_count)
+{
+	for (int i = 0; i < skipped_count; i++)
+		video_output_inc_texture_skipped_frames(video->video);
+	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+		os_sem_post(video->gpu_encode_semaphore);
+	}
+}
+
 static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
 {
-	bool duplicate = !video->gpu_encoder_avail_queue.size ||
-			 (video->gpu_encoder_queue.size && vframe_info->count > 1);
+	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0 ||
+	    os_atomic_load_bool(&video->gpu_encoder_overflowed))
+		return false;
 
-	if (duplicate) {
-		struct obs_tex_frame *tf =
-			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*tf));
-
-		/* texture-based encoding is stopping */
-		if (!tf) {
+	/*
+	 * A scheduler catch-up batch can repeat a previously composed image for
+	 * timestamps for which no distinct composition was produced. A new
+	 * single-count composition must never be replaced by an older queued one.
+	 */
+	if (vframe_info->count > 1 && video->gpu_encoder_queue.size) {
+		struct obs_tex_frame *queued =
+			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*queued));
+		if (!queued) {
+			mark_gpu_encoder_overflow(video, vframe_info->count);
 			return false;
 		}
-
-		tf->count++;
+		queued->count++;
+		video->gpu_encoder_next_sequence++;
 		os_sem_post(video->gpu_encode_semaphore);
 		goto finish;
 	}
 
-	struct obs_tex_frame tf;
-	deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+	if (!video->gpu_encoder_avail_queue.size) {
+		mark_gpu_encoder_overflow(video, vframe_info->count);
+		return false;
+	}
 
-	if (tf.released) {
+	struct obs_tex_frame tf = {0};
+	const size_t attempts = video->gpu_encoder_avail_queue.size / sizeof(tf);
+	bool acquired = false;
+
+	/* One delayed keyed-mutex surface must not block use of other returned
+	 * surfaces. Probe the full available pool with a zero-timeout try. */
+	for (size_t i = 0; i < attempts; i++) {
+		deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
 #ifdef _WIN32
-		/* Never block the graphics thread waiting for an encoder texture.
-		 * If the encoder has not released it yet, return it to the pool and
-		 * retry on a later video frame. */
-		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
-		if (sync_result != 0) {
-			if (sync_result == ETIMEDOUT) {
-				if (!tf.sync_error_logged) {
-					blog(LOG_WARNING,
-					     "Timed out acquiring shared encoder texture; skipping this frame and retrying later.");
-					tf.sync_error_logged = true;
+		if (tf.released) {
+			const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
+			if (sync_result != 0) {
+				if (sync_result == ETIMEDOUT) {
+					if (!tf.sync_error_logged) {
+						blog(LOG_WARNING,
+						     "Shared encoder texture is still owned by the encode worker; trying another retained surface.");
+						tf.sync_error_logged = true;
+					}
+					deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+				} else {
+					blog(LOG_ERROR,
+					     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
+					     sync_result);
+					deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 				}
-				deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
-			} else {
-				blog(LOG_ERROR,
-				     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
-				     sync_result);
-				deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+				continue;
 			}
-			return false;
 		}
 #endif
 		tf.released = false;
+		acquired = true;
+		break;
 	}
 
-	/* the vframe_info->count > 1 case causing a copy can only happen if by
-	 * some chance the very first frame has to be duplicated for whatever
-	 * reason.  otherwise, it goes to the 'duplicate' case above, which
-	 * will ensure better performance. */
+	if (!acquired) {
+		mark_gpu_encoder_overflow(video, vframe_info->count);
+		return false;
+	}
+
 	if (raw_active || vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
 #ifndef _WIN32
-		/* Y and UV textures are views of the same texture on D3D, and
-		 * gs_copy_texture will copy all views of the underlying
-		 * texture. On other platforms, these are two distinct textures
-		 * that must be copied separately. */
+		/* Y and UV textures are separate resources outside D3D. */
 		gs_copy_texture(tf.tex_uv, video->convert_textures_encode[1]);
 #endif
 	} else {
 		gs_texture_t *tex = video->convert_textures_encode[0];
 		gs_texture_t *tex_uv = video->convert_textures_encode[1];
-
 		video->convert_textures_encode[0] = tf.tex;
 		video->convert_textures_encode[1] = tf.tex_uv;
-
 		tf.tex = tex;
 		tf.tex_uv = tex_uv;
+	}
+
+	/* Stop may begin while the render thread is preparing the copy. The
+	 * lifecycle owner takes this mutex before snapshotting the drain sequence. */
+	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0) {
+		deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+		return false;
 	}
 
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
 #ifdef _WIN32
-	/* Publish the texture only after the keyed-mutex hand-off succeeds.
-	 * On failure, keep ownership on the graphics device and recycle the
-	 * texture without queueing work for the encoder thread. */
 	const uint64_t next_lock_key = tf.lock_key + 1;
 	const int sync_result = gs_texture_release_sync(tf.tex, next_lock_key);
 	if (sync_result != 0) {
 		blog(LOG_ERROR,
 		     "Failed to release shared encoder texture (error %d); retiring the texture.",
 		     sync_result);
-		/* Ownership is uncertain after a failed release. Never recycle it. */
 		deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+		mark_gpu_encoder_overflow(video, vframe_info->count);
 		return false;
 	}
 	tf.lock_key = next_lock_key;
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
 #endif
-	tf.released = true;
-	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
+	tf.released = true;
+	tf.sequence = ++video->gpu_encoder_next_sequence;
+	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
 	os_sem_post(video->gpu_encode_semaphore);
 
 finish:
@@ -564,16 +592,18 @@ static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_activ
 	struct obs_vframe_info vframe_info;
 	deque_pop_front(&video->vframe_info_buffer_gpu, &vframe_info, sizeof(vframe_info));
 
-	/* The render thread must not wait for encoder work or GPU resource
-	 * lifecycle operations. If the queue is busy, drop this encode batch and
-	 * account for each due frame instead of stalling rendering. */
+	/* Rendering never waits for encoder queue ownership. If this brief
+	 * bookkeeping lock is contended, fail the affected recordings after the
+	 * already-accepted queue drains instead of silently skipping this frame. */
+	if (os_atomic_load_bool(&video->gpu_encoder_overflowed))
+		goto end;
 	if (pthread_mutex_trylock(&video->gpu_encoder_mutex) != 0) {
-		for (int i = 0; i < vframe_info.count; i++)
-			video_output_inc_texture_skipped_frames(video->video);
+		mark_gpu_encoder_overflow(video, vframe_info.count);
 		goto end;
 	}
 
-	encode_gpu(video, raw_active, &vframe_info);
+	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed))
+		encode_gpu(video, raw_active, &vframe_info);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 end:
