@@ -2358,6 +2358,12 @@ static void nvenc_destroy(void *data)
 		return;
 	}
 
+#ifdef _WIN32
+	/* Both workers have exited; no submission or bitstream callback can still
+	 * reference an external input. Any leftover core lease is now retired. */
+	d3d11_retire_external_inputs(enc);
+#endif
+
 	nvenc_log_pipeline_stats(enc);
 
 	if (enc->iterative_work_sync_initialized) {
@@ -3847,7 +3853,6 @@ static void *nvenc_submission_thread(void *data)
 #ifdef _WIN32
 			if (enc->output_stop_event)
 				SetEvent(enc->output_stop_event);
-			d3d11_retire_external_inputs(enc);
 #endif
 			error("NVENC made no output progress for 20 seconds while submitting an input frame.");
 			obs_encoder_signal_failure(enc->encoder);
@@ -3910,9 +3915,6 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	/* Failed submissions may leave requests staged but never accepted by NVENC.
 	 * Release producer-owned pinned staging and input surfaces only after the
 	 * worker has stopped, so no queued copy can still be reading either slot. */
-#ifdef _WIN32
-	d3d11_retire_external_inputs(enc);
-#endif
 	for (size_t i = 0; i < enc->submit_queue.num; i++) {
 		struct nvenc_input_request *request = &enc->submit_queue.array[i];
 		if (request->staging_surface_index != SIZE_MAX)
@@ -4028,7 +4030,6 @@ static void *nvenc_output_thread(void *data)
 				enc->output_stop = true;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
-				d3d11_retire_external_inputs(enc);
 				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
@@ -4066,7 +4067,6 @@ static void *nvenc_output_thread(void *data)
 			enc->output_stop = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
-			d3d11_retire_external_inputs(enc);
 			obs_encoder_signal_failure(enc->encoder);
 			break;
 		}
@@ -4119,6 +4119,42 @@ static bool nvenc_stop_output_thread(struct nvenc_data *enc)
 	enc->output_thread_started = false;
 	return true;
 }
+
+/*
+ * A failed texture pipeline must release libobs texture leases without racing
+ * either NVENC worker. Stop/join submission first, then completion, and only
+ * then mark any remaining external inputs non-reusable.
+ */
+static bool nvenc_abort_texture_pipeline(struct nvenc_data *enc)
+{
+	if (!enc)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->output_failed = true;
+	enc->output_stop = true;
+	enc->submit_stop = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+	if (enc->output_stop_event)
+		SetEvent(enc->output_stop_event);
+#endif
+
+	if (!nvenc_stop_submission_thread(enc)) {
+		error("Unable to join NVENC submission worker while aborting a failed texture pipeline.");
+		return false;
+	}
+	if (!nvenc_stop_output_thread(enc)) {
+		error("Unable to join NVENC completion worker while aborting a failed texture pipeline.");
+		return false;
+	}
+#ifdef _WIN32
+	d3d11_retire_external_inputs(enc);
+#endif
+	return true;
+}
+
 
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
 {
@@ -4188,9 +4224,7 @@ static bool nvenc_drain_texture_encode(void *data)
 		return true;
 
 	if (!nvenc_send_eos(enc)) {
-#ifdef _WIN32
-		d3d11_retire_external_inputs(enc);
-#endif
+		(void)nvenc_abort_texture_pipeline(enc);
 		return false;
 	}
 
@@ -4202,11 +4236,11 @@ static bool nvenc_drain_texture_encode(void *data)
 			     !enc->submit_processing && !enc->output_processing;
 	pthread_mutex_unlock(&enc->output_mutex);
 
-#ifdef _WIN32
-	if (!drained)
-		d3d11_retire_external_inputs(enc);
-#endif
-	return drained;
+	if (!drained) {
+		(void)nvenc_abort_texture_pipeline(enc);
+		return false;
+	}
+	return true;
 }
 
 static void nvenc_release_current_packet(struct nvenc_data *enc)
