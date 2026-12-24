@@ -3410,7 +3410,8 @@ void activate_gpu_encode(obs_encoder_t *encoder)
 static bool wait_gpu_encode_sequence(struct obs_core_video_mix *video, uint64_t sequence)
 {
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	while (video->gpu_encoder_completed_sequence < sequence && video->gpu_encode_thread_initialized)
+	while (video->gpu_encoder_completed_sequence < sequence && video->gpu_encode_thread_initialized &&
+	       !video->gpu_encode_thread_exited)
 		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
 	const bool completed = video->gpu_encoder_completed_sequence >= sequence;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
