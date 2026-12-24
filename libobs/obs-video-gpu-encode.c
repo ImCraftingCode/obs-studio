@@ -1131,6 +1131,33 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encoder_surface_count++;
 	}
 
+#ifdef _WIN32
+	/*
+	 * Preallocate handle-only NVENC lane textures with the mix. The normal
+	 * output-start path leases these native D3D11 surfaces and performs no
+	 * driver texture creation. Reserve as much as the aggregate mix budget
+	 * allows, up to two four-surface lanes.
+	 */
+	const size_t lane_budget = surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT;
+	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
+					 ? lane_budget
+					 : GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
+	if (preallocated_lane_count < GPU_ENCODE_LANE_MIN_TEXTURES) {
+		blog(LOG_ERROR, "The GPU retention budget cannot reserve the minimum isolated NVENC lane pool.");
+		goto fail;
+	}
+	deque_reserve(&video->gpu_encoder_lane_avail_queue, preallocated_lane_count);
+	for (size_t i = 0; i < preallocated_lane_count; i++) {
+		struct obs_tex_frame frame = {0};
+		if (!create_gpu_lane_frame(video, &frame)) {
+			blog(LOG_ERROR, "Failed to preallocate native D3D11 lane surface %zu.", i);
+			goto fail;
+		}
+		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+		video->gpu_encoder_surface_count++;
+	}
+#endif
+
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
 		goto fail;
 	semaphore_initialized = true;
@@ -1153,6 +1180,12 @@ fail:
 		os_sem_destroy(video->gpu_encode_semaphore);
 		video->gpu_encode_semaphore = NULL;
 	}
+	while (video->gpu_encoder_lane_avail_queue.size >= sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame frame = {0};
+		deque_pop_front(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+		destroy_gpu_frame(&frame);
+	}
+	deque_free(&video->gpu_encoder_lane_avail_queue);
 	while (video->gpu_encoder_avail_queue.size >= sizeof(struct obs_tex_frame)) {
 		struct obs_tex_frame frame = {0};
 		deque_pop_front(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
@@ -1238,6 +1271,7 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	free_deque(video->gpu_encoder_queue);
 	free_deque(video->gpu_encoder_avail_queue);
 	free_deque(video->gpu_encoder_retired_queue);
+	free_deque(video->gpu_encoder_lane_avail_queue);
 #undef free_deque
 
 #ifdef _WIN32
