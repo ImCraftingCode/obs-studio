@@ -976,18 +976,29 @@ fail:
 	return false;
 }
 
-void stop_gpu_encoding_thread(struct obs_core_video_mix *video)
+bool stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 {
-	if (video->gpu_encode_thread_initialized) {
-		os_atomic_set_bool(&video->gpu_encode_stop, true);
-		os_sem_post(video->gpu_encode_semaphore);
-		pthread_join(video->gpu_encode_thread, NULL);
-		video->gpu_encode_thread_initialized = false;
+	if (!video->gpu_encode_thread_initialized)
+		return true;
+
+	os_atomic_set_bool(&video->gpu_encode_stop, true);
+	os_sem_post(video->gpu_encode_semaphore);
+	const int result = pthread_join(video->gpu_encode_thread, NULL);
+	if (result != 0) {
+		blog(LOG_ERROR, "Failed to join GPU fan-out dispatcher (%d); retaining its queues and textures.", result);
+		return false;
 	}
+
+	video->gpu_encode_thread_initialized = false;
+	return true;
 }
 
 void free_gpu_encoding(struct obs_core_video_mix *video)
 {
+	if (video->gpu_encode_thread_initialized) {
+		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher is still running.");
+		return;
+	}
 	if (video->gpu_encode_semaphore) {
 		os_sem_destroy(video->gpu_encode_semaphore);
 		video->gpu_encode_semaphore = NULL;
@@ -1032,5 +1043,8 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_surface_budget = 0;
 	video->gpu_encoder_frame_bytes = 0;
 	video->gpu_encoder_source_capacity = 0;
+	da_free(video->gpu_encoder_lanes);
+	da_free(video->gpu_encoder_retired_lanes);
+	da_free(video->gpu_encoders);
 }
 
