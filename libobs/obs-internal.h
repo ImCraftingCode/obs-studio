@@ -364,6 +364,7 @@ struct obs_gpu_encoder_lane {
 	uint64_t stop_sequence;
 	uint64_t dispatched_sequence;
 	uint64_t completed_sequence;
+	size_t dispatch_references;
 	uint32_t surface_capacity;
 	uint32_t queue_peak;
 };
