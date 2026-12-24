@@ -371,6 +371,7 @@ struct handle_tex {
 	NV_ENC_INPUT_PTR mapped_res;
 	uint64_t lease_id;
 	uint64_t next_key;
+	bool keyed_mutex_acquired;
 	bool busy;
 #else
 	GLuint tex_id;

@@ -9,6 +9,8 @@
 
 #include <d3d11_4.h>
 
+static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr);
+
 /*
  * NVENC implementation using Direct3D 11 context and textures
  */
@@ -143,22 +145,44 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 		return false;
 
 	/*
-	 * The lane has already drained every accepted asynchronous texture lease
-	 * before this hook is called. Do not unregister or release a resource that
-	 * still has a live NVENC map or outstanding lease. After DestroyEncoder,
-	 * the session owns cleanup of any remaining registrations.
+	 * Both the callback lane and NVENC workers have stopped before cleanup.
+	 * A zero lease_id means libobs no longer owns this texture; mapped_res and
+	 * keyed_mutex_acquired independently describe driver ownership. Retry each
+	 * transition rather than treating busy as an un-recoverable aggregate flag.
 	 */
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *input = &enc->input_textures.array[i];
-		if (enc->session && (input->busy || input->mapped_res)) {
-			error("Shared D3D11 input texture %zu is still owned during texture-pool teardown.", i);
+		if (input->lease_id) {
+			error("Shared D3D11 input texture %zu still has core lease %llu during cleanup.",
+			      i, (unsigned long long)input->lease_id);
 			return false;
 		}
-		if (!enc->session) {
-			input->busy = false;
+
+		if (input->mapped_res) {
+			if (enc->session) {
+				NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, input->mapped_res);
+				if (NV_FAILED(status)) {
+					nv_failed(enc->encoder, status, __FUNCTION__,
+						  "nvEncUnmapInputResource(shared D3D11 cleanup retry)");
+					return false;
+				}
+			}
 			input->mapped_res = NULL;
-			input->res = NULL;
 		}
+
+		if (input->keyed_mutex_acquired) {
+			if (!input->km) {
+				error("Shared D3D11 input texture %zu has keyed-mutex ownership but no mutex reference.", i);
+				return false;
+			}
+			const HRESULT hr = input->km->lpVtbl->ReleaseSync(input->km, input->next_key);
+			if (hr != S_OK) {
+				d3d11_report_keyed_mutex_failure(enc, "ReleaseSync during external-input cleanup", hr);
+				return false;
+			}
+			input->keyed_mutex_acquired = false;
+		}
+		input->busy = false;
 	}
 
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
@@ -167,7 +191,6 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 			if (!enc->session) {
 				/* DestroyEncoder released all registrations after a failed drain. */
 				input->res = NULL;
-				input->mapped_res = NULL;
 			} else {
 				NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, input->res);
 				if (NV_FAILED(status)) {
@@ -498,6 +521,28 @@ bool d3d11_map_external_input(struct nvenc_data *enc, size_t external_texture_in
 	return input->mapped_res != NULL;
 }
 
+static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_texture_index,
+					 IDXGIKeyedMutex *mutex, uint64_t next_key, const char *operation)
+{
+	if (!enc || !mutex || external_texture_index >= enc->input_textures.num)
+		return false;
+
+	const HRESULT hr = mutex->lpVtbl->ReleaseSync(mutex, next_key);
+	if (hr != S_OK) {
+		d3d11_report_keyed_mutex_failure(enc, operation, hr);
+		return false;
+	}
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (external_texture_index < enc->input_textures.num) {
+		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+		if (input->km == mutex)
+			input->keyed_mutex_acquired = false;
+	}
+	pthread_mutex_unlock(&enc->output_mutex);
+	return true;
+}
+
 bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable)
 {
 	if (!enc || external_texture_index >= enc->input_textures.num)
@@ -507,51 +552,47 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 	if (!input->busy || !input->lease_id)
 		return false;
 
-	bool d3d11_ownership_returned = true;
+	bool ownership_returned = true;
 	if (input->mapped_res) {
-		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, input->mapped_res);
-		if (NV_FAILED(status)) {
-			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(shared D3D11 cancel)");
-			reusable = false;
-			d3d11_ownership_returned = false;
+		if (enc->session) {
+			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, input->mapped_res);
+			if (NV_FAILED(status)) {
+				nv_failed(enc->encoder, status, __FUNCTION__,
+					  "nvEncUnmapInputResource(shared D3D11 cancel)");
+				ownership_returned = false;
+			} else {
+				input->mapped_res = NULL;
+			}
 		} else {
+			/* DestroyEncoder invalidates any remaining NVENC map. */
 			input->mapped_res = NULL;
 		}
 	}
 
-	/*
-	 * A failed submission still returns the keyed mutex when NVENC has
-	 * successfully unmapped the input. The core will retire (not reuse) that
-	 * texture, but releasing the mutex gives teardown a known ownership
-	 * boundary. If unmap failed, leave the resource locked and retained.
-	 */
-	if (d3d11_ownership_returned) {
-		HRESULT hr = input->km->lpVtbl->ReleaseSync(input->km, input->next_key);
-		if (hr != S_OK) {
-			d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after external input cancel", hr);
-			reusable = false;
-			d3d11_ownership_returned = false;
-		}
+	if (ownership_returned && input->keyed_mutex_acquired) {
+		if (!input->km ||
+		    !d3d11_return_keyed_mutex(enc, external_texture_index, input->km, input->next_key,
+					      "ReleaseSync after external input cancel"))
+			ownership_returned = false;
 	}
+	if (input->mapped_res || input->keyed_mutex_acquired)
+		ownership_returned = false;
+	if (!ownership_returned)
+		reusable = false;
 
 	const uint64_t lease_id = input->lease_id;
-	if (reusable || d3d11_ownership_returned) {
-		/*
-		 * Publish the backend slot state before releasing the core lease. The
-		 * lane may immediately wake and reuse a returned surface, or move a
-		 * retired surface into its teardown list.
-		 */
+	if (ownership_returned) {
+		/* Publish driver ownership before releasing the core lease. */
 		pthread_mutex_lock(&enc->output_mutex);
 		input->busy = false;
 		input->lease_id = 0;
-		input->mapped_res = NULL;
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
 	const bool released = obs_encoder_release_gpu_texture(enc->encoder, lease_id, input->next_key, reusable);
 	if (!released) {
-		if (reusable || d3d11_ownership_returned) {
+		if (ownership_returned) {
 			pthread_mutex_lock(&enc->output_mutex);
 			input->busy = true;
 			input->lease_id = lease_id;
@@ -561,10 +602,11 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		      (unsigned long long)lease_id);
 		return false;
 	}
+
 	if (!reusable) {
 		pthread_mutex_lock(&enc->output_mutex);
 		if (input->lease_id == lease_id)
-			input->lease_id = 0; /* Core has retired this resource; do not release it twice. */
+			input->lease_id = 0; /* Core lease is retired; driver state is retryable separately. */
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 	return reusable;
@@ -716,6 +758,14 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
+	pthread_mutex_lock(&enc->output_mutex);
+	if (external_texture_index < enc->input_textures.num) {
+		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+		input->keyed_mutex_acquired = true;
+		input->next_key = *next_key;
+	}
+	pthread_mutex_unlock(&enc->output_mutex);
+
 	/*
 	 * The lane surface is already a dedicated, format-matched D3D11 texture.
 	 * Register it directly with NVENC for ordinary submissions and keep its
@@ -735,11 +785,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		pthread_mutex_unlock(&enc->output_mutex);
 
 		if (!available) {
-			hr = km->lpVtbl->ReleaseSync(km, *next_key);
-			if (hr == S_OK)
+			if (d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key,
+						     "ReleaseSync for duplicate external input"))
 				*texture_returned = true;
-			else
-				d3d11_report_keyed_mutex_failure(enc, "ReleaseSync for duplicate external input", hr);
 			return false;
 		}
 
@@ -765,12 +813,11 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 */
 	bool retention_failed = false;
 	if (!nvenc_wait_acquire_texture_slot(enc, &input_surface_index, &pending_texture_index, &retention_failed)) {
-		hr = km->lpVtbl->ReleaseSync(km, *next_key);
-		if (hr == S_OK) {
+		if (d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key,
+					     "ReleaseSync after NVENC retention wait")) {
 			*texture_returned = true;
 		} else {
 			nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
-			d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after NVENC retention wait", hr);
 		}
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		if (retention_failed || hr != S_OK)
@@ -787,11 +834,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 	const uint64_t copy_call_ns = os_gettime_ns() - copy_call_start_ns;
 
-	hr = km->lpVtbl->ReleaseSync(km, *next_key);
-	if (hr != S_OK) {
+	if (!d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key, "ReleaseSync")) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		d3d11_report_keyed_mutex_failure(enc, "ReleaseSync", hr);
 		if (input_surface_index != SIZE_MAX)
 			nvenc_release_input_slot(enc, input_surface_index);
 		if (pending_texture_index != SIZE_MAX)
