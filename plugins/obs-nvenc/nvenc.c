@@ -2902,6 +2902,7 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
  * wait immediately.
  */
 #define NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS 5000U
+#define NVENC_TEXTURE_RETENTION_DRAIN_TIMEOUT_MS 20000U
 
 bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
 				     size_t *pending_texture_index, bool *retention_failed)
@@ -2922,8 +2923,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	enc->pipeline_stats.input_callbacks++;
 
 	for (;;) {
-		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->retention_failed ||
-		    enc->iterative_flushing) {
+		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
 			if (wait_started) {
 				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
 				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
@@ -2935,6 +2935,12 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			return false;
 		}
 
+		/*
+		 * Once the first retention failure closes the GPU lane, callbacks that
+		 * reach this function are descriptors already accepted by that lane.
+		 * Continue retaining those frames while NVENC drains; do not reject the
+		 * entire accepted queue merely because new source frames are disabled.
+		 */
 		if (nvenc_find_free_input_slot_locked(enc, input_surface_index)) {
 			if (wait_started) {
 				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
@@ -2944,14 +2950,17 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 				enc->pipeline_stats.retention_wait_samples++;
 			}
 
-			size_t busy_pending_slots = 0;
-			for (size_t i = 0; i < enc->pending_textures.num; i++)
-				busy_pending_slots += enc->pending_textures.array[i].busy ? 1U : 0U;
-			const int recovered_in_flight_limit = enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
-			if (!enc->submit_queue.num && !enc->submit_processing && !busy_pending_slots &&
-			    enc->buffers_queued <= recovered_in_flight_limit && enc->output_pending <= 1 &&
-			    !enc->output_processing)
-				enc->retention_stall_started_ns = 0;
+			if (!enc->retention_failed) {
+				size_t busy_pending_slots = 0;
+				for (size_t i = 0; i < enc->pending_textures.num; i++)
+					busy_pending_slots += enc->pending_textures.array[i].busy ? 1U : 0U;
+				const int recovered_in_flight_limit =
+					enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
+				if (!enc->submit_queue.num && !enc->submit_processing && !busy_pending_slots &&
+				    enc->buffers_queued <= recovered_in_flight_limit && enc->output_pending <= 1 &&
+				    !enc->output_processing)
+					enc->retention_stall_started_ns = 0;
+			}
 
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
@@ -2971,14 +2980,17 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 				enc->pipeline_stats.retention_wait_samples++;
 			}
 
-			size_t busy_pending_slots = 0;
-			for (size_t pending = 0; pending < enc->pending_textures.num; pending++)
-				busy_pending_slots += enc->pending_textures.array[pending].busy ? 1U : 0U;
-			const int recovered_in_flight_limit = enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
-			if (!enc->submit_queue.num && !enc->submit_processing &&
-			    busy_pending_slots <= 1U && enc->buffers_queued <= recovered_in_flight_limit &&
-			    enc->output_pending <= 1 && !enc->output_processing)
-				enc->retention_stall_started_ns = 0;
+			if (!enc->retention_failed) {
+				size_t busy_pending_slots = 0;
+				for (size_t pending = 0; pending < enc->pending_textures.num; pending++)
+					busy_pending_slots += enc->pending_textures.array[pending].busy ? 1U : 0U;
+				const int recovered_in_flight_limit =
+					enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
+				if (!enc->submit_queue.num && !enc->submit_processing &&
+				    busy_pending_slots <= 1U && enc->buffers_queued <= recovered_in_flight_limit &&
+				    enc->output_pending <= 1 && !enc->output_processing)
+					enc->retention_stall_started_ns = 0;
+			}
 
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
@@ -2988,19 +3000,27 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			wait_started = true;
 			enc->pipeline_stats.input_slots_unavailable++;
 			enc->pipeline_stats.deferred_frame_queue_exhausted++;
-			if (!enc->retention_stall_started_ns)
+			if (!enc->retention_failed && !enc->retention_stall_started_ns)
 				enc->retention_stall_started_ns = os_gettime_ns();
+			if (enc->retention_failed && !enc->retention_drain_started_ns)
+				enc->retention_drain_started_ns = os_gettime_ns();
 		}
 
 		const uint64_t now_ns = os_gettime_ns();
-		const uint64_t stalled_ns = now_ns - enc->retention_stall_started_ns;
-		const uint64_t timeout_ns = (uint64_t)NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS * 1000000ULL;
-		if (stalled_ns >= timeout_ns) {
+		const bool draining_accepted_frames = enc->retention_failed;
+		const uint64_t episode_start_ns = draining_accepted_frames ? enc->retention_drain_started_ns
+									     : enc->retention_stall_started_ns;
+		const uint64_t timeout_ns =
+			(uint64_t)(draining_accepted_frames ? NVENC_TEXTURE_RETENTION_DRAIN_TIMEOUT_MS
+						    : NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS) *
+			1000000ULL;
+		const uint64_t elapsed_ns = now_ns - episode_start_ns;
+		if (elapsed_ns >= timeout_ns) {
 			wait_error = ETIMEDOUT;
 			break;
 		}
 
-		const uint64_t remaining_ns = timeout_ns - stalled_ns;
+		const uint64_t remaining_ns = timeout_ns - elapsed_ns;
 		struct timespec deadline = {0};
 		if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
 			wait_error = EINVAL;
@@ -3021,15 +3041,23 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	}
 
 	const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
-	const uint64_t stalled_ns = enc->retention_stall_started_ns
-				    ? os_gettime_ns() - enc->retention_stall_started_ns
-				    : wait_ns;
+	const bool first_failure = !enc->retention_failed;
+	const uint64_t episode_start_ns =
+		first_failure ? enc->retention_stall_started_ns : enc->retention_drain_started_ns;
+	const uint64_t episode_ns = episode_start_ns ? os_gettime_ns() - episode_start_ns : wait_ns;
 	enc->pipeline_stats.retention_wait_ns_total += wait_ns;
 	if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
 		enc->pipeline_stats.retention_wait_ns_max = wait_ns;
 	enc->pipeline_stats.retention_wait_samples++;
-	if (wait_error == ETIMEDOUT)
+	if (first_failure) {
+		enc->retention_failed = true;
+		enc->retention_drain_started_ns = os_gettime_ns();
 		enc->pipeline_stats.retention_wait_timeouts++;
+		*retention_failed = true;
+	} else {
+		enc->pipeline_stats.retention_drain_timeouts++;
+	}
+	pthread_cond_broadcast(&enc->output_cond);
 
 	size_t busy_input_slots = 0;
 	for (size_t i = 0; i < enc->input_surface_count && i < enc->textures.num; i++)
@@ -3047,29 +3075,39 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	const uint64_t completion_timeouts = enc->pipeline_stats.completion_timeouts;
 	const uint64_t completion_errors = enc->pipeline_stats.completion_errors;
 	const uint64_t submission_errors = enc->pipeline_stats.submission_errors;
-	enc->retention_failed = true;
-	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
-	error("NVENC input retention wait failed: deadline_ms=%u episode_elapsed_ms=%llu callback_wait_ms=%llu wait_error=%d "
-	      "input_slots=%zu/%u deferred_slots=%zu/%zu queued_requests=%zu buffers_queued=%d "
-	      "output_pending=%u output_processing=%s submit_processing=%s output_failed=%s "
-	      "completion_timeouts=%llu completion_errors=%llu submission_errors=%llu.",
-	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, (unsigned long long)(stalled_ns / 1000000ULL),
-	      (unsigned long long)(wait_ns / 1000000ULL), wait_error, busy_input_slots, enc->input_surface_count,
-	      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
-	      output_processing ? "true" : "false", submit_processing ? "true" : "false",
-	      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
-	      (unsigned long long)completion_errors, (unsigned long long)submission_errors);
-
-	if (wait_error == ETIMEDOUT) {
+	if (first_failure) {
+		error("NVENC input retention failed: deadline_ms=%u elapsed_ms=%llu callback_wait_ms=%llu wait_error=%d "
+		      "input_slots=%zu/%u deferred_slots=%zu/%zu queued_requests=%zu buffers_queued=%d "
+		      "output_pending=%u output_processing=%s submit_processing=%s output_failed=%s "
+		      "completion_timeouts=%llu completion_errors=%llu submission_errors=%llu. "
+		      "Closing the lane to new frames; draining its already accepted frames for up to %u ms.",
+		      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, (unsigned long long)(episode_ns / 1000000ULL),
+		      (unsigned long long)(wait_ns / 1000000ULL), wait_error, busy_input_slots, enc->input_surface_count,
+		      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
+		      output_processing ? "true" : "false", submit_processing ? "true" : "false",
+		      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
+		      (unsigned long long)completion_errors, (unsigned long long)submission_errors,
+		      NVENC_TEXTURE_RETENTION_DRAIN_TIMEOUT_MS);
 		obs_encoder_set_last_error(
 			enc->encoder,
-			"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording was stopped; see the NVENC retention diagnostic in the log.");
+			"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording is stopping; previously accepted lane frames will be drained.");
 	} else {
-		obs_encoder_set_last_error(enc->encoder, "NVENC input-retention wait failed; see the NVENC diagnostic in the log.");
+		error("NVENC accepted-frame drain timed out: deadline_ms=%u elapsed_ms=%llu callback_wait_ms=%llu wait_error=%d "
+		      "input_slots=%zu/%u deferred_slots=%zu/%zu queued_requests=%zu buffers_queued=%d "
+		      "output_pending=%u output_processing=%s submit_processing=%s output_failed=%s "
+		      "completion_timeouts=%llu completion_errors=%llu submission_errors=%llu.",
+		      NVENC_TEXTURE_RETENTION_DRAIN_TIMEOUT_MS, (unsigned long long)(episode_ns / 1000000ULL),
+		      (unsigned long long)(wait_ns / 1000000ULL), wait_error, busy_input_slots, enc->input_surface_count,
+		      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
+		      output_processing ? "true" : "false", submit_processing ? "true" : "false",
+		      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
+		      (unsigned long long)completion_errors, (unsigned long long)submission_errors);
+		obs_encoder_set_last_error(
+			enc->encoder,
+			"NVENC could not drain previously accepted frames within the retention drain limit; see the NVENC diagnostics in the log.");
 	}
-	*retention_failed = true;
 	return false;
 }
 #endif
