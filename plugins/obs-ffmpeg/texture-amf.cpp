@@ -1522,7 +1522,7 @@ static bool amf_avc_update(void *data, obs_data_t *settings)
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_avc_rate_control(rc_str);
-	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
+	return amf_schedule_update(enc, rc, bitrate * 1000, qp);
 }
 
 static inline void adjust_recommended_avc_defaults(amf_base *enc, obs_data_t *settings)
@@ -1975,7 +1975,7 @@ static bool amf_hevc_update(void *data, obs_data_t *settings)
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_hevc_rate_control(rc_str);
-	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
+	return amf_schedule_update(enc, rc, bitrate * 1000, qp);
 }
 
 static inline void adjust_recommended_hevc_defaults(amf_base *enc, obs_data_t *settings)
