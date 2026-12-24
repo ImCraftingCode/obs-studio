@@ -426,6 +426,7 @@ struct obs_core_video_mix {
 	size_t gpu_encoder_source_capacity;
 	bool gpu_encoder_teardown;
 	bool gpu_encoder_init_attempted;
+	bool gpu_encoder_preinitialized;
 #ifdef _WIN32
 	void *gpu_dispatch_device;
 	void *gpu_dispatch_context;
