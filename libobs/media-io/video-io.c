@@ -175,11 +175,14 @@ static inline bool video_output_cur_frame(struct video_output *video)
 	pthread_mutex_unlock(&video->data_mutex);
 
 	if (notify_overflow) {
+		size_t notified_encoders = 0;
 		pthread_mutex_lock(&video->input_mutex);
 		for (size_t i = 0; i < video->inputs.num; i++) {
 			struct video_input *input = video->inputs.array + i;
-			if (input->failure_callback)
-				input->failure_callback(input->param);
+			if (!input->failure_callback)
+				continue;
+			input->failure_callback(input->param);
+			notified_encoders++;
 		}
 		pthread_mutex_unlock(&video->input_mutex);
 
@@ -189,10 +192,17 @@ static inline bool video_output_cur_frame(struct video_output *video)
 		video->overflowed_frames = 0;
 		pthread_mutex_unlock(&video->data_mutex);
 
-		blog(LOG_ERROR,
-		     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
-		     "Previously accepted frames were drained; affected raw encoders were notified.",
-		     (unsigned long long)overflowed_frames);
+		if (notified_encoders) {
+			blog(LOG_ERROR,
+			     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
+			     "Previously accepted frames were drained; %zu raw encoder(s) were notified.",
+			     (unsigned long long)overflowed_frames, notified_encoders);
+		} else {
+			blog(LOG_ERROR,
+			     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
+			     "Previously accepted frames were drained; no registered failure callbacks were present.",
+			     (unsigned long long)overflowed_frames);
+		}
 	}
 	return complete;
 }
@@ -240,7 +250,10 @@ static inline void init_cache(struct video_output *video)
 
 	const size_t frame_bytes =
 		video_frame_get_buffer_size(video->info.format, video->info.width, video->info.height);
-	if (frame_bytes) {
+	if (!frame_bytes) {
+		/* Unsupported/invalid layouts cannot justify expanding retention. */
+		video->info.cache_size = DEFAULT_CACHE_SIZE;
+	} else {
 		size_t budget_frames = (size_t)(RAW_FRAME_CACHE_BUDGET_BYTES / frame_bytes);
 		if (!budget_frames)
 			budget_frames = 1;
