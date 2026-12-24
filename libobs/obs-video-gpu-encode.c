@@ -59,7 +59,13 @@ static void *gpu_encode_thread(void *data)
 			if (report_overflow) {
 				video->gpu_encoder_failure_reported = true;
 				for (size_t i = 0; i < video->gpu_encoders.num; i++) {
-					obs_encoder_t *encoder = obs_encoder_get_ref(video->gpu_encoders.array[i]);
+					obs_encoder_t *candidate = video->gpu_encoders.array[i];
+					/* Do not queue a second stop for an encoder whose stop
+					 * boundary or failure task is already in progress. */
+					if (candidate->gpu_encode_stop_pending ||
+					    os_atomic_load_long(&candidate->failure_stop_generation) != -1)
+						continue;
+					obs_encoder_t *encoder = obs_encoder_get_ref(candidate);
 					if (encoder)
 						da_push_back(encoders, &encoder);
 				}
