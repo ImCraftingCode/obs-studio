@@ -46,6 +46,8 @@
 #define MP4_MUX_IO_BUFFER_SIZE (64 * 1024)
 #define MP4_MUX_MAX_TRACKS 16
 #define MP4_MUX_FRAGMENT_DURATION_US INT64_C(2000000)
+/* Bound movenc's in-memory sample cluster if a keyframe is delayed. */
+#define MP4_MUX_FRAGMENT_MAX_BYTES (128 * 1024 * 1024)
 
 struct mp4_mux_track {
 	obs_encoder_t *encoder;
@@ -439,6 +441,7 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 		dstr_cat(&movflags, "+use_metadata_tags");
 	av_dict_set(&options, "movflags", movflags.array, 0);
 	av_dict_set_int(&options, "frag_duration", MP4_MUX_FRAGMENT_DURATION_US, 0);
+	av_dict_set_int(&options, "frag_size", MP4_MUX_FRAGMENT_MAX_BYTES, 0);
 	dstr_free(&movflags);
 
 	if (mux->flags & MP4_WRITE_ENCODER_INFO) {
@@ -510,8 +513,9 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 		return NULL;
 	}
 
-	info("Created FFmpeg %s muxer with hybrid fragmented output and an initial empty moov header.",
-	     format_name);
+	info("Created FFmpeg %s muxer with hybrid fragmented output, an initial empty moov header, "
+	     "2-second duration and %u MiB fragment bounds.",
+	     format_name, (unsigned)(MP4_MUX_FRAGMENT_MAX_BYTES / (1024 * 1024)));
 	return mux;
 }
 
