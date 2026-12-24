@@ -854,7 +854,10 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 
 #ifdef _WIN32
 	IDXGIKeyedMutex *source_mutex = (IDXGIKeyedMutex *)frame->dispatch_mutex;
-	if (frame->released) {
+	if (!frame->released || !source_mutex || !frame->dispatch_texture || frame->lock_key == UINT64_MAX) {
+		blog(LOG_ERROR, "GPU fan-out received a source texture with invalid ownership state.");
+		source_reusable = false;
+	} else {
 		const HRESULT hr = source_mutex->lpVtbl->AcquireSync(source_mutex, frame->lock_key, INFINITE);
 		if (hr != S_OK) {
 			blog(LOG_ERROR, "GPU fan-out could not acquire a retained source texture (0x%08lX).",
@@ -875,7 +878,7 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 	if (source_reusable && source_acquired) {
 		const uint64_t next_key = frame->lock_key + 1;
 		const HRESULT hr = source_mutex->lpVtbl->ReleaseSync(source_mutex, next_key);
-		if (FAILED(hr)) {
+		if (hr != S_OK) {
 			blog(LOG_ERROR, "GPU fan-out could not return a retained source texture (0x%08lX).",
 			     (unsigned long)hr);
 			source_reusable = false;
