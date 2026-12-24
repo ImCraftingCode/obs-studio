@@ -411,6 +411,8 @@ static void *gpu_encoder_lane_thread(void *data)
 
 	pthread_mutex_lock(&lane->mutex);
 	lane_retire_queued_frames(lane);
+	lane->worker_processing = false;
+	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
 	pthread_mutex_unlock(&lane->mutex);
 	return NULL;
@@ -477,7 +479,9 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 		blog(LOG_ERROR, "Failed to start the isolated GPU worker for encoder '%s'.", encoder->context.name);
 		goto fail_budget;
 	}
+	pthread_mutex_lock(&lane->mutex);
 	lane->thread_started = true;
+	pthread_mutex_unlock(&lane->mutex);
 	return lane;
 
 fail_budget:
@@ -520,15 +524,40 @@ void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane)
 
 bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane)
 {
-	if (!lane || !lane->thread_started)
+	if (!lane)
 		return true;
+
+	pthread_mutex_lock(&lane->mutex);
+	const bool started = lane->thread_started;
+	pthread_mutex_unlock(&lane->mutex);
+	if (!started)
+		return true;
+
+	if (pthread_equal(pthread_self(), lane->thread)) {
+		blog(LOG_ERROR, "GPU encoder lane attempted to join its own worker.");
+		return false;
+	}
 
 	const int result = pthread_join(lane->thread, NULL);
 	if (result != 0) {
-		blog(LOG_ERROR, "Failed to join isolated GPU encoder worker: %d.", result);
-		return false;
+		blog(LOG_ERROR, "GPU encoder worker join returned %d; waiting for its explicit exit boundary.", result);
+		pthread_mutex_lock(&lane->mutex);
+		while (!lane->worker_exited)
+			pthread_cond_wait(&lane->cond, &lane->mutex);
+		pthread_mutex_unlock(&lane->mutex);
+
+		/* The worker has stopped touching the lane. Detach if the failed join
+		 * left a joinable thread object behind. An already-detached/invalid
+		 * thread object is also safe now because its worker has exited. */
+		const int detach_result = pthread_detach(lane->thread);
+		if (detach_result != 0 && detach_result != EINVAL)
+			blog(LOG_WARNING, "Unable to detach exited GPU encoder worker (%d).", detach_result);
 	}
+
+	pthread_mutex_lock(&lane->mutex);
 	lane->thread_started = false;
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
 	return true;
 }
 
@@ -883,6 +912,7 @@ static void *gpu_encode_thread(void *data)
 exit:
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encode_thread_exited = true;
 	pthread_cond_broadcast(&video->gpu_encoder_cond);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	os_event_signal(video->gpu_encode_inactive);
@@ -914,6 +944,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	}
 
 	video->gpu_encode_stop = false;
+	video->gpu_encode_thread_exited = false;
 	video->gpu_encoder_next_sequence = 0;
 	video->gpu_encoder_completed_sequence = 0;
 	video->gpu_encoder_active_sequence = 0;
@@ -998,12 +1029,24 @@ bool stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 	if (!video->gpu_encode_thread_initialized)
 		return true;
 
+	if (pthread_equal(pthread_self(), video->gpu_encode_thread)) {
+		blog(LOG_ERROR, "GPU fan-out dispatcher attempted to join itself.");
+		return false;
+	}
+
 	os_atomic_set_bool(&video->gpu_encode_stop, true);
 	os_sem_post(video->gpu_encode_semaphore);
 	const int result = pthread_join(video->gpu_encode_thread, NULL);
 	if (result != 0) {
-		blog(LOG_ERROR, "Failed to join GPU fan-out dispatcher (%d); retaining its queues and textures.", result);
-		return false;
+		blog(LOG_ERROR, "GPU fan-out dispatcher join returned %d; waiting for its explicit exit boundary.", result);
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		while (!video->gpu_encode_thread_exited)
+			pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+		const int detach_result = pthread_detach(video->gpu_encode_thread);
+		if (detach_result != 0 && detach_result != EINVAL)
+			blog(LOG_WARNING, "Unable to detach exited GPU fan-out dispatcher (%d).", detach_result);
 	}
 
 	video->gpu_encode_thread_initialized = false;
