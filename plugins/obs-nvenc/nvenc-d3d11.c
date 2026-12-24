@@ -632,12 +632,12 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 		struct handle_tex *input = &enc->input_textures.array[i];
 		if (input->busy && input->lease_id) {
 			struct nvenc_external_lease lease = {.index = i, .lease_id = input->lease_id,
-							    .copy_path = false};
+							    .next_key = input->next_key, .copy_path = false};
 			da_push_back(leases, &lease);
 		}
 		if (input->pending_lease_id) {
 			struct nvenc_external_lease lease = {.index = i, .lease_id = input->pending_lease_id,
-							    .copy_path = true};
+							    .next_key = input->pending_lease_next_key, .copy_path = true};
 			da_push_back(leases, &lease);
 		}
 	}
@@ -669,10 +669,12 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 			(void)d3d11_return_keyed_mutex(enc, lease->index, input->km, input->next_key,
 					       "ReleaseSync while retiring copy-path input");
 
-		if (obs_encoder_release_gpu_texture(enc->encoder, lease->lease_id, input->next_key, false)) {
+		if (obs_encoder_release_gpu_texture(enc->encoder, lease->lease_id, lease->next_key, false)) {
 			pthread_mutex_lock(&enc->output_mutex);
-			if (input->pending_lease_id == lease->lease_id)
+			if (input->pending_lease_id == lease->lease_id) {
 				input->pending_lease_id = 0;
+				input->pending_lease_next_key = 0;
+			}
 			pthread_mutex_unlock(&enc->output_mutex);
 		} else {
 			error("Could not retire copy-path libobs texture lease %llu during NVENC abort.",
@@ -791,12 +793,43 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	}
 
 	pthread_mutex_lock(&enc->output_mutex);
-	if (external_texture_index < enc->input_textures.num) {
-		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
-		input->keyed_mutex_acquired = true;
-		input->next_key = *next_key;
-	}
+	struct handle_tex *source_input = &enc->input_textures.array[external_texture_index];
+	source_input->keyed_mutex_acquired = true;
+	source_input->next_key = *next_key;
+	const uint64_t stale_pending_lease_id = source_input->pending_lease_id;
+	const uint64_t stale_pending_next_key = source_input->pending_lease_next_key;
 	pthread_mutex_unlock(&enc->output_mutex);
+
+	/*
+	 * A previous copy-path callback may have returned its keyed mutex but
+	 * failed to retire its core lease. That lease must be retired before this
+	 * newly acquired source is admitted. The old and current leases use
+	 * different next-key values, so preserve the old key independently.
+	 */
+	if (stale_pending_lease_id) {
+		const bool old_lease_retired =
+			obs_encoder_release_gpu_texture(enc->encoder, stale_pending_lease_id, stale_pending_next_key, false);
+		if (old_lease_retired) {
+			pthread_mutex_lock(&enc->output_mutex);
+			if (source_input->pending_lease_id == stale_pending_lease_id) {
+				source_input->pending_lease_id = 0;
+				source_input->pending_lease_next_key = 0;
+			}
+			pthread_mutex_unlock(&enc->output_mutex);
+		}
+
+		if (d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key,
+					     "ReleaseSync after stale copy-path lease")) {
+			*texture_returned = true;
+		} else {
+			/* The current callback still owns a core lease even though the
+			 * old one could not be reconciled. Retire it as non-reusable; the
+			 * backend separately retains keyed_mutex_acquired for cleanup. */
+			(void)obs_encoder_release_gpu_texture(enc->encoder, texture->lease_id, *next_key, false);
+		}
+		obs_encoder_signal_failure(enc->encoder);
+		return false;
+	}
 
 	/*
 	 * The lane surface is already a dedicated, format-matched D3D11 texture.
@@ -844,12 +877,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 */
 	pthread_mutex_lock(&enc->output_mutex);
 	struct handle_tex *copy_input = &enc->input_textures.array[external_texture_index];
-	if (copy_input->pending_lease_id) {
-		pthread_mutex_unlock(&enc->output_mutex);
-		obs_encoder_signal_failure(enc->encoder);
-		return false;
-	}
 	copy_input->pending_lease_id = texture->lease_id;
+	copy_input->pending_lease_next_key = *next_key;
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	/*
@@ -864,8 +893,10 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 					     "ReleaseSync after NVENC retention wait")) {
 			*texture_returned = true;
 			pthread_mutex_lock(&enc->output_mutex);
-			if (copy_input->pending_lease_id == texture->lease_id)
+			if (copy_input->pending_lease_id == texture->lease_id) {
 				copy_input->pending_lease_id = 0;
+				copy_input->pending_lease_next_key = 0;
+			}
 			pthread_mutex_unlock(&enc->output_mutex);
 		} else {
 			nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
@@ -897,8 +928,10 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	}
 
 	pthread_mutex_lock(&enc->output_mutex);
-	if (copy_input->pending_lease_id == texture->lease_id)
+	if (copy_input->pending_lease_id == texture->lease_id) {
 		copy_input->pending_lease_id = 0;
+		copy_input->pending_lease_next_key = 0;
+	}
 	pthread_mutex_unlock(&enc->output_mutex);
 	*texture_returned = true;
 	const bool queued = deferred

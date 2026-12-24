@@ -127,6 +127,7 @@ struct nvenc_iterative_work {
 struct nvenc_external_lease {
 	size_t index;
 	uint64_t lease_id;
+	uint64_t next_key;
 	bool copy_path;
 };
 
@@ -374,6 +375,7 @@ struct handle_tex {
 	NV_ENC_INPUT_PTR mapped_res;
 	uint64_t lease_id;
 	uint64_t pending_lease_id; /* Copy-path source lease not returned after a keyed-mutex failure. */
+	uint64_t pending_lease_next_key;
 	uint64_t next_key;
 	bool keyed_mutex_acquired;
 	bool busy;
