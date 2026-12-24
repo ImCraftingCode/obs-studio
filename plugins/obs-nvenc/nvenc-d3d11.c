@@ -397,7 +397,6 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	size_t input_surface_index = SIZE_MAX;
 	size_t pending_texture_index = SIZE_MAX;
 	bool deferred = false;
-	bool retention_full = false;
 
 	*texture_returned = false;
 	*frame_submitted = false;
@@ -408,23 +407,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	if (nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		output_tex = enc->textures.array[input_surface_index].tex;
-	} else if (nvenc_acquire_pending_texture_slot(enc, &pending_texture_index)) {
-		/* The registered NVENC surfaces are busy; retain a separate copy. */
-		output_tex = enc->pending_textures.array[pending_texture_index].tex;
-		deferred = true;
-	} else {
-		retention_full = true;
-	}
-
 	input_tex = get_tex_from_handle(enc, texture->handle, &km);
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		if (input_surface_index != SIZE_MAX)
-			nvenc_release_input_slot(enc, input_surface_index);
-		if (pending_texture_index != SIZE_MAX)
-			nvenc_release_pending_texture_slot(enc, pending_texture_index);
 		*next_key = lock_key;
 		return false;
 	}
@@ -441,31 +426,35 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
-		if (input_surface_index != SIZE_MAX)
-			nvenc_release_input_slot(enc, input_surface_index);
-		if (pending_texture_index != SIZE_MAX)
-			nvenc_release_pending_texture_slot(enc, pending_texture_index);
 		*next_key = lock_key;
 		return false;
 	}
 
-	if (retention_full) {
-		/* Hand ownership back before terminating the encoder on a hard limit. */
+	/*
+	 * Keep the lane texture locked while waiting for an NVENC destination.
+	 * This worker is isolated to this encoder lane; the render and UI threads
+	 * do not wait here, and the lane's own bounded queue absorbs the transient
+	 * backpressure while NVENC returns an input or deferred slot.
+	 */
+	if (!nvenc_wait_acquire_texture_slot(enc, &input_surface_index, &pending_texture_index)) {
 		hr = km->lpVtbl->ReleaseSync(km, *next_key);
 		if (hr == S_OK) {
 			*texture_returned = true;
 		} else {
 			nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
+			error("ReleaseSync failed after NVENC retention wait (HRESULT 0x%08lX).",
+			      (unsigned long)hr);
 			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+			obs_encoder_signal_failure(enc->encoder);
 		}
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		obs_encoder_set_last_error(
-			enc->encoder,
-			"NVENC input surfaces and the bounded deferred-frame pool are full. Recording was stopped rather than silently dropping a frame.");
-		obs_encoder_signal_failure(enc->encoder);
 		nvenc_poll_packet(enc, packet, received_packet);
 		return false;
 	}
+
+	deferred = pending_texture_index != SIZE_MAX;
+	output_tex = deferred ? enc->pending_textures.array[pending_texture_index].tex
+			      : enc->textures.array[input_surface_index].tex;
 
 	const uint64_t copy_call_start_ns = os_gettime_ns();
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
