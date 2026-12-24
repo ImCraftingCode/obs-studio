@@ -1187,11 +1187,12 @@ static bool obs_free_data(void)
 	 */
 	while (data->first_encoder) {
 		struct obs_encoder *encoder = (struct obs_encoder *)data->first_encoder;
+		struct obs_context_data *encoder_context = &encoder->context;
 		if (!encoder->shutdown_owner_ref_released) {
 			encoder->shutdown_owner_ref_released = true;
 			obs_encoder_release(encoder);
 		}
-		if (data->first_encoder == &encoder->context) {
+		if (data->first_encoder == encoder_context) {
 			blog(LOG_ERROR,
 			     "OBS shutdown deferred because encoder '%s' is still retained by a GPU worker or backend cleanup.",
 			     encoder->context.name);
