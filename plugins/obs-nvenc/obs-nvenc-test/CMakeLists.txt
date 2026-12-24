@@ -5,7 +5,7 @@ find_package(FFnvcodec 12 REQUIRED)
 add_executable(obs-nvenc-test)
 
 target_sources(obs-nvenc-test PRIVATE obs-nvenc-test.cpp ../nvenc-codec-helpers.h ../nvenc-iterative-selection.h
-  ../nvenc-capability-helpers.h ../nvenc-d3d11-ownership.h)
+  ../nvenc-capability-helpers.h ../nvenc-d3d11-ownership.h ../nvenc-busy-policy.h)
 target_link_libraries(obs-nvenc-test FFnvcodec::FFnvcodec)
 
 target_include_directories(obs-nvenc-test PRIVATE "${CMAKE_SOURCE_DIR}/libobs")

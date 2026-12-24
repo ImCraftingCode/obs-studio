@@ -7,6 +7,7 @@
 #include "../nvenc-codec-helpers.h"
 #include "../nvenc-iterative-selection.h"
 #include "../nvenc-capability-helpers.h"
+#include "../nvenc-busy-policy.h"
 #include "../nvenc-d3d11-ownership.h"
 
 #include <ffnvcodec/nvEncodeAPI.h>
@@ -1437,12 +1438,34 @@ static bool iterative_selection_logic_tests()
 	return true;
 }
 
+static bool nvenc_busy_policy_logic_tests()
+{
+	const uint64_t start = 1000000ULL;
+	const uint64_t timeout = NVENC_BUSY_NO_PROGRESS_TIMEOUT_NS;
+
+	if (nvenc_busy_no_progress_timed_out(false, start, start + timeout * 2) ||
+	    nvenc_busy_no_progress_timed_out(true, start, start) ||
+	    nvenc_busy_no_progress_timed_out(true, start, start + timeout - 1) ||
+	    !nvenc_busy_no_progress_timed_out(true, start, start + timeout) ||
+	    !nvenc_busy_no_progress_timed_out(true, start, start + timeout + 1) ||
+	    nvenc_busy_no_progress_timed_out(true, start + 1, start))
+		return false;
+
+	/* Completion progress restarts the no-progress interval. */
+	const uint64_t after_progress = start + timeout - 10;
+	if (nvenc_busy_no_progress_timed_out(true, after_progress, after_progress + 9) ||
+	    !nvenc_busy_no_progress_timed_out(true, after_progress, after_progress + timeout))
+		return false;
+
+	return true;
+}
+
 int main(int argc, char **argv)
 {
 	/* Run pure logic tests only when explicitly requested by CTest or a developer.
 	 * The production capability probe must run independently of these tests. */
 	if (argc == 2 && string_view(argv[1]) == "--logic-only")
-		return iterative_selection_logic_tests() ? 0 : 1;
+		return iterative_selection_logic_tests() && nvenc_busy_policy_logic_tests() ? 0 : 1;
 
 	future<int> f = async(launch::async, check_thread);
 	future_status status = f.wait_for(2.5s);

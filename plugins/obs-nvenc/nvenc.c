@@ -1,5 +1,6 @@
 #include "nvenc-internal.h"
 #include "nvenc-capability-helpers.h"
+#include "nvenc-busy-policy.h"
 #include "nvenc-iterative-selection.h"
 
 #include <obs-nal.h>
@@ -3368,8 +3369,10 @@ static void nvenc_submission_release_staging(struct nvenc_data *enc, struct nven
 static void *nvenc_submission_thread(void *data)
 {
 	struct nvenc_data *enc = data;
-	uint32_t busy_retries = 0;
-	uint32_t eos_busy_retries = 0;
+	uint64_t busy_since_ns = 0;
+	uint64_t eos_busy_since_ns = 0;
+	bool busy_timer_started = false;
+	bool eos_busy_timer_started = false;
 
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
@@ -3545,7 +3548,8 @@ static void *nvenc_submission_thread(void *data)
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
 			if (status == NV_ENC_SUCCESS) {
-				eos_busy_retries = 0;
+				eos_busy_timer_started = false;
+				eos_busy_since_ns = 0;
 				enc->eos_sent = true;
 				enc->submit_eos_requested = false;
 				pthread_cond_broadcast(&enc->output_cond);
@@ -3576,20 +3580,28 @@ static void *nvenc_submission_thread(void *data)
 			}
 
 			const int queued_before = enc->buffers_queued;
-			if (++eos_busy_retries > 100) {
+			const uint64_t busy_now_ns = os_gettime_ns();
+			if (!eos_busy_timer_started) {
+				eos_busy_timer_started = true;
+				eos_busy_since_ns = busy_now_ns;
+			}
+			if (nvenc_busy_no_progress_timed_out(eos_busy_timer_started, eos_busy_since_ns, busy_now_ns)) {
 				enc->output_failed = true;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
-				error("NVENC remained busy while submitting EOS after 100 worker retries.");
+				error("NVENC made no output progress for 20 seconds while submitting EOS.");
 				break;
 			}
 			if (queued_before > 0) {
 				while (enc->buffers_queued >= queued_before && !enc->output_failed &&
 				       !enc->submit_stop)
 					pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				if (enc->buffers_queued < queued_before) {
+					eos_busy_timer_started = false;
+					eos_busy_since_ns = 0;
+				}
 				pthread_mutex_unlock(&enc->output_mutex);
 			} else {
-				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 				os_sleep_ms(1);
 			}
@@ -3776,7 +3788,8 @@ static void *nvenc_submission_thread(void *data)
 		const uint64_t worker_submit_complete_ns = os_gettime_ns();
 		pthread_mutex_lock(&enc->output_mutex);
 		if (submitted || enc->iterative_enabled) {
-			busy_retries = 0;
+			busy_timer_started = false;
+			busy_since_ns = 0;
 			if (submitted && request.queued_ns) {
 				const uint64_t queue_to_submit_ns = worker_submit_complete_ns - request.queued_ns;
 				enc->pipeline_stats.queue_to_submit_ns_total += queue_to_submit_ns;
@@ -3815,14 +3828,19 @@ static void *nvenc_submission_thread(void *data)
 
 		const int queued_before = enc->buffers_queued;
 		enc->submit_processing = false;
-		if (++busy_retries > 100) {
+		const uint64_t busy_now_ns = os_gettime_ns();
+		if (!busy_timer_started) {
+			busy_timer_started = true;
+			busy_since_ns = busy_now_ns;
+		}
+		if (nvenc_busy_no_progress_timed_out(busy_timer_started, busy_since_ns, busy_now_ns)) {
 			enc->output_failed = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
 			d3d11_retire_external_inputs(enc);
 #endif
-			error("NVENC remained busy while submitting an input frame after 100 worker retries.");
+			error("NVENC made no output progress for 20 seconds while submitting an input frame.");
 			obs_encoder_signal_failure(enc->encoder);
 			break;
 		}
@@ -3830,9 +3848,12 @@ static void *nvenc_submission_thread(void *data)
 			while (enc->buffers_queued >= queued_before && !enc->output_failed &&
 			       !enc->submit_stop)
 				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+			if (enc->buffers_queued < queued_before) {
+				busy_timer_started = false;
+				busy_since_ns = 0;
+			}
 			pthread_mutex_unlock(&enc->output_mutex);
 		} else {
-			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 			os_sleep_ms(1);
 		}
