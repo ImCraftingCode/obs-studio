@@ -586,8 +586,21 @@ static void mp4_output_destroy(void *data)
 
 	if (out->muxer)
 		mp4_mux_destroy(out->muxer);
-	if (out->serializer.data)
-		(void)mp4_serializer_finish(out);
+	if (out->serializer.data) {
+		const bool writer_success = mp4_serializer_finish(out);
+		/*
+		 * An I/O error still joins and frees the serializer, with its error
+		 * reported by writer_success=false and serializer.data cleared. If
+		 * data remains, pthread_join did not prove that the writer exited.
+		 * Keep the output and serializer state alive rather than freeing
+		 * memory still reachable by the writer thread.
+		 */
+		if (!writer_success && out->serializer.data) {
+			blog(LOG_ERROR,
+			     "Retaining MP4/MOV output state because the buffered writer thread could not be joined safely.");
+			return;
+		}
+	}
 
 	for (size_t i = 0; i < out->split_buffer.num; i++)
 		mp4_record_item_release(out, &out->split_buffer.array[i]);
