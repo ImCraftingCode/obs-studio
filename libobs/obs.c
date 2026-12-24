@@ -3306,8 +3306,10 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
 	bool success = true;
-	bool initialized_here = false;
 	bool graphics_entered = false;
+#ifndef _WIN32
+	bool initialized_here = false;
+#endif
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	if (video->gpu_encoder_teardown) {
