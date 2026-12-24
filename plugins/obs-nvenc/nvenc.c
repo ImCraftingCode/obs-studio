@@ -3241,24 +3241,56 @@ static void *nvenc_submission_thread(void *data)
 				params.completionEvent = enc->bitstreams.array[output_index].completion_event;
 			}
 #endif
-			const NVENCSTATUS status = nvenc_encode_picture_once(enc, &params);
+			/*
+			 * NEED_MORE_INPUT is not a completed EOS notification. Normal frame
+			 * submissions may return it while NVENC buffers reordered pictures,
+			 * but the SDK sample treats EOS as successful only when the EOS call
+			 * itself returns NV_ENC_SUCCESS. The SDK permits repeated EOS
+			 * notifications, so retry on this worker with a bounded count while
+			 * the separate completion worker continues draining prior outputs.
+			 */
+			NVENCSTATUS status = NV_ENC_ERR_NEED_MORE_INPUT;
+			uint32_t eos_attempts = 0;
+			const uint32_t max_eos_attempts = enc->buf_count ? enc->buf_count : 1;
+			do {
+				status = nvenc_encode_picture_once(enc, &params);
+				eos_attempts++;
+				if (nvenc_eos_should_retry(status, NV_ENC_ERR_NEED_MORE_INPUT, eos_attempts,
+						   max_eos_attempts))
+					os_sleep_ms(1);
+			} while (nvenc_eos_should_retry(status, NV_ENC_ERR_NEED_MORE_INPUT, eos_attempts,
+						       max_eos_attempts));
+
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->submit_processing = false;
-			if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+			if (status == NV_ENC_SUCCESS) {
 				eos_busy_retries = 0;
 				enc->eos_sent = true;
 				enc->submit_eos_requested = false;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
+				if (eos_attempts > 1)
+					info("NVENC EOS required %u notifications before the encoder accepted the drain request.",
+					     eos_attempts);
 				nvenc_mark_sync_outputs_ready(enc);
 				continue;
 			}
 
 			if (status != NV_ENC_ERR_ENCODER_BUSY) {
 				enc->output_failed = true;
+				enc->output_stop = true;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
-				nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+#ifdef _WIN32
+				if (enc->output_stop_event)
+					SetEvent(enc->output_stop_event);
+#endif
+				if (status == NV_ENC_ERR_NEED_MORE_INPUT)
+					error("NVENC still required more input after %u EOS notifications; the encoder drain was not marked complete.",
+					      eos_attempts);
+				else
+					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncEncodePicture(EOS)");
+				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
 
@@ -3621,6 +3653,10 @@ static void *nvenc_output_thread(void *data)
 					uint64_t packets_produced;
 					uint64_t empty_outputs;
 					bool output_failed;
+					bool eos_sent;
+					bool submit_eos_requested;
+					size_t next_bitstream;
+					size_t cur_bitstream;
 
 					pthread_mutex_lock(&enc->output_mutex);
 					buffers_queued = enc->buffers_queued;
@@ -3632,15 +3668,22 @@ static void *nvenc_output_thread(void *data)
 					packets_produced = enc->pipeline_stats.packets_produced;
 					empty_outputs = enc->pipeline_stats.empty_outputs;
 					output_failed = enc->output_failed;
+					eos_sent = enc->eos_sent;
+					submit_eos_requested = enc->submit_eos_requested;
+					next_bitstream = enc->next_bitstream;
+					cur_bitstream = enc->cur_bitstream;
 					enc->pipeline_stats.completion_timeouts++;
 					pthread_mutex_unlock(&enc->output_mutex);
 
 					error("NVENC completion event timed out after 20 seconds: bitstream=%zu input_surface=%zu "
 					      "buffers_queued=%d output_pending=%u queued_requests=%zu submit_processing=%s "
+					      "eos_sent=%s submit_eos_requested=%s next_bitstream=%zu cur_bitstream=%zu "
 					      "submissions_accepted=%llu completion_signalled=%llu packets_produced=%llu "
 					      "empty_outputs=%llu output_failed=%s.",
 					      waited_bitstream_index, waited_input_surface_index, buffers_queued, output_pending,
 					      queued_requests, submit_processing ? "true" : "false",
+					      eos_sent ? "true" : "false", submit_eos_requested ? "true" : "false",
+					      next_bitstream, cur_bitstream,
 					      (unsigned long long)submissions_accepted,
 					      (unsigned long long)completion_events_signalled,
 					      (unsigned long long)packets_produced, (unsigned long long)empty_outputs,
@@ -5230,7 +5273,7 @@ restart_flush:
 		do {
 			status = nvenc_encode_picture_retry(enc, &params);
 			eos_attempts++;
-		} while (nvenc_iterative_eos_should_retry(status, NV_ENC_ERR_NEED_MORE_INPUT, eos_attempts,
+		} while (nvenc_eos_should_retry(status, NV_ENC_ERR_NEED_MORE_INPUT, eos_attempts,
 							  max_eos_attempts));
 
 		if (status == NV_ENC_ERR_NEED_MORE_INPUT) {
