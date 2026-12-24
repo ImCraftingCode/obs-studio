@@ -24,7 +24,7 @@ static const char *gpu_encode_frame_name = "gpu_encode_frame";
 static void *gpu_encode_thread(void *data)
 {
 	struct obs_core_video_mix *video = data;
-	uint64_t interval = video_output_get_frame_time(video->video);
+	const uint64_t interval = video_output_get_frame_time(video->video);
 	DARRAY(obs_encoder_t *) encoders;
 	int wait_frames = NUM_ENCODE_TEXTURE_FRAMES_TO_WAIT;
 
@@ -35,40 +35,70 @@ static void *gpu_encode_thread(void *data)
 		obs_get_profiler_name_store(), "obs_gpu_encode_thread(%g" NBSP "ms)", interval / 1000000.);
 	profile_register_root(gpu_encode_thread_name, interval);
 
-	while (os_sem_wait(video->gpu_encode_semaphore) == 0) {
-		struct obs_tex_frame tf;
-		uint64_t timestamp;
-		uint64_t lock_key;
-		uint64_t next_key;
-		size_t lock_count = 0;
-		uint64_t fer_ts = 0;
-		bool texture_reusable = true;
-
-		if (os_atomic_load_bool(&video->gpu_encode_stop))
+	for (;;) {
+		bool stopping = os_atomic_load_bool(&video->gpu_encode_stop);
+		if (!stopping && os_sem_wait(video->gpu_encode_semaphore) != 0)
 			break;
+		stopping = os_atomic_load_bool(&video->gpu_encode_stop);
 
-		if (wait_frames) {
+		/* The warm-up is a queue-consumer delay, not a frame discard. During
+		 * shutdown every already-accepted descriptor is drained immediately. */
+		if (wait_frames && !stopping) {
 			wait_frames--;
 			continue;
 		}
 
-		profile_start(gpu_encode_thread_name);
-
-		os_event_reset(video->gpu_encode_inactive);
-
-		/* -------------- */
-
+		struct obs_tex_frame tf = {0};
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (video->gpu_encoder_queue.size < sizeof(tf)) {
+			const bool report_overflow = os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
+						     !video->gpu_encoder_failure_reported;
+			const bool should_exit = stopping;
+			if (report_overflow) {
+				video->gpu_encoder_failure_reported = true;
+				for (size_t i = 0; i < video->gpu_encoders.num; i++) {
+					obs_encoder_t *encoder = obs_encoder_get_ref(video->gpu_encoders.array[i]);
+					if (encoder)
+						da_push_back(encoders, &encoder);
+				}
+			}
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+			if (report_overflow) {
+				for (size_t i = 0; i < encoders.num; i++) {
+					obs_encoder_t *encoder = encoders.array[i];
+					obs_encoder_set_last_error(
+						encoder,
+						"The GPU recording frame queue could not retain a newly composed frame. Recording was stopped rather than silently dropping frame content.");
+					obs_encoder_signal_failure(encoder);
+					obs_encoder_release(encoder);
+				}
+				da_resize(encoders, 0);
+			}
+
+			os_event_signal(video->gpu_encode_inactive);
+			if (should_exit)
+				break;
+			continue;
+		}
 
 		deque_pop_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
-		timestamp = tf.timestamp;
-		lock_key = tf.lock_key;
-		next_key = tf.lock_key;
+		video->gpu_encoder_active_sequence = tf.sequence;
+		const uint64_t timestamp = tf.timestamp;
+		uint64_t lock_key = tf.lock_key;
+		uint64_t next_key = tf.lock_key;
+		size_t lock_count = 0;
+		uint64_t fer_ts = 0;
+		bool texture_reusable = true;
 
 		video_output_inc_texture_frames(video->video);
 
 		for (size_t i = 0; i < video->gpu_encoders.num; i++) {
-			obs_encoder_t *encoder = obs_encoder_get_ref(video->gpu_encoders.array[i]);
+			obs_encoder_t *encoder = video->gpu_encoders.array[i];
+			if (encoder->gpu_encode_stop_pending && tf.sequence > encoder->gpu_encode_stop_sequence)
+				continue;
+
+			encoder = obs_encoder_get_ref(encoder);
 			if (!encoder)
 				continue;
 
@@ -81,10 +111,10 @@ static void *gpu_encode_thread(void *data)
 
 			da_push_back(encoders, &encoder);
 		}
-
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-		/* -------------- */
+		profile_start(gpu_encode_thread_name);
+		os_event_reset(video->gpu_encode_inactive);
 
 		for (size_t i = 0; i < encoders.num; i++) {
 			struct encoder_packet pkt = {0};
@@ -120,9 +150,8 @@ static void *gpu_encode_thread(void *data)
 					if (!enc)
 						continue;
 
-					if (!enc->first_received || enc->first_raw_ts > timestamp) {
+					if (!enc->first_received || enc->first_raw_ts > timestamp)
 						wait_for_audio = true;
-					}
 
 					obs_encoder_release(enc);
 				}
@@ -134,9 +163,8 @@ static void *gpu_encode_thread(void *data)
 			if (video_pause_check(&encoder->pause, timestamp))
 				continue;
 
-			// an explicit counter is used instead of remainder calculation
-			// to allow multiple encoders started at the same time to start on
-			// the same frame
+			/* Align encoders which are configured to use a divisor of the
+			 * composed frame rate. */
 			skip = encoder->frame_rate_divisor_counter++;
 			if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
 				encoder->frame_rate_divisor_counter = 0;
@@ -158,9 +186,6 @@ static void *gpu_encode_thread(void *data)
 			else
 				next_key++;
 
-			/* Get the frame encode request timestamp. This
-			 * needs to be read just before the encode request.
-			 */
 			fer_ts = os_gettime_ns();
 
 			profile_start(gpu_encode_frame_name);
@@ -189,20 +214,9 @@ static void *gpu_encode_thread(void *data)
 			}
 			profile_end(gpu_encode_frame_name);
 
-			/* Generate and enqueue the frame timing metrics, namely
-			 * the CTS (composition time), FER (frame encode request), FERC
-			 * (frame encode request complete) and current PTS. PTS is used to
-			 * associate the frame timing data with the encode packet. */
 			if (tf.timestamp && frame_submitted) {
 				struct encoder_packet_time *ept = da_push_back_new(encoder->encoder_packet_times);
-				// Get the frame encode request complete timestamp
-				if (success) {
-					ept->ferc = os_gettime_ns();
-				} else {
-					// Encode had error, set ferc to 0
-					ept->ferc = 0;
-				}
-
+				ept->ferc = success ? os_gettime_ns() : 0;
 				ept->pts = encoder->cur_pts;
 				ept->cts = tf.timestamp;
 				ept->fer = fer_ts;
@@ -219,41 +233,43 @@ static void *gpu_encode_thread(void *data)
 			}
 
 			send_off_encoder_packet_gpu(encoder, success, received, &pkt);
-
-			/* An encode failure may follow a successful handoff. Only the
-			 * synchronization result controls whether the texture is reusable. */
 			lock_key = next_key;
-			encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
+
+			/* A backend may retain this frame in its own bounded queue.
+			 * Only an accepted frame consumes an encoder PTS. */
+			if (frame_submitted)
+				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 		}
 
-		/* -------------- */
-
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
-
 		tf.lock_key = next_key;
 
 		if (!texture_reusable) {
-			/* The next keyed-mutex owner is unknown. Drop duplicates that
-			 * refer to this resource and destroy it only after worker join. */
 			deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+			os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+			/* The failed resource also represents its duplicated timestamps. */
+			video->gpu_encoder_completed_sequence = tf.sequence + (uint64_t)(tf.count > 0 ? tf.count - 1 : 0);
 		} else if (--tf.count) {
 			tf.timestamp += interval;
+			tf.sequence++;
 			deque_push_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
-
 			video_output_inc_texture_skipped_frames(video->video);
+			video->gpu_encoder_completed_sequence = tf.sequence - 1;
 		} else {
 			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			video->gpu_encoder_completed_sequence = tf.sequence;
 		}
 
+		video->gpu_encoder_active_sequence = 0;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-		/* -------------- */
+		if (!texture_reusable)
+			os_sem_post(video->gpu_encode_semaphore);
 
 		os_event_signal(video->gpu_encode_inactive);
-
 		for (size_t i = 0; i < encoders.num; i++)
 			obs_encoder_release(encoders.array[i]);
-
 		da_resize(encoders, 0);
 
 		profile_end(gpu_encode_thread_name);
@@ -271,6 +287,11 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	bool inactive_event_initialized = false;
 
 	video->gpu_encode_stop = false;
+	video->gpu_encoder_next_sequence = 0;
+	video->gpu_encoder_completed_sequence = 0;
+	video->gpu_encoder_active_sequence = 0;
+	os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
+	video->gpu_encoder_failure_reported = false;
 
 	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
 	for (size_t i = 0; i < NUM_ENCODE_TEXTURES; i++) {
