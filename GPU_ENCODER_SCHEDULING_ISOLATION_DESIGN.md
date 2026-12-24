@@ -2,13 +2,13 @@
 
 ## Status
 
-Target architecture for PR3. This document describes the required design; it is not a claim that the implementation or runtime validation is complete.
+The per-encoder lane architecture is implemented in source on `work/nvenc-iterative-encoding`. Windows D3D11/NVENC uses a mix-owned preallocated lane pool and a separate D3D11 fan-out device/context. The non-Windows implementation retains the backend's shared OBS graphics context for its fan-out copies. This document records the implemented design and its outstanding verification requirements; it does not claim a successful build or hardware validation.
 
-## Problem in the current pipeline
+## Original problem
 
-The current `obs_core_video_mix` has one GPU encode worker. For each retained frame, that worker invokes every registered GPU texture encoder in sequence. All encoders receive the same shared texture and advance one keyed-mutex ownership key from one encoder to the next.
+Before this change, `obs_core_video_mix` had one GPU encode worker. For each retained frame, that worker invoked every registered GPU texture encoder in sequence. All encoders received the same shared texture and advanced one keyed-mutex ownership key from one encoder to the next.
 
-That design preserves resource ownership, but it couples encoder progress:
+That design preserved resource ownership, but coupled encoder progress:
 
 - A slow or blocked texture callback prevents every later encoder from receiving that frame.
 - A callback waiting for a resource in one encoder can hold up otherwise-ready encoders.
@@ -45,11 +45,11 @@ The render path continues to compose the frame once. It reserves a source textur
 The producer must not:
 - invoke encoder callbacks;
 - wait for a lane worker or lane queue;
-- wait for a texture to become available;
+- block waiting for a texture to become available;
 - perform the per-encoder fan-out copies;
 - join or sleep on a worker.
 
-Queue and pool bookkeeping may use short mutex sections. GPU copies already required to publish the source frame remain on the render path; the additional per-encoder copies move off it.
+Queue and pool bookkeeping use short mutex sections. Publishing a source frame can require a copy from the current conversion target into a retained source surface on the render path. On Windows this copy is deliberately retained instead of swapping GS texture pointers: the source GS wrapper, shared handle, and dispatcher-opened D3D11 resource must remain the same underlying texture. Source-surface acquisition is non-blocking; if no source surface is immediately available, the mix reports bounded retention exhaustion. The additional per-encoder copies run on the dispatcher.
 
 The source pool remains bounded. If the dispatcher cannot retain a newly composed source frame, the system cannot preserve that frame for any lane. That is a mix-wide retention failure: drain all already accepted source frames, report the failure, and stop the affected GPU recordings explicitly. Do not silently overwrite or skip an accepted source frame.
 
@@ -70,7 +70,7 @@ Each lane has its own texture resources and keyed-mutex key sequence. The source
 
 A lane that cannot reserve a surface is marked locally saturated. The dispatcher continues to the remaining lanes. It does not wait for the saturated lane and does not fail unrelated lanes.
 
-The dispatcher may use the OBS graphics context for the fan-out copies, but that context must be entered on the dispatcher thread and left on exit. The copy path must not run on the UI or render thread. The implementation must verify the graphics backend's cross-thread context rules rather than assuming that a graphics context can be used from an arbitrary thread.
+On Windows D3D11, the dispatcher opens the retained shared source and lane resources on a separate D3D11 device created on the OBS adapter. Fan-out uses that device's immediate context and does not enter OBS's global graphics context. On non-Windows, the dispatcher currently uses the supported OBS graphics-context entry/leave path for the copy. That is worker-thread graphics work, not render/UI-thread work; the non-Windows backend still has shared-context serialization and is not equivalent to the Windows D3D11 isolation path.
 
 ### 3. Per-encoder lane
 
@@ -95,7 +95,7 @@ The worker is the sole owner of that encoder's GPU texture callback sequence and
 
 Frames within one lane remain strictly ordered. Parallelism is between independent encoders, not between frames of one encoder.
 
-The worker releases a lane surface back to that lane's available pool only after the callback has explicitly returned texture ownership. A surface whose ownership cannot be recovered is retired and never reused. A failure in one lane must not interrupt the dispatch or processing of another lane.
+The worker returns a lane surface to the available pool only after the callback explicitly returns texture ownership. A surface whose ownership cannot be recovered is retired and never reused. Frames still queued but not yet handed to the callback have a known ownership boundary and can be returned to the available pool during failure cleanup. A failure in one lane must not interrupt the dispatch or processing of another lane.
 
 ### 4. Backend thread and graphics-context contract
 
@@ -105,7 +105,7 @@ The callback contract must state that a GPU texture encoder callback is invoked 
 
 Backend-specific constraints still apply:
 
-- D3D11 encoder callbacks use their encoder-owned D3D11 device/context. Immediate-context multithread protection must remain enabled where concurrent operations can enter that context.
+- D3D11 NVENC callbacks use their encoder-owned D3D11 device/context. Immediate-context multithread protection remains enabled because NVENC's internal submit/completion workers can enter that context. The NVENC callback consumes the shared handle; its plugin descriptor explicitly declares that it does not need GS texture wrappers.
 - OpenGL/CUDA callbacks must run with the correct shared graphics context current. The implementation must use the supported context-enter/leave path and verify resource visibility before enabling lane execution for that backend.
 - A backend that cannot safely execute its callback on an encoder-owned worker must remain on an explicitly serialized backend path until it has a valid worker-context implementation. It must not be silently moved to an unsafe thread.
 
@@ -113,16 +113,13 @@ The keyed-mutex handoff is local to one lane. The dispatcher releases the lane s
 
 ### 5. Bounded memory and queue policy
 
-The existing 256 MiB shared-texture budget must become a mix-wide budget covering:
-- source-pool surfaces;
-- every per-encoder lane's surfaces;
-- any additional retained GPU-side frame storage introduced by this design.
+The 256 MiB GPU texture budget is mix-wide and covers the source pool plus all lane surfaces. It is never multiplied by encoder count.
 
-Do not allocate a 256 MiB pool per encoder. That would multiply GPU memory use by the number of encoders.
+On Windows the mix preallocates two source surfaces and a shared reserve of up to sixteen lane surfaces during video-mix initialization. Each active encoder leases two to four independent lane surfaces from that reserve. This moves driver texture allocation out of the synchronous recording-start path. The reserve is capped by frame dimensions, format, `MAX_ENCODE_TEXTURES`, and the aggregate budget; if fewer than two lane surfaces can be prepared, the texture-encoder path is unavailable for that mix. A new lane is not admitted unless its minimum capacity can be leased.
 
-Reserve a small source pool for dispatcher backlog. Reserve a minimum lane capacity before admitting a new lane, then allocate additional lane surfaces only from the remaining aggregate budget. A lane must have enough capacity to hold an in-flight callback and at least one queued frame; if that cannot be guaranteed, reject that encoder's GPU-lane startup with a clear error rather than starting a lane that cannot isolate transient delay.
+On non-Windows the current implementation reserves the lane's share from the aggregate budget and allocates that lane's surfaces during lane startup under the backend graphics context. This path is not equivalent to Windows' preallocated start path and still needs platform-specific performance validation.
 
-All queues and pools are preallocated to their bounded capacity before frame submission. No queue growth or heap allocation is allowed in the render-thread publication path. Lane memory reservations are released only after the worker has exited and every registered texture has been released.
+Queues are reserved to their bounded lane/source capacities before frame submission. The render-thread publication path does not grow queues or allocate heap memory. Lane reservations are returned only after the worker has exited and the backend has released its references to every leased surface.
 
 The exact source-pool count, minimum lane depth, maximum lane depth, and aggregate cap must be derived from frame dimensions and format using overflow-checked arithmetic. The defaults should provide useful burst tolerance at the intended 4K60 workload without unbounded GPU-memory growth.
 
@@ -230,3 +227,31 @@ All stats reads from UI code must remain non-blocking snapshots.
 - Total GPU retention stays within the documented per-mix budget.
 - No backend is moved to a worker context that it cannot safely use.
 - Telemetry distinguishes shared dispatcher pressure from per-encoder lane pressure.
+
+
+## Implemented PR3 details
+
+The current source tree implements the design as follows:
+
+- `gpu_encode_thread` is the mix-wide fan-out dispatcher. It does not call encoder plugin callbacks.
+- Each `obs_gpu_encoder_lane` owns an ordered frame queue, a leased set of independent surfaces, a worker thread, a stop boundary, and lane-local failure/retention state.
+- Lane snapshots carry explicit dispatch references. A lane cannot be destroyed while the dispatcher has a reference to it.
+- Encoder callback state such as PTS progression, frame-rate divisor, pause handling, encoder-group reconfiguration, and packet timing remains serial within each lane.
+- Windows D3D11 fan-out copies use a second device/context on the OBS adapter and keyed-mutex ownership local to each lane. The composition producer retains a stable source texture identity and performs a bounded source-pool copy; it never performs the lane fan-out copies.
+- The Windows source and lane pools are prepared with the video mix. NVENC's D3D11 encoder descriptors declare `texture_handle_only`, so output start only leases existing lane surfaces and starts a worker; it does not allocate a new D3D11 texture pool.
+- The NVENC lane stop hook releases cached shared-handle COM references before returning the lane's surfaces to the mix-wide pool. Internal NVENC input/bitstream resources are flushed and destroyed later through the encoder's normal teardown sequence.
+- Lane saturation is isolated to that lane. Shared source-pool exhaustion is mix-wide. A new recording can clear the source-overflow state only after all accepted sequences and all source surfaces have reached a verified drained boundary; otherwise startup fails rather than silently resuming with reduced capacity.
+- The normal output shutdown route drains on OBS's detached end-of-data-capture worker. The lane worker never joins itself; a stop requested from its own packet callback is deferred through OBS's task queue. UI/render-thread stop affinity still requires verification for non-standard direct API callers.
+
+## Verification status and remaining work
+
+The architecture and lifecycle changes are committed to the branch, and source-level call-path reviews have been performed. No Windows build, unit test, or GPU hardware run has been performed in this environment.
+
+Before treating the implementation as complete, verify:
+1. Windows PowerShell build with the branch's configured CMake preset.
+2. NVENC H.264/HEVC/AV1 single- and multi-encoder capture at 4K60, with one deliberately delayed encoder and one healthy encoder.
+3. Repeated start/stop, encoder failure during dispatch, lane saturation, source-pool saturation, and device/driver failure.
+4. That a healthy lane's callback/queue latency remains independent of a deliberately blocked lane, except for measured shared fan-out copy cost.
+5. That the OBS render and Qt UI threads never wait for lane availability, lane completion, or lane worker joins.
+6. That aggregate GPU retention remains within the documented mix-wide cap and that stop/restart returns every safe preallocated surface to the shared lane reserve.
+7. OpenGL/CUDA and other third-party GPU texture encoders on their supported platforms; the D3D11 NVENC path is the only path with a separate fan-out D3D11 context in the current implementation.
