@@ -35,7 +35,8 @@ bool obs_is_gpu_encoder_lane_thread(void)
 	return is_gpu_encoder_lane_worker;
 }
 
-#define GPU_ENCODE_SOURCE_TEXTURE_COUNT 2
+#define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
+#define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX 4
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES (GPU_ENCODE_LANE_MAX_TEXTURES * 4)
@@ -1006,7 +1007,7 @@ static void *gpu_encode_thread(void *data)
 	DARRAY(struct obs_gpu_encoder_lane *) lanes;
 	da_init(lanes);
 	const size_t max_lanes =
-		(video->gpu_encoder_surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT) /
+		(video->gpu_encoder_surface_budget - video->gpu_encoder_source_capacity) /
 		GPU_ENCODE_LANE_MIN_TEXTURES;
 	/* This allocation happens once on the dispatcher thread, never while the
 	 * render producer holds the scheduler mutex. Subsequent snapshots resize
@@ -1126,10 +1127,22 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	size_t surface_budget = (size_t)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / frame_bytes);
 	if (surface_budget > MAX_ENCODE_TEXTURES)
 		surface_budget = MAX_ENCODE_TEXTURES;
-	if (surface_budget < GPU_ENCODE_SOURCE_TEXTURE_COUNT + GPU_ENCODE_LANE_MIN_TEXTURES) {
+	if (surface_budget < GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN + GPU_ENCODE_LANE_MIN_TEXTURES) {
 		blog(LOG_ERROR, "The GPU retention budget is too small for an isolated encoder lane.");
 		return false;
 	}
+
+	/*
+	 * Spend available retention capacity on a larger shared source burst
+	 * reserve while preserving at least two private surfaces for one lane.
+	 * At 4K this reserves four source surfaces and sixteen lane surfaces;
+	 * at very large frame sizes it scales source depth down rather than
+	 * starving the minimum encoder lane.
+	 */
+	const size_t source_capacity =
+		surface_budget - GPU_ENCODE_LANE_MIN_TEXTURES < GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX
+			? surface_budget - GPU_ENCODE_LANE_MIN_TEXTURES
+			: GPU_ENCODE_SOURCE_TEXTURE_COUNT_MAX;
 
 	video->gpu_encode_stop = false;
 	video->gpu_encode_thread_exited = false;
@@ -1140,7 +1153,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_dispatching = 0;
 	video->gpu_encoder_surface_budget = surface_budget;
 	video->gpu_encoder_surface_count = 0;
-	video->gpu_encoder_source_capacity = GPU_ENCODE_SOURCE_TEXTURE_COUNT;
+	video->gpu_encoder_source_capacity = source_capacity;
 
 	/*
 	 * Registry growth also occurs under gpu_encoder_mutex. Reserve the
@@ -1148,7 +1161,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	 * frame publication and lane start/stop never trigger heap growth there.
 	 */
 	const size_t max_lanes =
-		(surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT) / GPU_ENCODE_LANE_MIN_TEXTURES;
+		(surface_budget - source_capacity) / GPU_ENCODE_LANE_MIN_TEXTURES;
 	da_reserve(video->gpu_encoder_lanes, max_lanes);
 	da_reserve(video->gpu_encoder_retired_lanes, max_lanes);
 	da_reserve(video->gpu_encoders, max_lanes);
@@ -1182,10 +1195,10 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 #endif
 
-	deque_reserve(&video->gpu_encoder_avail_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
-	deque_reserve(&video->gpu_encoder_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
-	deque_reserve(&video->gpu_encoder_retired_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
-	for (size_t i = 0; i < GPU_ENCODE_SOURCE_TEXTURE_COUNT; i++) {
+	deque_reserve(&video->gpu_encoder_avail_queue, source_capacity);
+	deque_reserve(&video->gpu_encoder_queue, source_capacity);
+	deque_reserve(&video->gpu_encoder_retired_queue, source_capacity);
+	for (size_t i = 0; i < source_capacity; i++) {
 		struct obs_tex_frame frame = {0};
 		if (!create_gpu_frame(video, &frame))
 			goto fail;
@@ -1199,7 +1212,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	 * each surface's native handle, while other encoder plugins can also use
 	 * its GS wrappers. Output start only leases descriptors from this pool.
 	 */
-	const size_t lane_budget = surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT;
+	const size_t lane_budget = surface_budget - source_capacity;
 	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
 					 ? lane_budget
 					 : GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
@@ -1281,6 +1294,8 @@ fail:
 	}
 #endif
 	video->gpu_encoder_surface_count = 0;
+	video->gpu_encoder_surface_budget = 0;
+	video->gpu_encoder_source_capacity = 0;
 	return false;
 }
 
