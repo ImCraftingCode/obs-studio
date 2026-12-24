@@ -3623,17 +3623,25 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	}
 #endif
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	/*
+	 * Keep lifecycle ownership until a native lane has returned its reusable
+	 * surfaces to the mix pool. A concurrent start must not observe an
+	 * artificially empty pool between unlink and return.
+	 */
+	if (cleanup_success && encoder->info.texture_handle_only) {
+		destroy_gpu_encoder_lane(video, lane);
+		lane = NULL;
+	}
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 
 	if (lane_encoder_ref)
 		obs_encoder_release(lane_encoder_ref);
 
-	if (cleanup_success) {
-		if (!encoder->info.texture_handle_only)
-			obs_enter_graphics();
+	if (cleanup_success && lane) {
+		obs_enter_graphics();
 		destroy_gpu_encoder_lane(video, lane);
-		if (!encoder->info.texture_handle_only)
-			obs_leave_graphics();
+		obs_leave_graphics();
 	} else if (!worker_joined) {
 		/* Joining failed: the worker may still reference the lane and encoder.
 		 * Keep both alive rather than freeing resources it could still touch. */
