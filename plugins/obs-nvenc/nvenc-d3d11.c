@@ -144,13 +144,19 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 	/*
 	 * The lane has already drained every accepted asynchronous texture lease
 	 * before this hook is called. Do not unregister or release a resource that
-	 * still has a live NVENC map or outstanding lease.
+	 * still has a live NVENC map or outstanding lease. After DestroyEncoder,
+	 * the session owns cleanup of any remaining registrations.
 	 */
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *input = &enc->input_textures.array[i];
-		if (input->busy || input->mapped_res) {
+		if (enc->session && (input->busy || input->mapped_res)) {
 			error("Shared D3D11 input texture %zu is still owned during texture-pool teardown.", i);
 			return false;
+		}
+		if (!enc->session) {
+			input->busy = false;
+			input->mapped_res = NULL;
+			input->res = NULL;
 		}
 	}
 
@@ -244,6 +250,9 @@ static bool d3d11_texture_init(struct nvenc_data *enc, struct nv_texture *nvtex)
 
 bool d3d11_init_textures(struct nvenc_data *enc)
 {
+	/* A lane can rotate through the bounded shared surface pool. Reserve the
+	 * full maximum up front so completion workers retain stable array indices. */
+	da_reserve(enc->input_textures, 64);
 	da_reserve(enc->textures, enc->input_surface_count);
 	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
 		struct nv_texture texture = {0};
@@ -371,6 +380,8 @@ bool d3d11_free_textures(struct nvenc_data *enc)
 
 /* ------------------------------------------------------------------------- */
 /* Actual encoding stuff                                                     */
+
+static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr);
 
 static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t handle,
 					     IDXGIKeyedMutex **km_out, size_t *index_out)
