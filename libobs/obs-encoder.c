@@ -572,15 +572,22 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 			pthread_mutex_lock(&encoder->video_stats_mutex);
 			context_data = encoder->context.data;
 			context_info = encoder->info;
-			encoder->context.data = NULL;
+			encoder->video_stats_data = NULL;
 			pthread_mutex_unlock(&encoder->video_stats_mutex);
 		} else {
 			context_data = encoder->context.data;
 			context_info = encoder->info;
-			encoder->context.data = NULL;
 		}
+		/* Keep context.data intact throughout the plugin destroy callback. */
 		if (context_data && context_info.destroy)
 			context_info.destroy(context_data);
+		if (encoder->video_stats_mutex_initialized) {
+			pthread_mutex_lock(&encoder->video_stats_mutex);
+			encoder->context.data = NULL;
+			pthread_mutex_unlock(&encoder->video_stats_mutex);
+		} else {
+			encoder->context.data = NULL;
+		}
 		da_free(encoder->callbacks);
 		da_free(encoder->roi);
 		da_free(encoder->encoder_packet_times);
@@ -793,11 +800,14 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 		can_reroute = true;
 		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->info = encoder->orig_info;
+		encoder->video_stats_data = NULL;
 		pthread_mutex_unlock(&encoder->video_stats_mutex);
 
 		void *context_data = encoder->orig_info.create(encoder->context.settings, encoder);
 		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->context.data = context_data;
+		encoder->video_stats_data =
+			context_data && encoder->info.get_video_pipeline_stats ? context_data : NULL;
 		pthread_mutex_unlock(&encoder->video_stats_mutex);
 		can_reroute = false;
 	}
@@ -881,12 +891,15 @@ static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 	pthread_mutex_lock(&encoder->video_stats_mutex);
 	context_data = encoder->context.data;
 	context_info = encoder->info;
-	encoder->context.data = NULL;
+	encoder->video_stats_data = NULL;
 	pthread_mutex_unlock(&encoder->video_stats_mutex);
 
 	if (context_data) {
 		if (context_info.destroy)
 			context_info.destroy(context_data);
+		pthread_mutex_lock(&encoder->video_stats_mutex);
+		encoder->context.data = NULL;
+		pthread_mutex_unlock(&encoder->video_stats_mutex);
 		encoder->first_received = false;
 		encoder->offset_usec = 0;
 		encoder->start_ts = 0;
@@ -1367,8 +1380,9 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 
 	memset(stats, 0, sizeof(*stats));
 	pthread_mutex_lock((pthread_mutex_t *)&encoder->video_stats_mutex);
-	const bool available = encoder->context.data && encoder->info.get_video_pipeline_stats;
-	const bool success = available && encoder->info.get_video_pipeline_stats(encoder->context.data, stats);
+	const bool available = encoder->video_stats_data && encoder->info.get_video_pipeline_stats;
+	const bool success =
+		available && encoder->info.get_video_pipeline_stats(encoder->video_stats_data, stats);
 	pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_stats_mutex);
 
 	if (!success)

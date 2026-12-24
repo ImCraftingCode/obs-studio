@@ -1404,6 +1404,8 @@ struct obs_encoder {
 	struct obs_encoder_audio_stats audio_stats;
 	pthread_mutex_t video_stats_mutex;
 	bool video_stats_mutex_initialized;
+	/* Detached before destroy so stats readers cannot retain a dying plugin context. */
+	void *video_stats_data;
 
 	uint32_t samplerate;
 	size_t planes;
