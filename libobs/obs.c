@@ -928,6 +928,8 @@ bool obs_free_video_mix(struct obs_core_video_mix *video)
 
 	video->gpu_encoder_active = 0;
 	video->cur_texture = 0;
+	if (video->canvas && video->canvas->mix == video)
+		video->canvas->mix = NULL;
 	bfree(video);
 	return true;
 }
@@ -1661,7 +1663,10 @@ int obs_reset_video(struct obs_video_info *ovi)
 		return OBS_VIDEO_INVALID_PARAM;
 
 	stop_video();
-	obs_free_canvas_mixes();
+	if (!obs_free_canvas_mixes()) {
+		blog(LOG_ERROR, "Video reset aborted because one or more canvas mixes still own unreleased GPU resources.");
+		return OBS_VIDEO_FAIL;
+	}
 	if (!obs_free_video()) {
 		blog(LOG_ERROR, "Video reset aborted because a GPU encoder mix still owns resources that cannot be released safely.");
 		return OBS_VIDEO_FAIL;
@@ -3915,7 +3920,15 @@ void obs_object_release(obs_object_t *object)
 
 	obs_weak_object_t *control = object->control;
 	if (obs_ref_release(&control->ref)) {
+		control->destroy_deferred = false;
 		object->destroy(object);
+		if (control->destroy_deferred) {
+			/* The object refused destruction because a dependent GPU resource
+			 * is still retained. Restore its final owner reference. */
+			control->destroy_deferred = false;
+			obs_ref_addref(&control->ref);
+			return;
+		}
 		obs_weak_object_release(control);
 	}
 }
