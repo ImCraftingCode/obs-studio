@@ -3584,9 +3584,17 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 		if (!video->gpu_encoder_cleanup_failed && !video->gpu_encoder_lanes.num &&
 		    !video->gpu_encoder_retired_lanes.num && !video->gpu_encode_thread_initialized &&
 		    video->gpu_encoder_mutex_initialized) {
+			/*
+			 * The dispatcher can already have been stopped by a deferred mix
+			 * teardown. Its remaining source and retired-lane surfaces are GS
+			 * resources and must still be released with the graphics context
+			 * current, even when the individual lane used native D3D11 handles.
+			 */
+			obs_enter_graphics();
 			pthread_mutex_lock(&video->gpu_encoder_mutex);
 			free_gpu_encoding(video);
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
 		}
 		if (graphics_cleanup)
 			obs_leave_graphics();
