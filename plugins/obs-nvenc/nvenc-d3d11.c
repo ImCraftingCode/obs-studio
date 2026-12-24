@@ -195,16 +195,64 @@ static bool d3d11_texture_init(struct nvenc_data *enc, struct nv_texture *nvtex)
 
 bool d3d11_init_textures(struct nvenc_data *enc)
 {
-	//blog(LOG_DEBUG, "buf count: %d", enc->buf_count);
 	da_reserve(enc->textures, enc->input_surface_count);
 	for (uint32_t i = 0; i < enc->input_surface_count; i++) {
-		/* Match the CUDA surface pool: every ownership flag starts clear. */
 		struct nv_texture texture = {0};
-		if (!d3d11_texture_init(enc, &texture)) {
+		if (!d3d11_texture_init(enc, &texture))
 			return false;
-		}
-
 		da_push_back(enc->textures, &texture);
+	}
+
+	/*
+	 * A bounded queue of unregistered copies absorbs transient NVENC surface
+	 * saturation. These copies remain owned until the submission worker has
+	 * promoted them into a registered input texture.
+	 */
+	if (!enc->iterative_enabled) {
+		const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+		const uint64_t pixels = (uint64_t)enc->cx * (uint64_t)enc->cy;
+		const uint64_t bytes_per_pixel_x2 = p010 ? 6ULL : 3ULL;
+		if (pixels > UINT64_MAX / bytes_per_pixel_x2)
+			return false;
+		const uint64_t frame_bytes = (pixels * bytes_per_pixel_x2) / 2ULL;
+		if (!frame_bytes)
+			return false;
+
+		const uint64_t budget_bytes = 64ULL * 1024ULL * 1024ULL;
+		uint64_t pending_count = budget_bytes / frame_bytes;
+		if (!pending_count)
+			pending_count = 1;
+		if (pending_count > 8)
+			pending_count = 8;
+		enc->pending_texture_count = (uint32_t)pending_count;
+		da_reserve(enc->pending_textures, enc->pending_texture_count);
+
+		for (uint32_t i = 0; i < enc->pending_texture_count; i++) {
+			D3D11_TEXTURE2D_DESC desc = {0};
+			desc.Width = enc->cx;
+			desc.Height = enc->cy;
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+
+			ID3D11Texture2D *texture = NULL;
+			HRESULT hr = enc->device->lpVtbl->CreateTexture2D(enc->device, &desc, NULL, &texture);
+			if (FAILED(hr) || !texture) {
+				if (texture)
+					texture->lpVtbl->Release(texture);
+				if (FAILED(hr))
+					error_hr("Failed to create deferred NVENC input texture");
+				else
+					error("D3D11 returned no deferred NVENC input texture");
+				return false;
+			}
+
+			texture->lpVtbl->SetEvictionPriority(texture, DXGI_RESOURCE_PRIORITY_MAXIMUM);
+			struct nv_pending_texture pending = {.tex = texture};
+			da_push_back(enc->pending_textures, &pending);
+		}
 	}
 
 	return true;
@@ -250,6 +298,20 @@ bool d3d11_free_textures(struct nvenc_data *enc)
 	for (size_t i = 0; i < enc->textures.num; i++)
 		if (!d3d11_texture_free(enc, &enc->textures.array[i]))
 			success = false;
+
+	/* The submission worker must be joined before deferred resources are released. */
+	for (size_t i = 0; i < enc->pending_textures.num; i++) {
+		struct nv_pending_texture *pending = &enc->pending_textures.array[i];
+		if (pending->busy) {
+			error("Deferred D3D11 input texture %zu is still owned during encoder teardown.", i);
+			success = false;
+			continue;
+		}
+		if (pending->tex) {
+			pending->tex->lpVtbl->Release(pending->tex);
+			pending->tex = NULL;
+		}
+	}
 	return success;
 }
 
@@ -299,11 +361,13 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	struct nvenc_data *enc = data;
 	ID3D11DeviceContext *context = enc->context;
 	ID3D11Texture2D *input_tex;
-	ID3D11Texture2D *output_tex;
+	ID3D11Texture2D *output_tex = NULL;
 	IDXGIKeyedMutex *km;
-	struct nv_texture *nvtex;
 	HRESULT hr;
-	size_t input_surface_index = 0;
+	size_t input_surface_index = SIZE_MAX;
+	size_t pending_texture_index = SIZE_MAX;
+	bool deferred = false;
+	bool retention_full = false;
 
 	*texture_returned = false;
 	*frame_submitted = false;
@@ -313,52 +377,69 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		*next_key = lock_key;
 		return false;
 	}
-	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		/* A finite input pool absorbs transient pressure. Return texture
-		 * ownership and poll completed output without blocking the producer. */
-		*next_key = lock_key;
-		*texture_returned = true;
-		nvenc_poll_packet(enc, packet, received_packet);
-		return true;
+
+	if (nvenc_acquire_input_slot(enc, &input_surface_index)) {
+		output_tex = enc->textures.array[input_surface_index].tex;
+	} else if (nvenc_acquire_pending_texture_slot(enc, &pending_texture_index)) {
+		/* The registered NVENC surfaces are busy; retain a separate copy. */
+		output_tex = enc->pending_textures.array[pending_texture_index].tex;
+		deferred = true;
+	} else {
+		retention_full = true;
 	}
 
-	nvtex = &enc->textures.array[input_surface_index];
 	input_tex = get_tex_from_handle(enc, texture->handle, &km);
-	output_tex = nvtex->tex;
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		nvenc_release_input_slot(enc, input_surface_index);
+		if (input_surface_index != SIZE_MAX)
+			nvenc_release_input_slot(enc, input_surface_index);
+		if (pending_texture_index != SIZE_MAX)
+			nvenc_release_pending_texture_slot(enc, pending_texture_index);
 		*next_key = lock_key;
 		return false;
 	}
 
 	/*
-	 * This callback runs on OBS's GPU-encode worker, not the render thread.
-	 * AcquireSync uses a zero timeout: cross-device handoff never blocks this
-	 * worker and a busy producer texture is returned for a later frame.
+	 * This callback runs on the dedicated GPU-encode worker. Waiting for the
+	 * producer's keyed-mutex release here cannot stall OBS composition or UI.
+	 * A zero-timeout poll would discard a frame which is still being handed off.
 	 */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
-	if (hr == WAIT_TIMEOUT) {
-		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_timeouts);
-		nvenc_release_input_slot(enc, input_surface_index);
-		*next_key = lock_key;
-		*texture_returned = true;
-		nvenc_poll_packet(enc, packet, received_packet);
-		return true;
-	}
+	hr = km->lpVtbl->AcquireSync(km, lock_key, INFINITE);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
-		nvenc_release_input_slot(enc, input_surface_index);
+		if (input_surface_index != SIZE_MAX)
+			nvenc_release_input_slot(enc, input_surface_index);
+		if (pending_texture_index != SIZE_MAX)
+			nvenc_release_pending_texture_slot(enc, pending_texture_index);
 		*next_key = lock_key;
+		return false;
+	}
+
+	if (retention_full) {
+		/* Hand ownership back before terminating the encoder on a hard limit. */
+		hr = km->lpVtbl->ReleaseSync(km, *next_key);
+		if (hr == S_OK) {
+			*texture_returned = true;
+		} else {
+			nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
+			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+		}
+		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+		obs_encoder_set_last_error(
+			enc->encoder,
+			"NVENC input surfaces and the bounded deferred-frame pool are full. Recording was stopped rather than silently dropping a frame.");
+		obs_encoder_signal_failure(enc->encoder);
+		nvenc_poll_packet(enc, packet, received_packet);
 		return false;
 	}
 
 	const uint64_t copy_call_start_ns = os_gettime_ns();
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 	const uint64_t copy_call_ns = os_gettime_ns() - copy_call_start_ns;
+
 	hr = km->lpVtbl->ReleaseSync(km, *next_key);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
@@ -366,16 +447,25 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		error("ReleaseSync failed (HRESULT 0x%08lX); shared texture ownership was not returned.",
 		      (unsigned long)hr);
 		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
-		nvenc_release_input_slot(enc, input_surface_index);
+		if (input_surface_index != SIZE_MAX)
+			nvenc_release_input_slot(enc, input_surface_index);
+		if (pending_texture_index != SIZE_MAX)
+			nvenc_release_pending_texture_slot(enc, pending_texture_index);
 		*next_key = lock_key;
 		return false;
 	}
 
 	*texture_returned = true;
-	const bool queued = nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, packet,
-					 received_packet);
+	const bool queued = deferred
+				    ? nvenc_queue_input_deferred(enc, pending_texture_index, pts, packet,
+							 received_packet)
+				    : nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, packet,
+							received_packet);
 	*frame_submitted = queued;
-	if (!queued)
+	if (!queued) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+		obs_encoder_set_last_error(enc->encoder, "NVENC could not retain the current frame for submission.");
+		obs_encoder_signal_failure(enc->encoder);
+	}
 	return queued;
 }
