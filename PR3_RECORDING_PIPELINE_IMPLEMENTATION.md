@@ -64,11 +64,15 @@ Packet PTS and DTS are passed independently and rescaled from each OBS packet ti
 
 The muxer writes with `hybrid_fragmented+empty_moov+frag_keyframe`, a two-second fragment-duration target and a 128 MiB fragment-size ceiling. AVIO output is routed to the bounded asynchronous serializer. A clean trailer converts the hybrid recording into a finalized MP4/MOV. If the process stops unexpectedly, the initial empty `moov` and complete `moof/mdat` fragments already written through the serializer remain available for recovery. A storage write failure is reported as an output failure; error cleanup does not try to invent a clean trailer.
 
-### Empty recording and FFmpeg dependency limitation
+### Empty recording finalisation and FFmpeg requirement
 
-The Windows dependency bundle currently referenced by the project is `obsproject/obs-deps` tag `2026-10-23`. Its FFmpeg build script pins FFmpeg 8.1.2 at commit `38b88335f99e76ed89ff3c93f877fdefce736c13`. That source has a zero-sample hybrid-trailer failure when no packet reached movenc.
+The MOV muxer must run `av_write_trailer` on every clean stop, including a recording that wrote no packets. The underlying FFmpeg bug was fixed upstream in the 8.1 release line and is present in FFmpeg 8.1.3 and later: the fragment flush now checks whether the lazily allocated `mdat_buf` exists before resetting it (upstream fix `9f35e220ffbba21c88356eb2bbfa3679ede93793`). PR3 therefore requires FFmpeg 8.1.3 or newer, and `FindFFmpeg.cmake` now parses the full major.minor.patch release instead of truncating it to major.minor.
 
-PR3's `mp4_mux_finalise` therefore skips `av_write_trailer` when `packets_written == 0`; the initial `empty_moov` header remains the empty recording. This is an application-side guard, not an update to the external FFmpeg build. The dependency bundle is maintained in a separate repository and has not been changed by this PR3 work. The FFmpeg dependency itself is therefore not yet upgraded to a release carrying the upstream zero-sample hybrid-trailer fix. Once the dependency bundle is advanced, this guard should be revalidated against that release and its regression tests.
+`mp4_mux_finalise` writes the trailer on clean stop regardless of whether packets were submitted. The explicit `MP4_SKIP_FINALISATION` mode remains unchanged: it intentionally leaves the output fragmented. Error cleanup still avoids writing a speculative trailer after an earlier muxing or storage failure.
+
+The Windows `obs-deps` bundle documented for the existing build (`2026-10-23`) still pins FFmpeg 8.1.2 at commit `38b88335f99e76ed89ff3c93f877fdefce736c13`. That external bundle is maintained in a separate repository and has not been changed by PR3. It is below the new minimum and must be rebuilt or upgraded to FFmpeg 8.1.3+ before a build using that bundle can satisfy the dependency check. CMake now fails at configuration rather than silently using the affected library.
+
+The new `test_mp4_empty_finalisation` CMocka regression test creates an MP4 stream over seekable custom AVIO, writes the `hybrid_fragmented+empty_moov` header, submits no packets, and verifies that `av_write_trailer` and the final AVIO flush succeed.
 
 ## Preview
 
@@ -82,7 +86,8 @@ Committed deterministic logic checks include:
 
 - keyed-mutex result classification and bounded-timeout retry checks in `obs-nvenc-test`;
 - GPU memory-budget selection tests in `test_gpu_encode_budget`;
-- existing recording packet-admission budget tests in `test_mp4_record_budget`.
+- recording packet-admission budget tests in `test_mp4_record_budget`;
+- a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
 The GPU budget selection helper was separately compiled with the available C compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; seven boundary assertions passed. This exercised a standalone check of the helper logic. It did not build or run the repository's CMocka target.
 

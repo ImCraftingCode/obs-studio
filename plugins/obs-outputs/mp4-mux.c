@@ -64,7 +64,6 @@ struct mp4_mux {
 	AVIOContext *avio;
 	struct mp4_mux_track tracks[MP4_MUX_MAX_TRACKS];
 	size_t track_count;
-	uint64_t packets_written;
 	bool finalised;
 	bool io_failed;
 	bool header_written;
@@ -608,7 +607,6 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 		return MP4_MUX_SUBMIT_ERROR;
 	}
 
-	mux->packets_written++;
 	if (packet->keyframe) {
 		avio_flush(mux->avio);
 		if (mux->avio->error < 0 || mux->io_failed) {
@@ -657,13 +655,11 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 
 	int result = 0;
 	/*
-	 * FFmpeg 8.1.2 (the current obs-deps pin) has an empty-hybrid-trailer
-	 * failure when no packet has reached movenc. The initial empty_moov is
-	 * already valid, so do not call av_write_trailer for a zero-packet file.
-	 * The dependency bundle must be advanced to a release with the upstream
-	 * no-sample hybrid trailer fix before this guard can be removed.
+	 * Clean stop always writes the MOV trailer, including when no packet was
+	 * submitted. FFmpeg 8.1.3+ contains the no-sample hybrid-fragment fix.
+	 * MP4_SKIP_FINALISATION is the explicit fragmented-only mode.
 	 */
-	if (mp4_mux_should_write_trailer((mux->flags & MP4_SKIP_FINALISATION) != 0, mux->packets_written))
+	if (mp4_mux_should_write_trailer((mux->flags & MP4_SKIP_FINALISATION) != 0))
 		result = av_write_trailer(mux->format);
 	if (result < 0)
 		mp4_mux_log_av_error("av_write_trailer", result);

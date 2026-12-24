@@ -50,23 +50,16 @@ static void mov_fragment_policy_is_bounded(void **state)
 	assert_int_equal(MP4_MOV_FRAGMENT_DURATION_US, UINT64_C(2000000));
 }
 
-static void empty_hybrid_recording_skips_trailer(void **state)
+static void clean_recordings_write_trailer(void **state)
 {
 	(void)state;
-	assert_false(mp4_mux_should_write_trailer(false, 0));
-}
-
-static void nonempty_hybrid_recording_writes_trailer(void **state)
-{
-	(void)state;
-	assert_true(mp4_mux_should_write_trailer(false, 1));
-	assert_true(mp4_mux_should_write_trailer(false, UINT64_MAX));
+	assert_true(mp4_mux_should_write_trailer(false));
 }
 
 static void fragmented_only_recording_skips_trailer(void **state)
 {
 	(void)state;
-	assert_false(mp4_mux_should_write_trailer(true, 1));
+	assert_false(mp4_mux_should_write_trailer(true));
 }
 
 static void budget_arithmetic_rejects_over_limit_inputs(void **state)
@@ -86,8 +79,7 @@ int main(void)
 		cmocka_unit_test(worker_queue_packet_count_limit_is_enforced),
 		cmocka_unit_test(total_retained_budget_includes_all_stages),
 		cmocka_unit_test(mov_fragment_policy_is_bounded),
-		cmocka_unit_test(empty_hybrid_recording_skips_trailer),
-		cmocka_unit_test(nonempty_hybrid_recording_writes_trailer),
+		cmocka_unit_test(clean_recordings_write_trailer),
 		cmocka_unit_test(fragmented_only_recording_skips_trailer),
 		cmocka_unit_test(budget_arithmetic_rejects_over_limit_inputs),
 	};

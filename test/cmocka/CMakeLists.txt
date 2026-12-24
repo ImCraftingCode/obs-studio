@@ -41,3 +41,16 @@ add_executable(test_gpu_encode_budget test_gpu_encode_budget.c)
 target_include_directories(test_gpu_encode_budget PRIVATE ${CMAKE_SOURCE_DIR}/libobs)
 target_link_libraries(test_gpu_encode_budget PRIVATE ${CMOCKA_LIBRARIES})
 add_test(test_gpu_encode_budget ${CMAKE_CURRENT_BINARY_DIR}/test_gpu_encode_budget)
+
+# FFmpeg MOV regression: cleanly finalise hybrid fragmented MP4 with no packets.
+add_executable(test_mp4_empty_finalisation test_mp4_empty_finalisation.c)
+target_include_directories(test_mp4_empty_finalisation PRIVATE ${CMOCKA_INCLUDE_DIR})
+target_link_libraries(
+  test_mp4_empty_finalisation
+  PRIVATE
+    ${CMOCKA_LIBRARIES}
+    FFmpeg::avcodec
+    FFmpeg::avformat
+    FFmpeg::avutil
+)
+add_test(test_mp4_empty_finalisation ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_empty_finalisation)

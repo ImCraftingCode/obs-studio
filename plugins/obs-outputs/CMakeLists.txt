@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
-find_package(FFmpeg 6.1 REQUIRED avcodec avformat avutil)
+# hybrid_fragmented empty recordings require FFmpeg's movenc no-sample trailer fix (8.1.3+).
+find_package(FFmpeg 8.1.3 REQUIRED avcodec avformat avutil)
 find_package(MbedTLS 3...<4 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(jansson REQUIRED)
