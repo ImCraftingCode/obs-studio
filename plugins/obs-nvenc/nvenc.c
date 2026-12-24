@@ -1750,6 +1750,8 @@ static bool nvenc_fallback_to_sync(struct nvenc_data *enc, enum codec_type codec
 	return init_encoder(enc, codec, settings, encoder);
 }
 
+static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_pipeline_stats *stats);
+
 static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, obs_encoder_t *encoder, bool texture)
 {
 	struct nvenc_data *enc = bzalloc(sizeof(*enc));
@@ -1901,6 +1903,9 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	enc->submit_thread_started = true;
 
 	enc->codec = codec;
+	if (!obs_encoder_set_video_pipeline_stats_callback(encoder, nvenc_get_video_pipeline_stats, enc))
+		blog(LOG_WARNING, "Unable to register NVENC pipeline statistics for encoder '%s'.",
+		     obs_encoder_get_name(encoder));
 
 	return enc;
 
@@ -5597,7 +5602,6 @@ struct obs_encoder_info h264_nvenc_info = {
 	.get_name = h264_nvenc_get_name,
 	.create = h264_nvenc_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5622,7 +5626,6 @@ struct obs_encoder_info hevc_nvenc_info = {
 	.get_name = hevc_nvenc_get_name,
 	.create = hevc_nvenc_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5647,7 +5650,6 @@ struct obs_encoder_info av1_nvenc_info = {
 	.get_name = av1_nvenc_get_name,
 	.create = av1_nvenc_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5670,7 +5672,6 @@ struct obs_encoder_info h264_nvenc_soft_info = {
 	.get_name = h264_nvenc_soft_get_name,
 	.create = h264_nvenc_soft_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
@@ -5691,7 +5692,6 @@ struct obs_encoder_info hevc_nvenc_soft_info = {
 	.get_name = hevc_nvenc_soft_get_name,
 	.create = hevc_nvenc_soft_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
@@ -5712,7 +5712,6 @@ struct obs_encoder_info av1_nvenc_soft_info = {
 	.get_name = av1_nvenc_soft_get_name,
 	.create = av1_nvenc_soft_create,
 	.destroy = nvenc_destroy,
-	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,

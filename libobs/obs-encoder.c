@@ -573,6 +573,7 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 			context_data = encoder->context.data;
 			context_info = encoder->info;
 			encoder->video_stats_data = NULL;
+			encoder->video_stats_callback = NULL;
 			pthread_mutex_unlock(&encoder->video_stats_mutex);
 		} else {
 			context_data = encoder->context.data;
@@ -801,13 +802,12 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->info = encoder->orig_info;
 		encoder->video_stats_data = NULL;
+		encoder->video_stats_callback = NULL;
 		pthread_mutex_unlock(&encoder->video_stats_mutex);
 
 		void *context_data = encoder->orig_info.create(encoder->context.settings, encoder);
 		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->context.data = context_data;
-		encoder->video_stats_data =
-			context_data && encoder->info.get_video_pipeline_stats ? context_data : NULL;
 		pthread_mutex_unlock(&encoder->video_stats_mutex);
 		can_reroute = false;
 	}
@@ -892,6 +892,7 @@ static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 	context_data = encoder->context.data;
 	context_info = encoder->info;
 	encoder->video_stats_data = NULL;
+	encoder->video_stats_callback = NULL;
 	pthread_mutex_unlock(&encoder->video_stats_mutex);
 
 	if (context_data) {
@@ -1371,6 +1372,22 @@ bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encode
 	return true;
 }
 
+bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,
+						    obs_encoder_video_pipeline_stats_cb callback,
+						    void *data)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_set_video_pipeline_stats_callback") ||
+	    encoder->orig_info.type != OBS_ENCODER_VIDEO || (callback && !data) ||
+	    !encoder->video_stats_mutex_initialized)
+		return false;
+
+	pthread_mutex_lock(&encoder->video_stats_mutex);
+	encoder->video_stats_callback = callback;
+	encoder->video_stats_data = callback ? data : NULL;
+	pthread_mutex_unlock(&encoder->video_stats_mutex);
+	return true;
+}
+
 bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 					  struct obs_encoder_video_pipeline_stats *stats)
 {
@@ -1381,9 +1398,9 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 	memset(stats, 0, sizeof(*stats));
 	if (pthread_mutex_trylock((pthread_mutex_t *)&encoder->video_stats_mutex) != 0)
 		return false;
-	const bool available = encoder->video_stats_data && encoder->info.get_video_pipeline_stats;
+	const bool available = encoder->video_stats_data && encoder->video_stats_callback;
 	const bool success =
-		available && encoder->info.get_video_pipeline_stats(encoder->video_stats_data, stats);
+		available && encoder->video_stats_callback(encoder->video_stats_data, stats);
 
 	/* The shared texture pool belongs to the encoder's video mix, not to an
 	 * individual backend. Hold mixes_mutex while locating the mix so teardown

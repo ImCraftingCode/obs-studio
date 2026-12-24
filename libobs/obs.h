@@ -2390,6 +2390,9 @@ EXPORT size_t obs_encoder_get_mixer_index(const obs_encoder_t *encoder);
 EXPORT bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
 EXPORT bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 						 struct obs_encoder_video_pipeline_stats *stats);
+EXPORT bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,
+							   obs_encoder_video_pipeline_stats_cb callback,
+							   void *data);
 EXPORT void obs_encoder_reset_audio_stats(obs_encoder_t *encoder);
 
 /* For audio encoders, returns the number of samples to skip at the beginning of the stream */

@@ -102,6 +102,9 @@ struct obs_encoder_video_pipeline_stats {
 	uint64_t shared_gpu_sequence_backlog;
 };
 
+typedef bool (*obs_encoder_video_pipeline_stats_cb)(void *data,
+						    struct obs_encoder_video_pipeline_stats *stats);
+
 /* encoder_packet_time is used for timestamping events associated
  * with each video frame. This is useful for deriving absolute
  * timestamps (i.e. wall-clock based formats) and measuring latency.
@@ -445,11 +448,6 @@ struct obs_encoder_info {
 				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
 				bool *texture_returned, bool *frame_submitted);
 
-	/**
-	 * Returns a short, lock-bounded snapshot of an asynchronous video pipeline.
-	 * Implementations should only copy counters and queue occupancy.
-	 */
-	bool (*get_video_pipeline_stats)(void *data, struct obs_encoder_video_pipeline_stats *stats);
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
