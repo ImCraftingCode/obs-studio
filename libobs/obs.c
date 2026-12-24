@@ -1550,6 +1550,30 @@ void obs_shutdown(void)
 
 	obs_wait_for_destroy_queue();
 
+	stop_video();
+	stop_audio();
+	stop_hotkeys();
+
+	/*
+	 * Destroy data objects and their encoders while plugin code is still
+	 * loaded. A GPU lane may retain an encoder reference after an unregister
+	 * failure; in that case stop shutdown before unloading the backend module
+	 * or destroying the registries that its cleanup callback still needs.
+	 */
+	if (!obs_free_data()) {
+		blog(LOG_ERROR, "OBS shutdown retained its core context until GPU encoder cleanup can complete.");
+		return;
+	}
+	obs_free_audio();
+	if (!obs_free_video()) {
+		blog(LOG_ERROR,
+		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
+		return;
+	}
+
+	/* Only free registered plugin type data after every object that can call
+	 * those callbacks has been destroyed successfully. Modules remain loaded
+	 * until after this block. */
 	for (size_t i = 0; i < obs->source_types.num; i++) {
 		struct obs_source_info *item = &obs->source_types.array[i];
 		if (item->type_data && item->free_type_data)
@@ -1578,27 +1602,6 @@ void obs_shutdown(void)
 	da_free(obs->input_types);
 	da_free(obs->filter_types);
 	da_free(obs->transition_types);
-
-	stop_video();
-	stop_audio();
-	stop_hotkeys();
-
-	/*
-	 * Destroy data objects and their encoders while plugin code is still
-	 * loaded. A GPU lane may retain an encoder reference after an unregister
-	 * failure; in that case stop shutdown before unloading the backend module
-	 * or destroying the registries that its cleanup callback still needs.
-	 */
-	if (!obs_free_data()) {
-		blog(LOG_ERROR, "OBS shutdown retained its core context until GPU encoder cleanup can complete.");
-		return;
-	}
-	obs_free_audio();
-	if (!obs_free_video()) {
-		blog(LOG_ERROR,
-		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
-		return;
-	}
 
 	module = obs->first_module;
 	while (module) {
