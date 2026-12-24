@@ -133,19 +133,44 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	return true;
 }
 
+bool d3d11_release_input_textures(struct nvenc_data *enc)
+{
+	if (!enc)
+		return false;
+
+	/*
+	 * These COM references are the encoder's per-session cache of OBS's
+	 * shared source/lane textures. The core returns a lane's surfaces to the
+	 * mix-wide pool immediately after this hook succeeds, so release every
+	 * cached reference here, after the lane worker has joined and before that
+	 * lease can be reused by another encoder.
+	 */
+	for (size_t i = 0; i < enc->input_textures.num; i++) {
+		struct handle_tex *input = &enc->input_textures.array[i];
+		if (input->tex) {
+			input->tex->lpVtbl->Release(input->tex);
+			input->tex = NULL;
+		}
+		if (input->km) {
+			input->km->lpVtbl->Release(input->km);
+			input->km = NULL;
+		}
+		input->handle = GS_INVALID_HANDLE;
+	}
+	da_clear(enc->input_textures);
+	return true;
+}
+
 void d3d11_free(struct nvenc_data *enc)
 {
-	for (size_t i = 0; i < enc->input_textures.num; i++) {
-		ID3D11Texture2D *tex = enc->input_textures.array[i].tex;
-		IDXGIKeyedMutex *km = enc->input_textures.array[i].km;
-		tex->lpVtbl->Release(tex);
-		km->lpVtbl->Release(km);
-	}
+	d3d11_release_input_textures(enc);
 	if (enc->context) {
 		enc->context->lpVtbl->Release(enc->context);
+		enc->context = NULL;
 	}
 	if (enc->device) {
 		enc->device->lpVtbl->Release(enc->device);
+		enc->device = NULL;
 	}
 }
 
