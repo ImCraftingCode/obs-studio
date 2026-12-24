@@ -373,6 +373,7 @@ static bool init_session(struct nvenc_data *enc)
 static NVENCSTATUS nvenc_encode_picture_once(struct nvenc_data *enc, NV_ENC_PIC_PARAMS *params)
 {
 	/* Normal frame submission must never sleep or retry on the OBS GPU thread. */
+	nvenc_stat_increment(enc, &enc->pipeline_stats.encode_picture_attempts);
 	return nv.nvEncEncodePicture(enc->session, params);
 }
 
@@ -2075,8 +2076,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu input_slots_unavailable=%llu "
-	     "deferred_frames_queued=%llu deferred_pool_exhausted=%llu keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
-	     "requests_queued=%llu "
+	     "deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
+	     "requests_queued=%llu submission_requests_started=%llu encode_picture_attempts=%llu "
 	     "submissions_accepted=%llu need_more_input=%llu submission_busy=%llu submission_errors=%llu "
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
@@ -2092,10 +2093,13 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.texture_callback_failures,
 	     (unsigned long long)stats.input_slots_unavailable,
 	     (unsigned long long)stats.deferred_frames_queued,
+	     (unsigned long long)stats.deferred_frames_promoted,
 	     (unsigned long long)stats.deferred_frame_queue_exhausted,
 	     (unsigned long long)stats.keyed_mutex_timeouts,
 	     (unsigned long long)stats.keyed_mutex_failures,
 	     (unsigned long long)stats.requests_queued,
+	     (unsigned long long)stats.submission_requests_started,
+	     (unsigned long long)stats.encode_picture_attempts,
 	     (unsigned long long)stats.submissions_accepted,
 	     (unsigned long long)stats.submissions_need_more_input,
 	     (unsigned long long)stats.submissions_busy,
@@ -3923,6 +3927,7 @@ static void *nvenc_iterative_measure_thread(void *data)
 
 			NVENCSTATUS status = NV_ENC_ERR_ENCODER_BUSY;
 			for (uint32_t retries = 0; retries <= 50; retries++) {
+				nvenc_stat_increment(enc, &enc->pipeline_stats.encode_picture_attempts);
 				status = nv.nvEncEncodePicture(enc->session, params);
 				if (status != NV_ENC_ERR_ENCODER_BUSY || retries == 50)
 					break;
@@ -5338,7 +5343,6 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * iterative state machine. nvenc_output_thread owns completion waits and
 	 * bitstream locks. All input backends share this common entry point.
 	 */
-	nvenc_stat_increment(enc, &enc->pipeline_stats.encode_picture_attempts);
 	const uint64_t encode_picture_start_ns = os_gettime_ns();
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)
