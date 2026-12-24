@@ -566,6 +566,14 @@ void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_e
 	if (!lane)
 		return;
 
+	pthread_mutex_lock(&lane->mutex);
+	const bool thread_started = lane->thread_started;
+	pthread_mutex_unlock(&lane->mutex);
+	if (thread_started) {
+		blog(LOG_ERROR, "Refusing to destroy a GPU encoder lane before its worker join completes.");
+		return;
+	}
+
 	struct obs_tex_frame frame;
 	while (lane->available.size >= sizeof(frame)) {
 		deque_pop_front(&lane->available, &frame, sizeof(frame));
