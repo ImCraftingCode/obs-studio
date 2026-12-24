@@ -1575,7 +1575,7 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 					const size_t lane_retired = lane->retired.size / sizeof(struct obs_tex_frame);
 					stats->lane_snapshot_valid = true;
 					stats->lane_present = true;
-					stats->lane_worker_active = lane->thread_started && lane->active &&
+					stats->lane_worker_active = lane->thread_started && !lane->worker_exited && lane->active &&
 								    !lane->stop_requested;
 					stats->lane_worker_processing = lane->worker_processing;
 					stats->lane_overflowed = lane->overflowed;
