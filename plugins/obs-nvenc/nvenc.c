@@ -2974,6 +2974,15 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			return true;
 		}
 
+		/* Once the accepted-frame drain deadline closes, only an input
+		 * surface that is already free can still be submitted. Reserving another
+		 * deferred texture would only create work the submission worker cannot
+		 * promote before teardown. */
+		if (enc->retention_failed && enc->retention_drain_closed) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			return false;
+		}
+
 		for (size_t i = 0; i < enc->pending_textures.num; i++) {
 			if (enc->pending_textures.array[i].busy)
 				continue;
@@ -3002,11 +3011,6 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
-		}
-
-		if (enc->retention_failed && enc->retention_drain_closed) {
-			pthread_mutex_unlock(&enc->output_mutex);
-			return false;
 		}
 
 		if (!wait_started) {
