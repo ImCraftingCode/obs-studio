@@ -833,11 +833,12 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 
 	IDXGIKeyedMutex *keyed_mutex = (IDXGIKeyedMutex *)surface.dispatch_mutex;
 	/*
-	 * A newly created keyed-mutex resource starts at key zero but is not
-	 * implicitly acquired by the dispatcher. Acquire every lane surface,
-	 * including its first use, before CopyResource.
+	 * create_gpu_frame releases the GS constructor's initial key-zero
+	 * acquisition and records the resulting free ownership boundary. Every
+	 * later use returns the same resource to its next key before re-entering
+	 * this pool. Reject a descriptor that is not at that released boundary.
 	 */
-	if (!keyed_mutex || !surface.dispatch_texture || surface.lock_key == UINT64_MAX) {
+	if (!surface.released || !keyed_mutex || !surface.dispatch_texture || surface.lock_key == UINT64_MAX) {
 		pthread_mutex_lock(&lane->mutex);
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
 		pthread_mutex_unlock(&lane->mutex);
