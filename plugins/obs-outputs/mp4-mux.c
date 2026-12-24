@@ -23,9 +23,7 @@
 #include <util/dstr.h>
 
 #include "rtmp-av1.h"
-#ifdef ENABLE_HEVC
 #include "rtmp-hevc.h"
-#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/packet.h>
@@ -195,11 +193,7 @@ static bool mp4_mux_set_video_extradata(AVCodecParameters *parameters, obs_encod
 		parsed_size = obs_parse_avc_header(&parsed, source, source_size);
 		break;
 	case AV_CODEC_ID_HEVC:
-#ifdef ENABLE_HEVC
 		parsed_size = obs_parse_hevc_header(&parsed, source, source_size);
-#else
-		return false;
-#endif
 		break;
 	case AV_CODEC_ID_AV1:
 		parsed_size = obs_parse_av1_header(&parsed, source, source_size);
