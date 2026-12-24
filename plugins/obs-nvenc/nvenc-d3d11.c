@@ -142,14 +142,34 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 		return false;
 
 	/*
-	 * These COM references are the encoder's per-session cache of OBS's
-	 * shared source/lane textures. The core returns a lane's surfaces to the
-	 * mix-wide pool immediately after this hook succeeds, so release every
-	 * cached reference here, after the lane worker has joined and before that
-	 * lease can be reused by another encoder.
+	 * The lane has already drained every accepted asynchronous texture lease
+	 * before this hook is called. Do not unregister or release a resource that
+	 * still has a live NVENC map or outstanding lease.
 	 */
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *input = &enc->input_textures.array[i];
+		if (input->busy || input->mapped_res) {
+			error("Shared D3D11 input texture %zu is still owned during texture-pool teardown.", i);
+			return false;
+		}
+	}
+
+	for (size_t i = 0; i < enc->input_textures.num; i++) {
+		struct handle_tex *input = &enc->input_textures.array[i];
+		if (input->res) {
+			if (!enc->session) {
+				/* DestroyEncoder released all registrations after a failed drain. */
+				input->res = NULL;
+				input->mapped_res = NULL;
+			} else {
+				NVENCSTATUS status = nv.nvEncUnregisterResource(enc->session, input->res);
+				if (NV_FAILED(status)) {
+					nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnregisterResource(shared D3D11)");
+					return false;
+				}
+				input->res = NULL;
+			}
+		}
 		if (input->tex) {
 			input->tex->lpVtbl->Release(input->tex);
 			input->tex = NULL;
@@ -159,6 +179,7 @@ bool d3d11_release_input_textures(struct nvenc_data *enc)
 			input->km = NULL;
 		}
 		input->handle = GS_INVALID_HANDLE;
+		input->lease_id = 0;
 	}
 	da_clear(enc->input_textures);
 	return true;
@@ -351,7 +372,8 @@ bool d3d11_free_textures(struct nvenc_data *enc)
 /* ------------------------------------------------------------------------- */
 /* Actual encoding stuff                                                     */
 
-static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t handle, IDXGIKeyedMutex **km_out)
+static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t handle,
+					     IDXGIKeyedMutex **km_out, size_t *index_out)
 {
 	ID3D11Device *device = enc->device;
 	IDXGIKeyedMutex *km;
@@ -362,6 +384,8 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 		struct handle_tex *ht = &enc->input_textures.array[i];
 		if (ht->handle == handle) {
 			*km_out = ht->km;
+			if (index_out)
+				*index_out = i;
 			return ht->tex;
 		}
 	}
@@ -383,9 +407,146 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 
 	*km_out = km;
 
-	struct handle_tex new_ht = {handle, input_tex, km};
+	struct handle_tex new_ht = {.handle = handle, .tex = input_tex, .km = km};
 	da_push_back(enc->input_textures, &new_ht);
+	if (index_out)
+		*index_out = enc->input_textures.num - 1;
 	return input_tex;
+}
+
+bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_texture_index)
+{
+	if (!enc || external_texture_index >= enc->input_textures.num || !enc->session)
+		return false;
+
+	struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+	if (input->res)
+		return true;
+	if (!input->tex)
+		return false;
+
+	D3D11_TEXTURE2D_DESC desc = {0};
+	input->tex->lpVtbl->GetDesc(input->tex, &desc);
+	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+	const DXGI_FORMAT expected_format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+	if (desc.Width != enc->cx || desc.Height != enc->cy || desc.Format != expected_format ||
+	    desc.SampleDesc.Count != 1) {
+		return false;
+	}
+
+	NV_ENC_REGISTER_RESOURCE registration = {NV_ENC_REGISTER_RESOURCE_VER};
+	registration.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+	registration.resourceToRegister = input->tex;
+	registration.width = enc->cx;
+	registration.height = enc->cy;
+	registration.bufferFormat = p010 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
+	NVENCSTATUS status = nv.nvEncRegisterResource(enc->session, &registration);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncRegisterResource(shared D3D11 input)");
+		return false;
+	}
+
+	input->res = registration.registeredResource;
+	input->mapped_res = NULL;
+	return true;
+}
+
+bool d3d11_map_external_input(struct nvenc_data *enc, size_t external_texture_index)
+{
+	if (!enc || external_texture_index >= enc->input_textures.num)
+		return false;
+
+	struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+	if (!input->res)
+		return false;
+	if (input->mapped_res)
+		return true;
+
+	NV_ENC_MAP_INPUT_RESOURCE map = {NV_ENC_MAP_INPUT_RESOURCE_VER};
+	map.registeredResource = input->res;
+	NVENCSTATUS status = nv.nvEncMapInputResource(enc->session, &map);
+	if (NV_FAILED(status)) {
+		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncMapInputResource(shared D3D11 input)");
+		return false;
+	}
+	input->mapped_res = map.mappedResource;
+	return input->mapped_res != NULL;
+}
+
+bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable)
+{
+	if (!enc || external_texture_index >= enc->input_textures.num)
+		return false;
+
+	struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+	if (!input->busy || !input->lease_id)
+		return false;
+
+	if (input->mapped_res) {
+		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, input->mapped_res);
+		if (NV_FAILED(status)) {
+			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(shared D3D11 cancel)");
+			reusable = false;
+		} else {
+			input->mapped_res = NULL;
+		}
+	}
+
+	if (reusable) {
+		HRESULT hr = input->km->lpVtbl->ReleaseSync(input->km, input->next_key);
+		if (hr != S_OK) {
+			d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after external input cancel", hr);
+			reusable = false;
+		}
+	}
+
+	const bool released = obs_encoder_release_gpu_texture(enc->encoder, input->lease_id, input->next_key,
+						       reusable);
+	if (!released) {
+		error("Could not complete libobs texture lease %llu during NVENC input cancellation.",
+		      (unsigned long long)input->lease_id);
+		return false;
+	}
+	if (reusable) {
+		pthread_mutex_lock(&enc->output_mutex);
+		input->busy = false;
+		input->lease_id = 0;
+		input->mapped_res = NULL;
+		pthread_cond_broadcast(&enc->output_cond);
+		pthread_mutex_unlock(&enc->output_mutex);
+	}
+	return reusable;
+}
+
+bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index)
+{
+	return d3d11_cancel_external_input(enc, external_texture_index, true);
+}
+
+void d3d11_retire_external_inputs(struct nvenc_data *enc)
+{
+	if (!enc || !enc->output_sync_initialized)
+		return;
+
+	DARRAY(struct { size_t index; uint64_t lease_id; }) leases;
+	da_init(leases);
+	pthread_mutex_lock(&enc->output_mutex);
+	for (size_t i = 0; i < enc->input_textures.num; i++) {
+		struct handle_tex *input = &enc->input_textures.array[i];
+		if (!input->busy || !input->lease_id)
+			continue;
+		struct { size_t index; uint64_t lease_id; } lease = {i, input->lease_id};
+		da_push_back(leases, &lease);
+	}
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	for (size_t i = 0; i < leases.num; i++) {
+		const size_t index = leases.array[i].index;
+		const uint64_t lease_id = leases.array[i].lease_id;
+		if (!obs_encoder_release_gpu_texture(enc->encoder, lease_id, 0, false))
+			error("Could not retire failed NVENC input texture lease %llu.", (unsigned long long)lease_id);
+	}
+	da_free(leases);
 }
 
 /*
@@ -460,6 +621,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	ID3D11Texture2D *output_tex = NULL;
 	IDXGIKeyedMutex *km;
 	HRESULT hr;
+	size_t external_texture_index = SIZE_MAX;
 	size_t input_surface_index = SIZE_MAX;
 	size_t pending_texture_index = SIZE_MAX;
 	bool deferred = false;
@@ -473,7 +635,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	input_tex = get_tex_from_handle(enc, texture->handle, &km);
+	input_tex = get_tex_from_handle(enc, texture->handle, &km, &external_texture_index);
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		*next_key = lock_key;
@@ -492,6 +654,47 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		d3d11_report_keyed_mutex_failure(enc, "AcquireSync", hr);
 		*next_key = lock_key;
+		return false;
+	}
+
+	/*
+	 * The lane surface is already a dedicated, format-matched D3D11 texture.
+	 * Register it directly with NVENC for ordinary submissions and keep its
+	 * keyed-mutex lease until the completion worker has unmapped it. Iterative
+	 * encoding deliberately keeps the private-copy path: one source frame is
+	 * submitted multiple times while its candidate states are evaluated.
+	 */
+	if (!enc->iterative_enabled && d3d11_register_external_input(enc, external_texture_index)) {
+		pthread_mutex_lock(&enc->output_mutex);
+		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+		const bool available = !input->busy;
+		if (available) {
+			input->busy = true;
+			input->lease_id = texture->lease_id;
+			input->next_key = *next_key;
+		}
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		if (!available) {
+			hr = km->lpVtbl->ReleaseSync(km, *next_key);
+			if (hr == S_OK)
+				*texture_returned = true;
+			else
+				d3d11_report_keyed_mutex_failure(enc, "ReleaseSync for duplicate external input", hr);
+			return false;
+		}
+
+		*frame_submitted = nvenc_queue_input_external(enc, external_texture_index, pts, packet,
+							       received_packet);
+		if (*frame_submitted)
+			return true;
+
+		/* Queue admission failed before NVENC retained the resource. Return
+		 * the keyed mutex and the core lease as one cancellation transaction. */
+		if (d3d11_cancel_external_input(enc, external_texture_index, true)) {
+			*texture_returned = false; /* The asynchronous core lease owns return. */
+			return false;
+		}
 		return false;
 	}
 
