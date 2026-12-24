@@ -11,6 +11,8 @@
 
 static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr);
 
+static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr);
+
 /*
  * NVENC implementation using Direct3D 11 context and textures
  */
