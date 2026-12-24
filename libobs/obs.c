@@ -684,15 +684,17 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 
 #ifdef _WIN32
 	/*
-	 * Create the small shared source pool and isolated dispatcher while the
-	 * video mix is being initialized, not when the user starts recording.
-	 * Per-encoder NVENC lane textures are native D3D11 allocations and do not
-	 * require the OBS graphics mutex on the output-start path.
+	 * Only mixes that can actually supply shared NV12/P010 textures need the
+	 * GPU encoder scheduler. Prepare its bounded source/lane pools before an
+	 * output is started, so the recording-start path only leases surfaces.
 	 */
-	video->gpu_encoder_init_attempted = true;
-	video->gpu_encoder_preinitialized = init_gpu_encoding(video);
-	if (!video->gpu_encoder_preinitialized)
-		blog(LOG_WARNING, "GPU encoder dispatcher preinitialization failed; D3D11 texture encoders will be unavailable for this video mix.");
+	if (video->using_nv12_tex || video->using_p010_tex) {
+		video->gpu_encoder_init_attempted = true;
+		video->gpu_encoder_preinitialized = init_gpu_encoding(video);
+		if (!video->gpu_encoder_preinitialized)
+			blog(LOG_WARNING,
+			     "GPU encoder dispatcher preinitialization failed; shared-texture encoders will be unavailable for this video mix.");
+	}
 #endif
 
 	gs_leave_context();
