@@ -203,12 +203,19 @@ static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_fr
 	return true;
 }
 
-static void lane_retire_queued_frames(struct obs_gpu_encoder_lane *lane)
+static void lane_return_queued_frames(struct obs_gpu_encoder_lane *lane)
 {
 	struct obs_tex_frame frame;
+	/*
+	 * Frames still in the lane queue have never entered the plugin callback.
+	 * The dispatcher completed their keyed-mutex release, so their ownership
+	 * boundary is known and they can safely return to the available pool even
+	 * when this encoder has failed. Only a surface whose callback did not
+	 * return ownership belongs in the retired queue.
+	 */
 	while (lane->queue.size >= sizeof(frame)) {
 		deque_pop_front(&lane->queue, &frame, sizeof(frame));
-		deque_push_back(&lane->retired, &frame, sizeof(frame));
+		deque_push_back(&lane->available, &frame, sizeof(frame));
 		lane->completed_sequence = frame.sequence;
 	}
 }
@@ -283,7 +290,7 @@ static void *gpu_encoder_lane_thread(void *data)
 			pthread_cond_wait(&lane->cond, &lane->mutex);
 
 		if (lane->failed) {
-			lane_retire_queued_frames(lane);
+			lane_return_queued_frames(lane);
 			stop = true;
 		} else if (lane->queue.size >= sizeof(frame)) {
 			deque_pop_front(&lane->queue, &frame, sizeof(frame));
@@ -350,7 +357,7 @@ static void *gpu_encoder_lane_thread(void *data)
 				packet_time->fer = encode_start_ns;
 			}
 
-			bool reusable = success && texture_returned;
+			const bool ownership_returned = texture_returned;
 			if (!texture_returned && success) {
 				blog(LOG_ERROR, "GPU texture encoder '%s' reported success without returning texture ownership.",
 				     encoder->context.name);
@@ -363,12 +370,16 @@ static void *gpu_encoder_lane_thread(void *data)
 				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 
 			pthread_mutex_lock(&lane->mutex);
-			if (reusable) {
+			if (ownership_returned) {
+				/* A failed encode can still return the keyed-mutex ownership.
+				 * Preserve that surface for the shared pool after this lane stops. */
 				frame.lock_key = next_key;
 				frame.released = true;
 				deque_push_back(&lane->available, &frame, sizeof(frame));
 			} else {
 				deque_push_back(&lane->retired, &frame, sizeof(frame));
+			}
+			if (!success || !ownership_returned) {
 				lane->failed = true;
 				lane->failure_reason = "The GPU encoder callback failed or did not return texture ownership.";
 				lane->failure_reported = true;
