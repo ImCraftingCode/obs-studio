@@ -895,7 +895,10 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		blog(LOG_ERROR, "GPU fan-out received a source texture with invalid ownership state.");
 		source_reusable = false;
 	} else {
-		const HRESULT hr = source_mutex->lpVtbl->AcquireSync(source_mutex, frame->lock_key, INFINITE);
+		/* The producer publishes only after ReleaseSync succeeds. Poll rather
+		 * than wait indefinitely: a broken keyed-mutex handoff is a mix-wide
+		 * retention failure, not a reason to pin every encoder lane. */
+		const HRESULT hr = source_mutex->lpVtbl->AcquireSync(source_mutex, frame->lock_key, 0);
 		if (hr != S_OK) {
 			blog(LOG_ERROR, "GPU fan-out could not acquire a retained source texture (0x%08lX).",
 			     (unsigned long)hr);
