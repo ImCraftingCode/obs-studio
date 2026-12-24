@@ -476,6 +476,38 @@ static inline void mark_gpu_encoder_overflow(struct obs_core_video_mix *video, i
 	}
 }
 
+/*
+ * Record source-pool pressure without declaring the encoder subsystem failed.
+ * No source texture was reserved, so this frame interval was never accepted
+ * into the shared GPU recording queue and can be accounted as an explicit
+ * admission drop. The caller holds gpu_encoder_mutex.
+ */
+static inline void mark_gpu_encoder_source_backpressure_drop_locked(struct obs_core_video_mix *video,
+							    int skipped_count)
+{
+	if (skipped_count <= 0)
+		return;
+
+	for (int i = 0; i < skipped_count; i++)
+		video_output_inc_texture_skipped_frames(video->video);
+
+	video->gpu_encoder_source_backpressure_drops += (uint64_t)skipped_count;
+	video->gpu_encoder_source_backpressure_last_ns = os_gettime_ns();
+	const uint64_t drops = video->gpu_encoder_source_backpressure_drops;
+	if (drops == (uint64_t)skipped_count || (drops / 60) != ((drops - (uint64_t)skipped_count) / 60)) {
+		blog(LOG_WARNING,
+		     "GPU recording source pool has no free texture credit; rejecting %d unaccepted frame interval(s) "
+		     "without stopping encoders (total source admission drops=%llu, queued=%zu, available=%zu/%zu, "
+		     "retired=%zu, producers=%zu).",
+		     skipped_count, (unsigned long long)drops,
+		     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_source_capacity,
+		     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_producers);
+	}
+}
+
 static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
 {
 	struct obs_tex_frame tf = {0};
@@ -535,7 +567,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	}
 
 	if (!video->gpu_encoder_avail_queue.size) {
-		mark_gpu_encoder_overflow(video, vframe_info->count);
+		mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
@@ -545,6 +577,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 	bool acquired = false;
+	bool terminal_sync_error = false;
 	for (size_t i = 0; i < attempts; i++) {
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		if (!video->gpu_encoder_avail_queue.size) {
@@ -576,6 +609,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 				     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
 				     sync_result);
 				deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+				terminal_sync_error = true;
 			}
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			continue;
@@ -588,7 +622,15 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 
 	if (!acquired) {
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		mark_gpu_encoder_overflow(video, vframe_info->count);
+		if (terminal_sync_error) {
+			/* A non-timeout keyed-mutex failure indicates a damaged resource. */
+			mark_gpu_encoder_overflow(video, vframe_info->count);
+		} else {
+			/* All remaining surfaces were temporarily owned by the dispatcher
+			 * or another producer. Reject this interval before acceptance and
+			 * keep the shared GPU pipeline active for the next interval. */
+			mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
+		}
 		video->gpu_encoder_producers--;
 		pthread_cond_broadcast(&video->gpu_encoder_cond);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);

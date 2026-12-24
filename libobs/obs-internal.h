@@ -452,6 +452,9 @@ struct obs_core_video_mix {
 	uint64_t gpu_encoder_fanout_time_ns_max;
 	uint64_t gpu_encoder_fanout_samples;
 	uint64_t gpu_encoder_fanout_failures;
+	/* Source frames rejected before acceptance because the shared source pool had no credit. */
+	uint64_t gpu_encoder_source_backpressure_drops;
+	uint64_t gpu_encoder_source_backpressure_last_ns;
 	bool gpu_encoder_teardown;
 	bool gpu_encoder_preinitialized;
 #ifdef _WIN32

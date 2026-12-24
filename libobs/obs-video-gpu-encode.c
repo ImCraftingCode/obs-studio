@@ -1546,6 +1546,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_fanout_time_ns_max = 0;
 	video->gpu_encoder_fanout_samples = 0;
 	video->gpu_encoder_fanout_failures = 0;
+	video->gpu_encoder_source_backpressure_drops = 0;
+	video->gpu_encoder_source_backpressure_last_ns = 0;
 	video->gpu_encoder_surface_budget = surface_budget;
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_source_capacity = source_capacity;
