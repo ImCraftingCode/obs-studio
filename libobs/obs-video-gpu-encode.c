@@ -28,6 +28,13 @@ typedef HRESULT(WINAPI *obs_d3d11_create_device_t)(IDXGIAdapter *, D3D_DRIVER_TY
 
 void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 
+static THREAD_LOCAL bool is_gpu_encoder_lane_worker = false;
+
+bool obs_is_gpu_encoder_lane_thread(void)
+{
+	return is_gpu_encoder_lane_worker;
+}
+
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT 2
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
@@ -271,6 +278,7 @@ static bool lane_prepare_frame(struct obs_gpu_encoder_lane *lane, struct obs_tex
 
 static void *gpu_encoder_lane_thread(void *data)
 {
+	is_gpu_encoder_lane_worker = true;
 	struct obs_gpu_encoder_lane *lane = data;
 	obs_encoder_t *encoder = lane->encoder;
 	const char *profile_name = profile_store_name(obs_get_profiler_name_store(), "gpu_encode_lane(%s)",
@@ -419,6 +427,7 @@ static void *gpu_encoder_lane_thread(void *data)
 	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
 	pthread_mutex_unlock(&lane->mutex);
+	is_gpu_encoder_lane_worker = false;
 	return NULL;
 }
 
