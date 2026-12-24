@@ -36,6 +36,17 @@ bool cuda_opengl_free(struct nvenc_data *enc)
 			break;
 		}
 	}
+	/* Deferred OpenGL frames are copied on their staging streams, not the
+	 * registered NVENC input-surface streams. Drain those source reads too
+	 * before unregistering the shared GL textures. The submission worker may
+	 * continue using the device-local staging arrays after this point, but
+	 * that promotion no longer accesses the producer's GL resources. */
+	for (size_t i = 0; success && i < enc->staging_surfaces.num; i++) {
+		CUstream stream = enc->staging_surfaces.array[i].stream;
+		if (stream && !cuda_error_check(enc, cu->cuStreamSynchronize(stream), __FUNCTION__,
+					       "cuStreamSynchronize(OpenGL staging source release)"))
+			success = false;
+	}
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
 	if (!success)
