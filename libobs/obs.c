@@ -3342,10 +3342,16 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 
 	if (encoder->gpu_texture_cleanup_failed) {
 		struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
-		if (lane && lane->thread_started) {
-			/* A failed join means the worker may still touch every lane resource.
-			 * Do not clear the failure or sever the only recovery reference. */
-			blog(LOG_ERROR, "Retaining encoder lane '%s' because its worker is still running.",
+		bool lane_thread_started = false;
+		if (lane) {
+			pthread_mutex_lock(&lane->mutex);
+			lane_thread_started = lane->thread_started;
+			pthread_mutex_unlock(&lane->mutex);
+		}
+		if (lane_thread_started) {
+			/* The lane has not completed its worker join/detach boundary.
+			 * Do not clear the failure or sever the recovery reference. */
+			blog(LOG_ERROR, "Retaining encoder lane '%s' because its worker join is incomplete.",
 			     encoder->context.name);
 			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 			return;
