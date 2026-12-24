@@ -296,12 +296,14 @@ static void *gpu_encoder_lane_thread(void *data)
 			stop = true;
 		} else if (lane->queue.size >= sizeof(frame)) {
 			deque_pop_front(&lane->queue, &frame, sizeof(frame));
+			lane->worker_processing = true;
 			pthread_mutex_unlock(&lane->mutex);
 
 			profile_start(profile_name);
 			if (!lane_prepare_frame(lane, &frame)) {
 				/* No callback acquired this lane surface. Return it at the same key. */
 				pthread_mutex_lock(&lane->mutex);
+				lane->worker_processing = false;
 				deque_push_back(&lane->available, &frame, sizeof(frame));
 				lane->completed_sequence = frame.sequence;
 				pthread_cond_broadcast(&lane->cond);
@@ -379,6 +381,7 @@ static void *gpu_encoder_lane_thread(void *data)
 				lane->failure_reported = true;
 			}
 			lane->completed_sequence = frame.sequence;
+			lane->worker_processing = false;
 			pthread_cond_broadcast(&lane->cond);
 			pthread_mutex_unlock(&lane->mutex);
 
