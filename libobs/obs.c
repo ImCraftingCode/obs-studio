@@ -3441,6 +3441,33 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 			encoder, "The D3D11 GPU dispatcher could not be initialized during video-mix setup.");
 		success = false;
 	}
+
+	/*
+	 * A source-pool overflow is recoverable only after every accepted sequence
+	 * has been dispatched and all original source surfaces have returned. A
+	 * retired source texture means the mix no longer has its promised capacity;
+	 * require the mix to be recreated instead of silently starting with less.
+	 */
+	if (success && os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		const size_t available =
+			video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame);
+		const bool drained = !video->gpu_encoder_lanes.num && !video->gpu_encoder_retired_lanes.num &&
+				     !video->gpu_encoder_producers && !video->gpu_encoder_dispatching &&
+				     video->gpu_encoder_queue.size == 0 && video->gpu_encoder_retired_queue.size == 0 &&
+				     available == video->gpu_encoder_source_capacity &&
+				     video->gpu_encoder_completed_sequence == video->gpu_encoder_next_sequence;
+		if (drained) {
+			os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
+			video->gpu_encoder_failure_reported = false;
+		} else {
+			obs_encoder_set_last_error(
+				encoder,
+				"A previous GPU source-pool overflow did not recover every accepted frame and source texture. Recreate the video mix before starting another recording.");
+			success = false;
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
 #else
 	if (success) {
 		obs_enter_graphics();
