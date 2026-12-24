@@ -2,6 +2,9 @@ project(obs-cmocka)
 
 find_package(CMocka CONFIG REQUIRED)
 
+# Imported FFmpeg targets are directory-scoped; resolve them for this test directory.
+find_package(FFmpeg 8.1.3 REQUIRED avcodec avformat avutil)
+
 # Serializer test
 add_executable(test_serializer test_serializer.c)
 target_include_directories(test_serializer PRIVATE ${CMOCKA_INCLUDE_DIR})
