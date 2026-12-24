@@ -1114,6 +1114,7 @@ static bool mp4_output_start(void *data)
 		out->start_failed = true;
 		out->record_queue_accepting = false;
 		out->record_shutdown_pending = false;
+		out->record_discard_pending = true;
 		out->record_capture_drained = true;
 		out->record_stop_requested = true;
 		os_event_signal(out->record_queue_event);
