@@ -3349,25 +3349,31 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 		graphics_entered = true;
 	}
 
-	if (success) {
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
 #ifndef _WIN32
-		if (!video->gpu_encode_thread_initialized) {
-			success = init_gpu_encoding(video);
-			initialized_here = success;
-		}
+	if (success && !video->gpu_encode_thread_initialized) {
+		/* No encoders are active yet, so this initialization does not contend
+		 * with frame publication. Keep it outside gpu_encoder_mutex. */
+		success = init_gpu_encoding(video);
+		initialized_here = success;
+	}
 #endif
-		struct obs_gpu_encoder_lane *lane = success ? create_gpu_encoder_lane(video, encoder) : NULL;
-		if (lane) {
-			encoder->gpu_lane = lane;
-			encoder->gpu_encode_stop_pending = false;
-			encoder->gpu_encode_stop_sequence = 0;
-			da_push_back(video->gpu_encoder_lanes, &lane);
-			da_push_back(video->gpu_encoders, &encoder);
-		} else {
-			success = false;
-		}
+
+	/*
+	 * Creating D3D11 lane textures can take a while. Keep lifecycle ownership
+	 * to serialize start/stop, but do not hold gpu_encoder_mutex while issuing
+	 * driver allocations. Render publication and the dispatcher continue.
+	 */
+	struct obs_gpu_encoder_lane *lane = success ? create_gpu_encoder_lane(video, encoder) : NULL;
+	if (lane) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		encoder->gpu_lane = lane;
+		encoder->gpu_encode_stop_pending = false;
+		encoder->gpu_encode_stop_sequence = 0;
+		da_push_back(video->gpu_encoder_lanes, &lane);
+		da_push_back(video->gpu_encoders, &encoder);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	} else if (success) {
+		success = false;
 	}
 
 	if (graphics_entered)
