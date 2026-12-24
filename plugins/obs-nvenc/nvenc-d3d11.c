@@ -225,6 +225,11 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 		if (pending_count > 8)
 			pending_count = 8;
 		enc->pending_texture_count = (uint32_t)pending_count;
+		/* Each direct surface and deferred texture can own one queued request.
+		 * Preallocate their combined bounded maximum so the shared OBS GPU
+		 * encode worker never grows this queue during a frame callback. */
+		da_reserve(enc->submit_queue,
+			   (size_t)enc->input_surface_count + (size_t)enc->pending_texture_count);
 		da_reserve(enc->pending_textures, enc->pending_texture_count);
 
 		for (uint32_t i = 0; i < enc->pending_texture_count; i++) {

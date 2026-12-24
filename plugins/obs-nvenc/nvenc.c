@@ -2054,6 +2054,99 @@ static uint64_t nvenc_timing_average_us(uint64_t total_ns, uint64_t samples)
 	return samples ? total_ns / samples / 1000 : 0;
 }
 
+static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_pipeline_stats *stats)
+{
+	struct nvenc_data *enc = data;
+	if (!enc || !stats || !enc->output_sync_initialized)
+		return false;
+
+	memset(stats, 0, sizeof(*stats));
+	pthread_mutex_lock(&enc->output_mutex);
+
+	for (size_t i = 0; i < enc->input_surface_count; i++) {
+		bool busy = false;
+#ifdef _WIN32
+		if (!enc->non_texture) {
+			busy = i < enc->textures.num && enc->textures.array[i].busy;
+		} else
+#endif
+		{
+			if (i < enc->surfaces.num) {
+				busy = enc->iterative_enabled ? enc->surfaces.array[i].iterative_busy
+							      : enc->surfaces.array[i].busy;
+			}
+		}
+		stats->input_slots_used += busy ? 1U : 0U;
+	}
+	stats->input_slots_capacity = enc->input_surface_count;
+#ifdef _WIN32
+	for (size_t i = 0; i < enc->pending_textures.num; i++)
+		stats->deferred_slots_used += enc->pending_textures.array[i].busy ? 1U : 0U;
+	stats->deferred_slots_capacity += (uint32_t)enc->pending_textures.num;
+#endif
+	for (size_t i = 0; i < enc->staging_surfaces.num; i++)
+		stats->deferred_slots_used += enc->staging_surfaces.array[i].busy ? 1U : 0U;
+	stats->deferred_slots_capacity += (uint32_t)enc->staging_surfaces.num;
+
+	stats->submission_queue_used = (uint32_t)enc->submit_queue.num;
+	stats->submission_queue_capacity = enc->input_surface_count + stats->deferred_slots_capacity;
+	stats->nvenc_in_flight = enc->buffers_queued > 0 ? (uint32_t)enc->buffers_queued : 0;
+	stats->nvenc_capacity = enc->buf_count;
+	stats->completion_pending = enc->output_pending;
+	stats->completion_processing = enc->output_processing;
+	stats->worker_active = !enc->submit_stop && !enc->output_failed;
+	stats->output_failed = enc->output_failed;
+	stats->async_completion_enabled = enc->async_enabled;
+	stats->iterative = enc->iterative_enabled;
+
+	stats->requests_queued = enc->pipeline_stats.requests_queued;
+	stats->submissions_accepted = enc->pipeline_stats.submissions_accepted;
+	stats->packets_produced = enc->pipeline_stats.packets_produced;
+	stats->bytes_produced = enc->pipeline_stats.bytes_produced;
+	stats->callback_failures = enc->pipeline_stats.texture_callback_failures;
+	stats->submission_errors = enc->pipeline_stats.submission_errors + enc->pipeline_stats.input_pipeline_errors;
+	stats->completion_timeouts = enc->pipeline_stats.completion_timeouts;
+	stats->queue_dispatch_avg_us = nvenc_timing_average_us(enc->pipeline_stats.queue_dispatch_ns_total,
+							       enc->pipeline_stats.queue_dispatch_samples);
+	stats->queue_dispatch_max_us = enc->pipeline_stats.queue_dispatch_ns_max / 1000;
+	stats->encode_call_avg_us = nvenc_timing_average_us(enc->pipeline_stats.encode_picture_call_ns_total,
+							    enc->pipeline_stats.encode_picture_call_samples);
+	stats->encode_call_max_us = enc->pipeline_stats.encode_picture_call_ns_max / 1000;
+	stats->submit_completion_avg_us = nvenc_timing_average_us(enc->pipeline_stats.submit_to_completion_ns_total,
+								  enc->pipeline_stats.submit_to_completion_samples);
+	stats->submit_completion_max_us = enc->pipeline_stats.submit_to_completion_ns_max / 1000;
+	stats->bitstream_lock_avg_us = nvenc_timing_average_us(enc->pipeline_stats.bitstream_lock_call_ns_total,
+							       enc->pipeline_stats.bitstream_lock_call_samples);
+	stats->bitstream_lock_max_us = enc->pipeline_stats.bitstream_lock_call_ns_max / 1000;
+
+	if (stats->output_failed) {
+		stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_WORKER_FAILED;
+	} else if (stats->deferred_slots_capacity &&
+		   stats->deferred_slots_used >= stats->deferred_slots_capacity &&
+		   stats->input_slots_capacity &&
+		   stats->input_slots_used >= stats->input_slots_capacity) {
+		stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_INPUT_RETENTION_FULL;
+	} else if (stats->nvenc_capacity && stats->nvenc_in_flight >= stats->nvenc_capacity) {
+		stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_NVENC_RING_FULL;
+	} else if (stats->submission_queue_capacity &&
+		   stats->submission_queue_used >= (stats->submission_queue_capacity + 1U) / 2U) {
+		stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SUBMISSION_QUEUE_BACKED_UP;
+	} else if (stats->input_slots_capacity &&
+		   stats->input_slots_used >= stats->input_slots_capacity) {
+		stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_INPUT_SURFACES_OCCUPIED;
+	} else {
+		uint32_t completion_pressure_limit = stats->nvenc_capacity / 2U;
+		if (completion_pressure_limit < 2U)
+			completion_pressure_limit = 2U;
+		stats->bottleneck = stats->completion_pending >= completion_pressure_limit
+			? OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP
+			: OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE;
+	}
+
+	pthread_mutex_unlock(&enc->output_mutex);
+	return true;
+}
+
 static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 {
 	if (!enc || !enc->output_sync_initialized)
@@ -5503,6 +5596,7 @@ struct obs_encoder_info h264_nvenc_info = {
 	.get_name = h264_nvenc_get_name,
 	.create = h264_nvenc_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5527,6 +5621,7 @@ struct obs_encoder_info hevc_nvenc_info = {
 	.get_name = hevc_nvenc_get_name,
 	.create = hevc_nvenc_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5551,6 +5646,7 @@ struct obs_encoder_info av1_nvenc_info = {
 	.get_name = av1_nvenc_get_name,
 	.create = av1_nvenc_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 #ifdef _WIN32
@@ -5573,6 +5669,7 @@ struct obs_encoder_info h264_nvenc_soft_info = {
 	.get_name = h264_nvenc_soft_get_name,
 	.create = h264_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
@@ -5593,6 +5690,7 @@ struct obs_encoder_info hevc_nvenc_soft_info = {
 	.get_name = hevc_nvenc_soft_get_name,
 	.create = hevc_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
@@ -5613,6 +5711,7 @@ struct obs_encoder_info av1_nvenc_soft_info = {
 	.get_name = av1_nvenc_soft_get_name,
 	.create = av1_nvenc_soft_create,
 	.destroy = nvenc_destroy,
+	.get_video_pipeline_stats = nvenc_get_video_pipeline_stats,
 	.flush = nvenc_flush,
 	.update = nvenc_update,
 	.encode = cuda_encode,
