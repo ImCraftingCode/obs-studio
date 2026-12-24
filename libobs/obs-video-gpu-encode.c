@@ -1085,10 +1085,9 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 
 #ifdef _WIN32
 	/*
-	 * Preallocate handle-only NVENC lane textures with the mix. The normal
-	 * output-start path leases these native D3D11 surfaces and performs no
-	 * driver texture creation. Reserve as much as the aggregate mix budget
-	 * allows, up to the global surface-count cap.
+	 * Preallocate a shared GS-backed lane pool with the mix. NVENC consumes
+	 * each surface's native handle, while other encoder plugins can also use
+	 * its GS wrappers. Output start only leases descriptors from this pool.
 	 */
 	const size_t lane_budget = surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT;
 	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
@@ -1104,7 +1103,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		struct obs_tex_frame frame = {0};
 		if (!create_gpu_lane_frame(video, &frame)) {
 			blog(LOG_WARNING,
-			     "Native D3D11 lane preallocation stopped at %zu of %zu surfaces; keeping the successfully allocated reserve.",
+			     "Shared GPU lane preallocation stopped at %zu of %zu surfaces; keeping the successfully allocated reserve.",
 			     lane_surfaces_created, preallocated_lane_count);
 			break;
 		}
@@ -1112,7 +1111,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encoder_surface_count++;
 	}
 	if (lane_surfaces_created < GPU_ENCODE_LANE_MIN_TEXTURES) {
-		blog(LOG_ERROR, "The driver could not allocate the minimum two native D3D11 lane surfaces.");
+		blog(LOG_ERROR, "The graphics device could not allocate the minimum two shared GPU lane surfaces.");
 		goto fail;
 	}
 #endif
