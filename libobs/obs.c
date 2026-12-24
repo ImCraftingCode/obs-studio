@@ -3787,6 +3787,26 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	bool drain_success = true;
 	if (encoder->info.drain_texture_encode && encoder->context.data)
 		drain_success = encoder->info.drain_texture_encode(encoder->context.data);
+
+	/*
+	 * An async backend must return every core lease after the lane callbacks
+	 * have reached their submission boundary. Do not trust a successful drain
+	 * result alone: destroying a lane with an entry still in inflight would
+	 * lose the texture descriptor while the backend may still reference it.
+	 */
+	pthread_mutex_lock(&lane->mutex);
+	const size_t outstanding_leases =
+		encoder->info.async_texture_release ? lane->inflight.size / sizeof(struct obs_tex_frame) : 0;
+	pthread_mutex_unlock(&lane->mutex);
+	if (outstanding_leases) {
+		blog(LOG_ERROR,
+		     "GPU encoder '%s' reported drain %s with %zu completion-backed texture lease(s) still outstanding; "
+		     "retaining the lane and registered resources.",
+		     encoder->context.name, drain_success ? "success" : "failure", outstanding_leases);
+		obs_encoder_set_last_error(encoder, "The encoder left completion-backed GPU texture leases outstanding after drain.");
+		drain_success = false;
+	}
+
 	if (!drain_success) {
 		obs_encoder_set_last_error(encoder, "The encoder could not drain completion-backed GPU input textures.");
 		pthread_mutex_lock(&lane->mutex);
@@ -3798,7 +3818,12 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	}
 	const bool worker_joined = gpu_encoder_lane_join(lane);
 	bool cleanup_success = worker_joined && drain_success;
-	if (worker_joined && encoder->info.stop_texture_encode && encoder->context.data)
+	/*
+	 * Only unregister texture resources after all completion-backed core leases
+	 * are gone. A failed/incomplete drain retains the backend registration for
+	 * the encoder's later cleanup path.
+	 */
+	if (worker_joined && drain_success && encoder->info.stop_texture_encode && encoder->context.data)
 		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data) && cleanup_success;
 
 	pthread_mutex_lock(&lane->mutex);
