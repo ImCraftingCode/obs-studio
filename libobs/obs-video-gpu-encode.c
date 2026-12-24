@@ -699,7 +699,7 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 #endif
 
 static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_tex_frame *frame,
-				  DARRAY(struct obs_gpu_encoder_lane *) lanes)
+				  struct obs_gpu_encoder_lane **lanes, size_t lane_count)
 {
 	bool source_acquired = false;
 	bool source_reusable = true;
@@ -719,8 +719,8 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 #endif
 
 	if (source_reusable) {
-		for (size_t i = 0; i < lanes.num; i++)
-			dispatch_source_to_lane(video, lanes.array[i], frame);
+		for (size_t i = 0; i < lane_count; i++)
+			dispatch_source_to_lane(video, lanes[i], frame);
 	}
 
 #ifdef _WIN32
@@ -843,7 +843,7 @@ static void *gpu_encode_thread(void *data)
 
 			profile_start(profile_name);
 			os_event_reset(video->gpu_encode_inactive);
-			dispatch_source_frame(video, &frame, lanes);
+			dispatch_source_frame(video, &frame, lanes.array, lanes.num);
 			for (size_t i = 0; i < lanes.num; i++) {
 				pthread_mutex_lock(&lanes.array[i]->mutex);
 				if (lanes.array[i]->dispatch_references)
