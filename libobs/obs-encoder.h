@@ -70,6 +70,8 @@ enum obs_encoder_video_pipeline_bottleneck {
 	OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP,
 	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED,
 	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_POOL_EXHAUSTED,
+	OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_QUEUE_BACKED_UP,
 };
 
 struct obs_encoder_video_pipeline_stats {
@@ -100,6 +102,19 @@ struct obs_encoder_video_pipeline_stats {
 	uint32_t shared_gpu_surfaces_in_use, shared_gpu_surfaces_available;
 	uint32_t shared_gpu_surfaces_retired, shared_gpu_producers, shared_gpu_active_encoders;
 	uint64_t shared_gpu_sequence_backlog;
+
+	/* Per-encoder isolation lane; the shared source pool is reported separately. */
+	bool lane_snapshot_valid;
+	bool lane_present;
+	bool lane_worker_active;
+	bool lane_worker_processing;
+	bool lane_overflowed;
+	bool lane_failed;
+	uint32_t lane_queue_depth, lane_queue_peak;
+	uint32_t lane_surface_capacity, lane_surfaces_in_use;
+	uint32_t lane_surfaces_available, lane_surfaces_retired;
+	uint32_t lane_dispatch_references;
+	uint64_t lane_dispatched_sequence, lane_completed_sequence;
 
 	/* Core packet handoff, after NVENC has produced the packet. */
 	bool core_video_snapshot_valid;
