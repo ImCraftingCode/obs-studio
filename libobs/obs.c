@@ -861,13 +861,23 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 void obs_free_video_mix(struct obs_core_video_mix *video)
 {
 	/*
-	 * Do not close the video producer or release render resources while any
-	 * encoder lane can still reference this mix. At process shutdown, retaining
-	 * the complete mix is safer than freeing objects still owned by a worker.
+	 * A live lane can still be present in a dispatcher snapshot, so retain the
+	 * entire mix and leave the dispatcher running in that case. Retired lanes
+	 * have already been unlinked and have no dispatcher references; stop the
+	 * mix-owned dispatcher after it drains accepted source descriptors, but
+	 * retain all texture and synchronization resources until backend cleanup
+	 * succeeds. This prevents an idle worker from surviving OBS teardown.
 	 */
-	if (video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num ||
-	    video->gpu_encoder_cleanup_failed) {
-		blog(LOG_ERROR, "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
+	const bool active_gpu_lanes = video->gpu_encoder_lanes.num != 0;
+	const bool retained_gpu_resources =
+		video->gpu_encoder_retired_lanes.num != 0 || video->gpu_encoder_cleanup_failed;
+	if (active_gpu_lanes || retained_gpu_resources) {
+		if (!active_gpu_lanes && video->gpu_encode_thread_initialized &&
+		    !stop_gpu_encoding_thread(video)) {
+			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+		}
+		blog(LOG_ERROR,
+		     "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
 		return;
 	}
 
