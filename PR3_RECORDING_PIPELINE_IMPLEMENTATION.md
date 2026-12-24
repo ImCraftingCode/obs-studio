@@ -87,10 +87,10 @@ This reduces preview work, but does not prove that every possible graphics-drive
 
 Committed deterministic logic checks include:
 
-- keyed-mutex result classification, bounded-timeout retry, and encoder-busy no-progress policy checks in `obs-nvenc-test`;
+- keyed-mutex result classification, bounded-timeout retry, encoder-busy no-progress policy, and divisor-aware NVENC frame-duration/initial B-frame DTS checks in `obs-nvenc-test`;
 - GPU memory-budget selection and rotating lane-credit fairness tests in `test_gpu_encode_budget`;
 - per-track decode-timestamp ordering, inactive-track handling and bounded interleaver-retention tests in `test_output_interleaver`;
-- recording packet-admission budget tests in `test_mp4_record_budget`;
+- recording packet-admission budget and divisor-aware MOV track/sample timing tests in `test_mp4_record_budget`;
 - buffered-file writer partial-block flush/readback and failed-serializer propagation coverage in `test_serializer`;
 - signed rational encoder timestamp conversion, fractional-FPS and frame-rate-divisor coverage in `test_packet_timebase`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
