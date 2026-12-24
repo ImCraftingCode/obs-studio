@@ -1949,6 +1949,11 @@ static void receive_video(void *param, struct video_data *frame)
 	struct obs_encoder *encoder = param;
 	struct encoder_frame enc_frame;
 
+	/* Do not submit additional frames after a raw-cache overflow or another
+	 * asynchronous failure has already scheduled this encoder's stop. */
+	if (os_atomic_load_long(&encoder->failure_stop_generation) != -1)
+		goto wait_for_audio;
+
 	if (encoder->encoder_group && !encoder->start_ts) {
 		struct obs_encoder_group *group = encoder->encoder_group;
 		bool ready = false;

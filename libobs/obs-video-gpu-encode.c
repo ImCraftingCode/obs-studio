@@ -309,7 +309,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	const uint64_t bytes_per_pixel_x2 = info->format == VIDEO_FORMAT_P010 ? 6ULL : 3ULL;
 	if (!pixels || pixels > UINT64_MAX / bytes_per_pixel_x2)
 		return false;
-	const uint64_t frame_bytes = (pixels * bytes_per_pixel_x2 + 1ULL) / 2ULL;
+	const uint64_t payload_bytes_x2 = pixels * bytes_per_pixel_x2;
+	const uint64_t frame_bytes = payload_bytes_x2 / 2ULL + payload_bytes_x2 % 2ULL;
 	if (!frame_bytes)
 		return false;
 
