@@ -29,8 +29,7 @@ class OBSBasicStats : public QFrame {
 	QProgressBar *storageWorkerQueueProgress = nullptr;
 	QLabel *storageWorkerQueueText = nullptr;
 	QLabel *storageWorkerInFlightText = nullptr;
-	QProgressBar *storageMuxerPendingProgress = nullptr;
-	QLabel *storageMuxerPendingText = nullptr;
+	QLabel *storageFragmentPolicyText = nullptr;
 	QProgressBar *storageRetainedProgress = nullptr;
 	QLabel *storageRetainedText = nullptr;
 	QProgressBar *storageWriterPendingProgress = nullptr;

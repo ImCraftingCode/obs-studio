@@ -219,16 +219,9 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageWorkerInFlightText = new QLabel(storageGroup);
 	addStorageLabel("Basic.Stats.Storage.WorkerInFlight", storageWorkerInFlightText);
 
-	auto *muxerPendingRow = new QWidget(storageGroup);
-	auto *muxerPendingLayout = new QHBoxLayout(muxerPendingRow);
-	muxerPendingLayout->setContentsMargins(0, 0, 0, 0);
-	storageMuxerPendingProgress = new QProgressBar(muxerPendingRow);
-	storageMuxerPendingProgress->setRange(0, 100);
-	storageMuxerPendingProgress->setTextVisible(false);
-	storageMuxerPendingText = new QLabel(muxerPendingRow);
-	muxerPendingLayout->addWidget(storageMuxerPendingProgress, 1);
-	muxerPendingLayout->addWidget(storageMuxerPendingText);
-	addStorageLabel("Basic.Stats.Storage.MuxerPending", muxerPendingRow);
+	storageFragmentPolicyText = new QLabel(storageGroup);
+	storageFragmentPolicyText->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.FragmentPolicy", storageFragmentPolicyText);
 
 	auto *retainedRow = new QWidget(storageGroup);
 	auto *retainedLayout = new QHBoxLayout(retainedRow);
@@ -604,8 +597,7 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		storageWorkerQueueProgress->setValue(0);
 		storageWorkerQueueText->setText(QStringLiteral("—"));
 		storageWorkerInFlightText->setText(QStringLiteral("—"));
-		storageMuxerPendingProgress->setValue(0);
-		storageMuxerPendingText->setText(QStringLiteral("—"));
+		storageFragmentPolicyText->setText(QStringLiteral("—"));
 		storageRetainedProgress->setValue(0);
 		storageRetainedText->setText(QStringLiteral("—"));
 		storageWriterPendingProgress->setValue(0);
@@ -652,17 +644,13 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const uint64_t queuePeakPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "worker_queue_peak_packets"));
 	const uint64_t inFlightBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "worker_in_flight_bytes"));
 	const uint64_t inFlightPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "worker_in_flight_packets"));
-	const uint64_t muxerBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "muxer_pending_bytes"));
-	const uint64_t muxerLimit = (uint64_t)qMax(0LL, calldata_int(&cd, "muxer_pending_limit_bytes"));
-	const uint64_t muxerPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "muxer_pending_packets"));
-	const uint64_t muxerPeakBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "muxer_pending_peak_bytes"));
-	const uint64_t muxerPeakPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "muxer_pending_peak_packets"));
+	const uint64_t movFragmentMaxBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "mov_fragment_max_bytes"));
+	const uint64_t movFragmentDurationUs = (uint64_t)qMax(0LL, calldata_int(&cd, "mov_fragment_duration_us"));
 	const uint64_t retainedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "retained_total_bytes"));
 	const uint64_t retainedLimit = (uint64_t)qMax(0LL, calldata_int(&cd, "retained_total_limit_bytes"));
 	const uint64_t retainedPeakBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "retained_total_peak_bytes"));
 	const bool queueAccepting = calldata_bool(&cd, "worker_queue_accepting");
 	const bool queueLimitReached = calldata_bool(&cd, "worker_queue_limit_reached");
-	const bool fragmentLimitReached = calldata_bool(&cd, "fragment_limit_reached");
 	const bool retainedLimitReached = calldata_bool(&cd, "retained_limit_reached");
 	const bool writerAvailable = calldata_bool(&cd, "writer_available");
 	const uint64_t writerCapacity = (uint64_t)qMax(0LL, calldata_int(&cd, "writer_buffer_capacity_bytes"));
@@ -741,7 +729,6 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 
 	const uint64_t writerPending = writerQueued + writerInFlight;
 	storageWorkerQueueProgress->setValue(StorageUsagePercent(queueBytes, queueLimit));
-	storageMuxerPendingProgress->setValue(StorageUsagePercent(muxerBytes, muxerLimit));
 	storageRetainedProgress->setValue(StorageUsagePercent(retainedBytes, retainedLimit));
 	storageWriterPendingProgress->setValue(StorageUsagePercent(writerPending, writerCapacity));
 	storageWorkerQueueText->setText(
@@ -755,12 +742,10 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		QTStr("Basic.Stats.Storage.InFlightValue")
 			.arg(FormatStorageBytes(inFlightBytes))
 			.arg((qulonglong)inFlightPackets));
-	storageMuxerPendingText->setText(
-		QTStr("Basic.Stats.Storage.MuxerValue")
-			.arg(FormatStorageBytes(muxerBytes), FormatStorageBytes(muxerLimit))
-			.arg((qulonglong)muxerPackets)
-			.arg(FormatStorageBytes(muxerPeakBytes))
-			.arg((qulonglong)muxerPeakPackets));
+	storageFragmentPolicyText->setText(
+		QTStr("Basic.Stats.Storage.FragmentPolicyValue")
+			.arg(FormatStorageBytes(movFragmentMaxBytes))
+			.arg((qulonglong)(movFragmentDurationUs / 1000000ULL)));
 	storageRetainedText->setText(
 		QTStr("Basic.Stats.Storage.RetainedValue")
 			.arg(FormatStorageBytes(retainedBytes), FormatStorageBytes(retainedLimit))
@@ -847,9 +832,6 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	if (writerError) {
 		status = QTStr("Basic.Stats.Storage.Status.WriterError");
 		statusClass = "text-danger";
-	} else if (fragmentLimitReached) {
-		status = QTStr("Basic.Stats.Storage.Status.FragmentLimit");
-		statusClass = "text-danger";
 	} else if (retainedLimitReached) {
 		status = QTStr("Basic.Stats.Storage.Status.RetainedLimit");
 		statusClass = "text-danger";
@@ -863,7 +845,6 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		status = QTStr("Basic.Stats.Storage.Status.WriterBackpressure");
 		statusClass = "text-warning";
 	} else if ((queueLimit && queueBytes >= queueLimit / 2) ||
-		   (muxerLimit && muxerBytes >= muxerLimit * 3 / 4) ||
 		   (retainedLimit && retainedBytes >= retainedLimit * 3 / 4) ||
 		   (writerCapacity && writerPending >= writerCapacity * 3 / 4)) {
 		status = QTStr("Basic.Stats.Storage.Status.QueuePressure");
