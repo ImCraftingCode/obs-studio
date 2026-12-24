@@ -264,6 +264,12 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageAudioPipeline->setWordWrap(true);
 	addStorageLabel("Basic.Stats.Storage.AudioPipeline", storageAudioPipeline);
 
+	videoEncoderGroup = new QGroupBox(QTStr("Basic.Stats.NVENC.Title"), this);
+	videoEncoderLayout = new QVBoxLayout(videoEncoderGroup);
+	videoEncoderStatus = new QLabel(QTStr("Basic.Stats.NVENC.Empty"), videoEncoderGroup);
+	videoEncoderStatus->setWordWrap(true);
+	videoEncoderLayout->addWidget(videoEncoderStatus);
+
 	audioGroup = new QGroupBox(QTStr("Basic.Stats.Audio.Title"), this);
 	audioLayout = new QVBoxLayout(audioGroup);
 	audioStatus = new QLabel(QTStr("Basic.Stats.Audio.Empty"), audioGroup);
@@ -280,6 +286,7 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 
 	QVBoxLayout *outputContainerLayout = new QVBoxLayout();
 	outputContainerLayout->addWidget(storageGroup);
+	outputContainerLayout->addWidget(videoEncoderGroup);
 	outputContainerLayout->addWidget(audioGroup);
 	outputContainerLayout->addLayout(outputLayout);
 	outputContainerLayout->addStretch();
@@ -418,6 +425,7 @@ void OBSBasicStats::Update()
 	OBSOutputAutoRelease recOutput = obs_frontend_get_recording_output();
 
 	UpdateStorageStats(recOutput);
+	UpdateNVENCStats(strOutput, recOutput);
 	UpdateAudioStats(strOutput, recOutput);
 
 	if (!strOutput && !recOutput) {
@@ -911,6 +919,164 @@ void OBSBasicStats::ResetAudioStats(obs_output_t *stream, obs_output_t *record)
 		row.lastBytes = 0;
 		row.lastSampleNs = 0;
 	}
+}
+
+void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
+{
+	struct VideoEncoderEntry {
+		obs_encoder_t *encoder;
+		QString outputNames;
+	};
+	QList<VideoEncoderEntry> entries;
+	auto collect = [&entries](obs_output_t *output, const QString &outputName) {
+		if (!output || !obs_output_active(output))
+			return;
+		for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+			obs_encoder_t *encoder = obs_output_get_video_encoder2(output, i);
+			if (!encoder)
+				continue;
+
+			int found = -1;
+			for (int j = 0; j < entries.size(); j++) {
+				if (entries[j].encoder == encoder) {
+					found = j;
+					break;
+				}
+			}
+			if (found < 0)
+				entries.push_back({encoder, outputName});
+			else if (!entries[found].outputNames.contains(outputName))
+				entries[found].outputNames += QStringLiteral(" + ") + outputName;
+		}
+	};
+	collect(stream, QTStr("Basic.Stats.Output.Stream"));
+	collect(record, QTStr("Basic.Stats.Output.Recording"));
+
+	int supportedCount = 0;
+	for (const VideoEncoderEntry &entry : entries) {
+		struct obs_encoder_video_pipeline_stats stats = {};
+		if (!obs_encoder_get_video_pipeline_stats(entry.encoder, &stats))
+			continue;
+
+		if (supportedCount >= nvencStatsRows.size()) {
+			NVENCStatsRow row;
+			row.container = new QWidget(videoEncoderGroup);
+			auto *layout = new QVBoxLayout(row.container.data());
+			layout->setContentsMargins(0, 4, 0, 4);
+			row.label = new QLabel(row.container.data());
+			row.label->setWordWrap(true);
+			row.label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+			row.inputProgress = new QProgressBar(row.container.data());
+			row.deferredProgress = new QProgressBar(row.container.data());
+			row.submissionProgress = new QProgressBar(row.container.data());
+			row.inFlightProgress = new QProgressBar(row.container.data());
+
+			row.inputProgress->setRange(0, 100);
+			row.inputProgress->setTextVisible(true);
+			row.inputProgress->setFormat(QTStr("Basic.Stats.NVENC.InputPool"));
+			row.deferredProgress->setRange(0, 100);
+			row.deferredProgress->setTextVisible(true);
+			row.deferredProgress->setFormat(QTStr("Basic.Stats.NVENC.DeferredPool"));
+			row.submissionProgress->setRange(0, 100);
+			row.submissionProgress->setTextVisible(true);
+			row.submissionProgress->setFormat(QTStr("Basic.Stats.NVENC.SubmissionQueue"));
+			row.inFlightProgress->setRange(0, 100);
+			row.inFlightProgress->setTextVisible(true);
+			row.inFlightProgress->setFormat(QTStr("Basic.Stats.NVENC.InFlight"));
+
+			layout->addWidget(row.label.data());
+			layout->addWidget(row.inputProgress.data());
+			layout->addWidget(row.deferredProgress.data());
+			layout->addWidget(row.submissionProgress.data());
+			layout->addWidget(row.inFlightProgress.data());
+			videoEncoderLayout->addWidget(row.container.data());
+			nvencStatsRows.push_back(row);
+		}
+
+		NVENCStatsRow &row = nvencStatsRows[supportedCount++];
+		const QString heading = QTStr("Basic.Stats.NVENC.Encoder")
+			.arg(entry.outputNames)
+			.arg(QString::fromUtf8(obs_encoder_get_name(entry.encoder)))
+			.arg(QString::fromUtf8(obs_encoder_get_codec(entry.encoder)));
+		const QString mode = QTStr("Basic.Stats.NVENC.Mode")
+			.arg(stats.worker_active ? QTStr("Basic.Stats.NVENC.WorkerActive")
+						 : QTStr("Basic.Stats.NVENC.WorkerStopped"))
+			.arg(stats.async_completion_enabled ? QTStr("Basic.Stats.NVENC.AsyncCompletion")
+							    : QTStr("Basic.Stats.NVENC.WorkerCompletion"))
+			.arg(stats.iterative ? QTStr("Basic.Stats.NVENC.IterativeMode")
+					     : QTStr("Basic.Stats.NVENC.NormalMode"));
+
+		const QString queues = QTStr("Basic.Stats.NVENC.Buffers")
+			.arg((qulonglong)stats.input_slots_used).arg((qulonglong)stats.input_slots_capacity)
+			.arg(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity))
+			.arg((qulonglong)stats.deferred_slots_used).arg((qulonglong)stats.deferred_slots_capacity)
+			.arg(StorageUsagePercent(stats.deferred_slots_used, stats.deferred_slots_capacity))
+			.arg((qulonglong)stats.submission_queue_used).arg((qulonglong)stats.submission_queue_capacity)
+			.arg(StorageUsagePercent(stats.submission_queue_used, stats.submission_queue_capacity))
+			.arg((qulonglong)stats.nvenc_in_flight).arg((qulonglong)stats.nvenc_capacity)
+			.arg(StorageUsagePercent(stats.nvenc_in_flight, stats.nvenc_capacity))
+			.arg((qulonglong)stats.completion_pending)
+			.arg(stats.completion_processing ? QTStr("Basic.Stats.NVENC.Processing")
+							 : QTStr("Basic.Stats.NVENC.Idle"));
+		const QString flow = QTStr("Basic.Stats.NVENC.Flow")
+			.arg((qulonglong)stats.requests_queued).arg((qulonglong)stats.submissions_accepted)
+			.arg((qulonglong)stats.packets_produced).arg(FormatStorageBytes(stats.bytes_produced))
+			.arg((qulonglong)stats.callback_failures).arg((qulonglong)stats.submission_errors)
+			.arg((qulonglong)stats.completion_timeouts);
+		const QString timing = QTStr("Basic.Stats.NVENC.Timing")
+			.arg((qulonglong)stats.queue_dispatch_avg_us).arg((qulonglong)stats.queue_dispatch_max_us)
+			.arg((qulonglong)stats.encode_call_avg_us).arg((qulonglong)stats.encode_call_max_us)
+			.arg((qulonglong)stats.submit_completion_avg_us).arg((qulonglong)stats.submit_completion_max_us)
+			.arg((qulonglong)stats.bitstream_lock_avg_us).arg((qulonglong)stats.bitstream_lock_max_us);
+
+		const char *bottleneckKey = "Basic.Stats.NVENC.Bottleneck.None";
+		switch (stats.bottleneck) {
+		case OBS_ENCODER_VIDEO_PIPELINE_WORKER_FAILED:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.WorkerFailed";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_INPUT_RETENTION_FULL:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.RetentionFull";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_NVENC_RING_FULL:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.RingFull";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_SUBMISSION_QUEUE_BACKED_UP:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.SubmissionBackedUp";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_INPUT_SURFACES_OCCUPIED:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.SurfacesOccupied";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.CompletionBackedUp";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE:
+		default:
+			break;
+		}
+		const QString pressure = QTStr("Basic.Stats.NVENC.Bottleneck").arg(QTStr(bottleneckKey));
+		row.label->setText(heading + QLatin1Char('\n') + mode + QLatin1Char('\n') +
+				   queues + QLatin1Char('\n') + flow + QLatin1Char('\n') +
+				   timing + QLatin1Char('\n') + pressure);
+
+		row.inputProgress->setValue(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity));
+		row.deferredProgress->setValue(
+			StorageUsagePercent(stats.deferred_slots_used, stats.deferred_slots_capacity));
+		row.submissionProgress->setValue(
+			StorageUsagePercent(stats.submission_queue_used, stats.submission_queue_capacity));
+		row.inFlightProgress->setValue(StorageUsagePercent(stats.nvenc_in_flight, stats.nvenc_capacity));
+		const char *style = stats.output_failed ? "text-danger"
+						    : (stats.bottleneck != OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE
+							       ? "text-warning" : "");
+		setClasses(row.label, style);
+		row.container->show();
+	}
+	for (int i = supportedCount; i < nvencStatsRows.size(); i++) {
+		nvencStatsRows[i].label->clear();
+		nvencStatsRows[i].container->hide();
+	}
+	videoEncoderStatus->setText(supportedCount
+		? QTStr("Basic.Stats.NVENC.Monitoring").arg(supportedCount)
+		: QTStr("Basic.Stats.NVENC.Empty"));
 }
 
 void OBSBasicStats::UpdateAudioStats(obs_output_t *stream, obs_output_t *record)

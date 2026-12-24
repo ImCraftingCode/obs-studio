@@ -40,6 +40,9 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageWriterLatency = nullptr;
 	QLabel *storageProducerWait = nullptr;
 	QLabel *storageAudioPipeline = nullptr;
+	QGroupBox *videoEncoderGroup = nullptr;
+	QLabel *videoEncoderStatus = nullptr;
+	QVBoxLayout *videoEncoderLayout = nullptr;
 	QGroupBox *audioGroup = nullptr;
 	QLabel *audioStatus = nullptr;
 	QVBoxLayout *audioLayout = nullptr;
@@ -88,10 +91,21 @@ class OBSBasicStats : public QFrame {
 	};
 	QList<AudioStatsRow> audioStatsRows;
 
+	struct NVENCStatsRow {
+		QPointer<QWidget> container;
+		QPointer<QLabel> label;
+		QPointer<QProgressBar> inputProgress;
+		QPointer<QProgressBar> deferredProgress;
+		QPointer<QProgressBar> submissionProgress;
+		QPointer<QProgressBar> inFlightProgress;
+	};
+	QList<NVENCStatsRow> nvencStatsRows;
+
 	void AddOutputLabels(QString name);
 	void Update();
 	void UpdateStorageStats(obs_output_t *output);
 	void UpdateAudioStats(obs_output_t *stream, obs_output_t *record);
+	void UpdateNVENCStats(obs_output_t *stream, obs_output_t *record);
 	void ResetAudioStats(obs_output_t *stream, obs_output_t *record);
 
 	bool storageSampleValid = false;
