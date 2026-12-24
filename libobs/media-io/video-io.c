@@ -624,6 +624,40 @@ const struct video_output_info *video_output_get_info(const video_t *video)
 	return video ? &video->info : NULL;
 }
 
+bool video_output_get_cache_stats(const video_t *video, struct video_output_cache_stats *stats)
+{
+	if (!video || !stats)
+		return false;
+
+	struct video_output *root = get_root((video_t *)video);
+	memset(stats, 0, sizeof(*stats));
+
+	/* Cache occupancy and accepted sequence are protected by data_mutex. */
+	if (pthread_mutex_trylock(&root->data_mutex) != 0)
+		return false;
+	stats->active = os_atomic_load_bool(&root->raw_active);
+	stats->overflow_pending = root->overflow_pending;
+	stats->capacity = (uint32_t)root->info.cache_size;
+	stats->available = (uint32_t)root->available_frames;
+	stats->in_use = stats->capacity >= stats->available
+				? stats->capacity - stats->available
+				: 0;
+	stats->overflowed_frames = root->overflowed_frames;
+	stats->accepted_sequence = root->next_sequence;
+	pthread_mutex_unlock(&root->data_mutex);
+
+	/* The consumer boundary is independently protected by input_mutex.
+	 * Do not hold both locks together: this is a best-effort telemetry API. */
+	if (pthread_mutex_trylock(&root->input_mutex) != 0)
+		return false;
+	stats->processed_sequence = root->processed_sequence;
+	pthread_mutex_unlock(&root->input_mutex);
+	stats->sequence_backlog = stats->accepted_sequence >= stats->processed_sequence
+					  ? stats->accepted_sequence - stats->processed_sequence
+					  : 0;
+	return true;
+}
+
 bool video_output_lock_frame(video_t *video, struct video_frame *frame, int count, uint64_t timestamp)
 {
 	struct cached_frame_info *cfi;

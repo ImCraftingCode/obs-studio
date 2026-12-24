@@ -41,6 +41,8 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageProducerWait = nullptr;
 	QLabel *storageAudioPipeline = nullptr;
 	QLabel *storageVideoPipeline = nullptr;
+	QLabel *storageRawVideoCache = nullptr;
+	QProgressBar *storageRawVideoCacheProgress = nullptr;
 	QGroupBox *videoEncoderGroup = nullptr;
 	QLabel *videoEncoderStatus = nullptr;
 	QVBoxLayout *videoEncoderLayout = nullptr;
@@ -106,6 +108,7 @@ class OBSBasicStats : public QFrame {
 	void AddOutputLabels(QString name);
 	void Update();
 	void UpdateStorageStats(obs_output_t *output);
+	void UpdateRawVideoCache();
 	void UpdateAudioStats(obs_output_t *stream, obs_output_t *record);
 	void UpdateNVENCStats(obs_output_t *stream, obs_output_t *record);
 	void ResetAudioStats(obs_output_t *stream, obs_output_t *record);

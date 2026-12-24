@@ -318,6 +318,16 @@ EXPORT bool video_output_disconnect3(video_t *video,
 
 EXPORT bool video_output_active(const video_t *video);
 
+/* Non-blocking snapshot of the bounded raw-video frame cache. */
+struct video_output_cache_stats {
+	bool active;
+	bool overflow_pending;
+	uint32_t capacity, in_use, available;
+	uint64_t overflowed_frames;
+	uint64_t accepted_sequence, processed_sequence, sequence_backlog;
+};
+EXPORT bool video_output_get_cache_stats(const video_t *video, struct video_output_cache_stats *stats);
+
 EXPORT const struct video_output_info *video_output_get_info(const video_t *video);
 EXPORT bool video_output_lock_frame(video_t *video, struct video_frame *frame, int count, uint64_t timestamp);
 EXPORT void video_output_unlock_frame(video_t *video);

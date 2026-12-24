@@ -5,6 +5,7 @@
 #include <callback/calldata.h>
 #include <callback/proc.h>
 #include <util/buffered-file-serializer.h>
+#include <media-io/video-io.h>
 
 #include <qt-wrappers.hpp>
 
@@ -266,6 +267,14 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageVideoPipeline = new QLabel(storageGroup);
 	storageVideoPipeline->setWordWrap(true);
 	addStorageLabel("Basic.Stats.Storage.VideoPipeline", storageVideoPipeline);
+	storageRawVideoCache = new QLabel(storageGroup);
+	storageRawVideoCache->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.RawVideoCache", storageRawVideoCache);
+	storageRawVideoCacheProgress = new QProgressBar(storageGroup);
+	storageRawVideoCacheProgress->setRange(0, 100);
+	storageRawVideoCacheProgress->setTextVisible(true);
+	storageRawVideoCacheProgress->setFormat(QTStr("Basic.Stats.Storage.RawVideoCacheFill"));
+	storageGroup->layout()->addWidget(storageRawVideoCacheProgress);
 
 	videoEncoderGroup = new QGroupBox(QTStr("Basic.Stats.NVENC.Title"), this);
 	videoEncoderLayout = new QVBoxLayout(videoEncoderGroup);
@@ -428,6 +437,7 @@ void OBSBasicStats::Update()
 	OBSOutputAutoRelease recOutput = obs_frontend_get_recording_output();
 
 	UpdateStorageStats(recOutput);
+	UpdateRawVideoCache();
 	UpdateNVENCStats(strOutput, recOutput);
 	UpdateAudioStats(strOutput, recOutput);
 
@@ -949,6 +959,43 @@ void OBSBasicStats::ResetAudioStats(obs_output_t *stream, obs_output_t *record)
 		row.lastBytes = 0;
 		row.lastSampleNs = 0;
 	}
+}
+
+void OBSBasicStats::UpdateRawVideoCache()
+{
+	video_t *video = obs_get_video();
+	if (!video) {
+		storageRawVideoCache->setText(QTStr("Basic.Stats.Storage.RawVideoCacheInactive"));
+		storageRawVideoCacheProgress->setValue(0);
+		return;
+	}
+
+	struct video_output_cache_stats stats = {};
+	/* The cache snapshot uses try-locks; retain the previous display on
+	 * contention rather than making the Qt Stats timer wait on video I/O. */
+	if (!video_output_get_cache_stats(video, &stats))
+		return;
+
+	const QString sequence = QTStr("Basic.Stats.Storage.RawVideoCacheSequence")
+		.arg((qulonglong)stats.accepted_sequence)
+		.arg((qulonglong)stats.processed_sequence)
+		.arg((qulonglong)stats.sequence_backlog);
+	const QString pressure = stats.overflow_pending
+		? QTStr("Basic.Stats.Storage.RawVideoCacheOverflow")
+		: QTStr("Basic.Stats.Storage.RawVideoCacheNormal");
+	storageRawVideoCache->setText(
+		QTStr("Basic.Stats.Storage.RawVideoCacheValue")
+			.arg(stats.active ? QTStr("Basic.Stats.Storage.RawVideoCacheActive")
+					 : QTStr("Basic.Stats.Storage.RawVideoCacheInactive"))
+			.arg((qulonglong)stats.in_use).arg((qulonglong)stats.capacity)
+			.arg((qulonglong)stats.available)
+			.arg((qulonglong)stats.overflowed_frames)
+			.arg(sequence, pressure));
+	storageRawVideoCacheProgress->setValue(
+		stats.capacity ? (int)((uint64_t)stats.in_use * 100 / stats.capacity) : 0);
+	storageRawVideoCacheProgress->setFormat(
+		QTStr("Basic.Stats.Storage.RawVideoCacheFill").arg(
+			StorageUsagePercent(stats.in_use, stats.capacity)));
 }
 
 void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
