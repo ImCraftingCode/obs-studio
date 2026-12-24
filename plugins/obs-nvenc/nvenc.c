@@ -6055,7 +6055,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = pic;
 	params.inputTimeStamp = (uint64_t)pts;
-	params.inputDuration = enc->iterative_enabled ? frame_duration : 0;
+	/* NVENC carries input duration with its input timestamp. Keep both in the
+	 * same OBS source-tick units for normal and iterative encoding. */
+	params.inputDuration = frame_duration;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
