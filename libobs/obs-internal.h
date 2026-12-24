@@ -415,6 +415,8 @@ struct obs_core_video_mix {
 	struct deque gpu_encoder_avail_queue;
 	struct deque gpu_encoder_retired_queue;
 	struct deque gpu_encoder_lane_avail_queue;
+	/* Retired preallocated D3D11 lane surfaces are destroyed at mix teardown. */
+	struct deque gpu_encoder_lane_retired_queue;
 	DARRAY(obs_encoder_t *) gpu_encoders;
 	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_lanes;
 	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_retired_lanes;
