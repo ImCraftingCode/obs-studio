@@ -1136,7 +1136,6 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 	 * return before the stop path drains and destroys the encoder context.
 	 */
 	if (encoder_stop_called_from_gpu_lane(encoder)) {
-		bool last = false;
 		bool found = false;
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 		idx = get_callback_idx(encoder, new_packet, param);
