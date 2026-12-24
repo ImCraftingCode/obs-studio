@@ -3685,8 +3685,6 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	}
 
-	if (lane_encoder_ref)
-		obs_encoder_release(lane_encoder_ref);
 	if (destroyed_lane_encoder_ref)
 		obs_encoder_release(destroyed_lane_encoder_ref);
 }
