@@ -606,6 +606,8 @@ static inline void set_video_matrix(struct obs_core_video_mix *video, struct vid
 }
 
 extern bool init_gpu_encoding(struct obs_core_video_mix *video);
+extern bool stop_gpu_encoding_thread(struct obs_core_video_mix *video);
+extern void free_gpu_encoding(struct obs_core_video_mix *video);
 
 static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_mix *video)
 {
@@ -855,6 +857,31 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 
 void obs_free_video_mix(struct obs_core_video_mix *video)
 {
+	/*
+	 * Do not close the video producer or release render resources while any
+	 * encoder lane can still reference this mix. At process shutdown, retaining
+	 * the complete mix is safer than freeing objects still owned by a worker.
+	 */
+	if (video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num ||
+	    video->gpu_encoder_cleanup_failed) {
+		blog(LOG_ERROR, "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
+		return;
+	}
+
+	/* A D3D11 dispatcher is prepared at mix initialization. It must be stopped
+	 * while video_output is still valid, then its source pool can be released. */
+	if (video->gpu_encode_thread_initialized) {
+		if (!stop_gpu_encoding_thread(video)) {
+			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+			return;
+		}
+		obs_enter_graphics();
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		free_gpu_encoding(video);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		obs_leave_graphics();
+	}
+
 	if (video->video) {
 		video_output_close(video->video);
 		video->video = NULL;
@@ -868,30 +895,6 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		memset(video->textures_copied, 0, sizeof(video->textures_copied));
 		video->texture_converted = false;
 
-	}
-
-	/*
-	 * A dispatcher is now preinitialized for the Windows D3D11 mix even when
-	 * no output has started. Stop that idle worker before destroying its
-	 * source surfaces. Active or failed lanes keep the mix alive as before.
-	 */
-	if (video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num ||
-	    video->gpu_encoder_cleanup_failed) {
-		blog(LOG_ERROR,
-		     "Retaining a video mix because GPU encoder lanes or externally registered textures remain active.");
-		return;
-	}
-
-	if (video->gpu_encode_thread_initialized) {
-		if (!stop_gpu_encoding_thread(video)) {
-			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
-			return;
-		}
-		obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		free_gpu_encoding(video);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		obs_leave_graphics();
 	}
 
 	if (video->gpu_encoder_cond_initialized) {
