@@ -222,6 +222,23 @@ static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_fr
 		destroy_gpu_frame(frame);
 		return false;
 	}
+
+	/*
+	 * The D3D11 GS texture constructor acquires key zero during creation and
+	 * records that ownership in the GS wrapper. The native dispatcher and
+	 * encoder workers use the separately opened DXGI keyed mutex, so they
+	 * cannot acquire the same resource until that initial GS ownership is
+	 * explicitly released. Normalize every source and lane surface to the
+	 * same free-at-lock_key state before publishing it to either scheduler.
+	 */
+	const int sync_result = gs_texture_release_sync(frame->tex, frame->lock_key);
+	if (sync_result != 0) {
+		blog(LOG_ERROR, "Failed to release the initial shared GPU texture ownership (error %d).",
+		     sync_result);
+		destroy_gpu_frame(frame);
+		return false;
+	}
+	frame->released = true;
 #else
 	frame->handle = (uint32_t)-1;
 #endif
