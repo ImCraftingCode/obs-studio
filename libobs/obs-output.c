@@ -1700,6 +1700,8 @@ static inline void send_packet_callbacks(struct obs_output *output, struct encod
 	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
 }
 
+static inline void send_interleaved(struct obs_output *output);
+
 static void flush_interleaved_packets(struct obs_output *output)
 {
 	/*
