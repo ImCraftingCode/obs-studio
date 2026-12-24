@@ -605,6 +605,8 @@ static inline void set_video_matrix(struct obs_core_video_mix *video, struct vid
 	memcpy(video->color_matrix, &mat, sizeof(float) * 16);
 }
 
+extern bool init_gpu_encoding(struct obs_core_video_mix *video);
+
 static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_mix *video)
 {
 	struct video_output_info vi;
@@ -677,6 +679,18 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 		gs_leave_context();
 		return OBS_VIDEO_FAIL;
 	}
+
+#ifdef _WIN32
+	/*
+	 * Create the small shared source pool and isolated dispatcher while the
+	 * video mix is being initialized, not when the user starts recording.
+	 * Per-encoder NVENC lane textures are native D3D11 allocations and do not
+	 * require the OBS graphics mutex on the output-start path.
+	 */
+	video->gpu_encoder_init_attempted = true;
+	if (!init_gpu_encoding(video))
+		blog(LOG_WARNING, "GPU encoder dispatcher preinitialization failed; D3D11 texture encoders will be unavailable for this video mix.");
+#endif
 
 	gs_leave_context();
 
@@ -856,15 +870,28 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 
 	}
 
-	/* A failed external registration release means producer textures may
-	 * still be referenced by a driver context. Close the video producer and
-	 * release its render resources, but retain the GPU pool and its owning
-	 * synchronization state rather than destroying backing GL objects. */
-	if (video->gpu_encoder_cleanup_failed || video->gpu_encode_thread_initialized ||
-	    video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num) {
+	/*
+	 * A dispatcher is now preinitialized for the Windows D3D11 mix even when
+	 * no output has started. Stop that idle worker before destroying its
+	 * source surfaces. Active or failed lanes keep the mix alive as before.
+	 */
+	if (video->gpu_encoder_lanes.num || video->gpu_encoder_retired_lanes.num ||
+	    video->gpu_encoder_cleanup_failed) {
 		blog(LOG_ERROR,
-		     "Retaining a video mix because GPU encoder workers or externally registered lane textures remain active.");
+		     "Retaining a video mix because GPU encoder lanes or externally registered textures remain active.");
 		return;
+	}
+
+	if (video->gpu_encode_thread_initialized) {
+		if (!stop_gpu_encoding_thread(video)) {
+			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+			return;
+		}
+		obs_enter_graphics();
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		free_gpu_encoding(video);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		obs_leave_graphics();
 	}
 
 	if (video->gpu_encoder_cond_initialized) {
