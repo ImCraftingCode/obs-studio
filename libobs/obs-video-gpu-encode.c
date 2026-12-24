@@ -545,18 +545,19 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 
 	if (pthread_create(&lane->thread, NULL, gpu_encoder_lane_thread, lane) != 0) {
 		blog(LOG_ERROR, "Failed to start the isolated GPU worker for encoder '%s'.", encoder->context.name);
+#ifdef _WIN32
+		goto fail;
+#else
 		goto fail_budget;
+#endif
 	}
 	pthread_mutex_lock(&lane->mutex);
 	lane->thread_started = true;
 	pthread_mutex_unlock(&lane->mutex);
 	return lane;
 
+#ifndef _WIN32
 fail_budget:
-#ifdef _WIN32
-	if (lane->preallocated_pool)
-		goto fail;
-#endif
 	while (lane->available.size >= sizeof(struct obs_tex_frame)) {
 		struct obs_tex_frame frame = {0};
 		deque_pop_front(&lane->available, &frame, sizeof(frame));
@@ -568,6 +569,7 @@ fail_budget:
 	else
 		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+#endif
 fail:
 #ifdef _WIN32
 	if (lane->preallocated_pool)
