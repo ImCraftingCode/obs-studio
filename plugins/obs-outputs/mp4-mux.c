@@ -13,6 +13,7 @@
 ******************************************************************************/
 
 #include "mp4-mux.h"
+#include "mp4-mux-policy.h"
 #include "mp4-record-budget.h"
 
 #include <obs-avc.h>
@@ -347,7 +348,7 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 	 */
 	switch (info->speakers) {
 	case SPEAKERS_2POINT1:
-		parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_SURROUND;
+		parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_2POINT1;
 		break;
 	case SPEAKERS_4POINT1:
 		parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_4POINT1;
@@ -662,7 +663,7 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 	 * The dependency bundle must be advanced to a release with the upstream
 	 * no-sample hybrid trailer fix before this guard can be removed.
 	 */
-	if (!(mux->flags & MP4_SKIP_FINALISATION) && mux->packets_written)
+	if (mp4_mux_should_write_trailer((mux->flags & MP4_SKIP_FINALISATION) != 0, mux->packets_written))
 		result = av_write_trailer(mux->format);
 	if (result < 0)
 		mp4_mux_log_av_error("av_write_trailer", result);
