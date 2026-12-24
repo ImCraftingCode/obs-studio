@@ -2392,6 +2392,16 @@ EXPORT bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs
 EXPORT bool obs_encoder_try_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
 EXPORT bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 						 struct obs_encoder_video_pipeline_stats *stats);
+
+/**
+ * Completes or retires an asynchronous GPU input texture lease issued through
+ * encoder_texture. A reusable lease returns the texture to the encoder lane at
+ * next_key. A non-reusable lease retires the texture and fails that lane.
+ *
+ * Call only after the encoder has stopped using the underlying GPU resource.
+ */
+EXPORT bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, uint64_t next_key,
+					    bool reusable);
 EXPORT bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,
 							   obs_encoder_video_pipeline_stats_cb callback,
 							   void *data);

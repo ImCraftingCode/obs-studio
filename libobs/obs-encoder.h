@@ -268,6 +268,13 @@ struct encoder_texture {
 	uint32_t handle;
 	/** Textures, length determined by format */
 	struct gs_texture *tex[4];
+	/**
+	 * Core-issued token for asynchronous GPU input ownership. An encoder that
+	 * opts into async_texture_release returns this token with
+	 * obs_encoder_release_gpu_texture() only after the device no longer reads
+	 * the input texture.
+	 */
+	uint64_t lease_id;
 };
 
 /**
@@ -480,6 +487,14 @@ struct obs_encoder_info {
 	 * on the output-start thread. Appended for encoder-info ABI compatibility.
 	 */
 	bool texture_handle_only;
+
+	/**
+	 * The encoder may retain a shared GPU input texture after encode_texture3
+	 * returns. It must complete or retire every accepted lease through
+	 * obs_encoder_release_gpu_texture() before the backend is destroyed.
+	 * Appended to preserve older encoder-info layouts.
+	 */
+	bool async_texture_release;
 
 };
 

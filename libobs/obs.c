@@ -3876,6 +3876,95 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		obs_encoder_release(destroyed_lane_encoder_ref);
 }
 
+bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, uint64_t next_key,
+					    bool reusable)
+{
+	if (!encoder || !lease_id || !encoder->info.async_texture_release || !encoder->media)
+		return false;
+
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+	if (!video || !video->gpu_encoder_lifecycle_mutex_initialized)
+		return false;
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (!lane || lane->video != video) {
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return false;
+	}
+
+	pthread_mutex_lock(&lane->mutex);
+	struct obs_tex_frame *lease = NULL;
+	for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame *candidate = deque_data(&lane->inflight, offset);
+		if (candidate && candidate->sequence == lease_id) {
+			lease = candidate;
+			break;
+		}
+	}
+
+	if (!lease || lease->lease_released) {
+		pthread_mutex_unlock(&lane->mutex);
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return false;
+	}
+
+	lease->lease_released = true;
+	lease->lease_reusable = reusable;
+	lease->lease_next_key = next_key;
+	if (!lease->lease_callback_pending) {
+		struct obs_tex_frame frame = {0};
+		bool removed = false;
+		for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+			struct obs_tex_frame *candidate = deque_data(&lane->inflight, offset);
+			if (candidate && candidate->sequence == lease_id) {
+				/* Inline removal keeps the lane's inflight list protected by its mutex. */
+				if (offset + sizeof(frame) < lane->inflight.size) {
+					for (size_t move = offset; move + sizeof(frame) < lane->inflight.size;
+					     move += sizeof(frame)) {
+						memcpy(deque_data(&lane->inflight, move),
+						       deque_data(&lane->inflight, move + sizeof(frame)), sizeof(frame));
+					}
+				}
+				memcpy(&frame, deque_data(&lane->inflight, lane->inflight.size - sizeof(frame)),
+				       sizeof(frame));
+				lane->inflight.size -= sizeof(frame);
+				if (!lane->inflight.size) {
+					lane->inflight.start_pos = 0;
+					lane->inflight.end_pos = 0;
+				} else if (lane->inflight.end_pos < sizeof(frame)) {
+					lane->inflight.end_pos = lane->inflight.capacity -
+								(sizeof(frame) - lane->inflight.end_pos);
+				} else {
+					lane->inflight.end_pos -= sizeof(frame);
+				}
+				removed = true;
+				break;
+			}
+		}
+		if (!removed) {
+			pthread_mutex_unlock(&lane->mutex);
+			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+			return false;
+		}
+		if (reusable) {
+			frame.lock_key = next_key;
+			frame.released = true;
+			deque_push_back(&lane->available, &frame, sizeof(frame));
+		} else {
+			deque_push_back(&lane->retired, &frame, sizeof(frame));
+			lane->overflowed = true;
+			lane->stop_pending = true;
+			if (!lane->failure_reason)
+				lane->failure_reason = "An asynchronous GPU input texture could not be safely reused.";
+		}
+	}
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	return true;
+}
+
 bool obs_video_active(void)
 {
 	bool result = false;

@@ -330,6 +330,11 @@ struct obs_tex_frame {
 	int count;
 	bool released;
 	bool sync_error_logged;
+	/* Used only by encoders opting into completion-backed GPU texture leases. */
+	bool lease_callback_pending;
+	bool lease_released;
+	bool lease_reusable;
+	uint64_t lease_next_key;
 #ifdef _WIN32
 	/* Opened on the isolated GPU fan-out device, never used by the render thread. */
 	void *dispatch_texture;
@@ -349,6 +354,7 @@ struct obs_gpu_encoder_lane {
 	struct deque queue;
 	struct deque available;
 	struct deque retired;
+	struct deque inflight;
 	pthread_t thread;
 	bool mutex_initialized;
 	bool cond_initialized;

@@ -245,6 +245,57 @@ static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_fr
 	return true;
 }
 
+static struct obs_tex_frame *lane_find_inflight(struct obs_gpu_encoder_lane *lane, uint64_t sequence)
+{
+	for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame *frame = deque_data(&lane->inflight, offset);
+		if (frame && frame->sequence == sequence)
+			return frame;
+	}
+	return NULL;
+}
+
+/* Remove one element from a byte deque while preserving its wrapped order. */
+static bool lane_remove_inflight(struct obs_gpu_encoder_lane *lane, uint64_t sequence,
+				 struct obs_tex_frame *removed)
+{
+	for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame *current = deque_data(&lane->inflight, offset);
+		if (!current || current->sequence != sequence)
+			continue;
+		if (removed)
+			memcpy(removed, current, sizeof(*removed));
+		for (size_t move = offset; move + sizeof(*current) < lane->inflight.size;
+		     move += sizeof(*current)) {
+			void *dst = deque_data(&lane->inflight, move);
+			void *src = deque_data(&lane->inflight, move + sizeof(*current));
+			memcpy(dst, src, sizeof(*current));
+		}
+		lane->inflight.size -= sizeof(*current);
+		if (!lane->inflight.size) {
+			lane->inflight.start_pos = 0;
+			lane->inflight.end_pos = 0;
+		} else if (lane->inflight.end_pos < sizeof(*current)) {
+			lane->inflight.end_pos = lane->inflight.capacity - (sizeof(*current) - lane->inflight.end_pos);
+		} else {
+			lane->inflight.end_pos -= sizeof(*current);
+		}
+		return true;
+	}
+	return false;
+}
+
+static void lane_retire_inflight_frames(struct obs_gpu_encoder_lane *lane)
+{
+	struct obs_tex_frame frame;
+	while (lane->inflight.size >= sizeof(frame)) {
+		deque_pop_front(&lane->inflight, &frame, sizeof(frame));
+		frame.lease_callback_pending = false;
+		frame.lease_released = false;
+		deque_push_back(&lane->retired, &frame, sizeof(frame));
+	}
+}
+
 static void lane_return_queued_frames(struct obs_gpu_encoder_lane *lane)
 {
 	struct obs_tex_frame frame;
@@ -335,6 +386,7 @@ static void *gpu_encoder_lane_thread(void *data)
 
 		if (lane->failed) {
 			lane_return_queued_frames(lane);
+			lane_retire_inflight_frames(lane);
 			stop = true;
 		} else if (lane->queue.size >= sizeof(frame)) {
 			deque_pop_front(&lane->queue, &frame, sizeof(frame));
@@ -379,8 +431,27 @@ static void *gpu_encoder_lane_thread(void *data)
 			bool success = false;
 			bool texture_returned = false;
 			bool frame_submitted = false;
+			const bool async_texture_release = encoder->info.async_texture_release;
+			bool async_lease_pending = false;
+			bool async_lease_handled = false;
 			uint64_t next_key = frame.lock_key + 1;
 			const uint64_t encode_start_ns = os_gettime_ns();
+
+			/*
+			 * Publish the lease before entering the plugin callback. A fast
+			 * submission/completion worker can finish an input before this
+			 * callback returns; the lease record must already exist so that
+			 * completion cannot race ahead of ownership bookkeeping.
+			 */
+			if (async_texture_release) {
+				frame.lease_callback_pending = true;
+				frame.lease_released = false;
+				frame.lease_reusable = false;
+				frame.lease_next_key = frame.lock_key;
+				pthread_mutex_lock(&lane->mutex);
+				deque_push_back(&lane->inflight, &frame, sizeof(frame));
+				pthread_mutex_unlock(&lane->mutex);
+			}
 
 			packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
 			packet.timebase_den = encoder->timebase_den;
@@ -389,6 +460,7 @@ static void *gpu_encoder_lane_thread(void *data)
 			if (encoder->info.encode_texture3 || encoder->info.encode_texture2) {
 				struct encoder_texture texture = {0};
 				texture.handle = frame.handle;
+				texture.lease_id = async_texture_release ? frame.sequence : 0;
 				if (!encoder->info.texture_handle_only) {
 					texture.tex[0] = frame.tex;
 					texture.tex[1] = frame.tex_uv;
@@ -421,15 +493,64 @@ static void *gpu_encoder_lane_thread(void *data)
 			}
 
 			const uint64_t callback_time_ns = os_gettime_ns() - encode_start_ns;
-			const bool ownership_returned = texture_returned;
-			if (!texture_returned && success) {
+			bool ownership_returned = texture_returned;
+
+			if (async_texture_release) {
+				struct obs_tex_frame leased_frame = {0};
+				bool found = false;
+				pthread_mutex_lock(&lane->mutex);
+				struct obs_tex_frame *lease = lane_find_inflight(lane, frame.sequence);
+				if (lease) {
+					found = true;
+					if (texture_returned || !success || !frame_submitted) {
+						lane_remove_inflight(lane, frame.sequence, &leased_frame);
+						async_lease_handled = true;
+						if (texture_returned) {
+							leased_frame.lock_key = next_key;
+							leased_frame.released = true;
+							deque_push_back(&lane->available, &leased_frame, sizeof(leased_frame));
+							ownership_returned = true;
+						} else {
+							deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
+							ownership_returned = false;
+						}
+					} else if (lease->lease_released) {
+						lane_remove_inflight(lane, frame.sequence, &leased_frame);
+						async_lease_handled = true;
+						if (leased_frame.lease_reusable) {
+							leased_frame.lock_key = leased_frame.lease_next_key;
+						leased_frame.released = true;
+							deque_push_back(&lane->available, &leased_frame, sizeof(leased_frame));
+							ownership_returned = true;
+						} else {
+							deque_push_back(&lane->retired, &leased_frame, sizeof(leased_frame));
+							ownership_returned = false;
+						}
+					} else {
+						lease->lease_callback_pending = false;
+						async_lease_pending = true;
+						ownership_returned = false;
+					}
+				}
+				pthread_cond_broadcast(&lane->cond);
+				pthread_mutex_unlock(&lane->mutex);
+
+				if (!found) {
+					success = false;
+					ownership_returned = false;
+					blog(LOG_ERROR, "GPU encoder '%s' lost the core texture lease before callback completion.",
+					     encoder->context.name);
+					obs_encoder_set_last_error(encoder, "The asynchronous GPU texture lease was not registered.");
+				}
+			} else if (!texture_returned && success) {
 				blog(LOG_ERROR, "GPU texture encoder '%s' reported success without returning texture ownership.",
 				     encoder->context.name);
 				obs_encoder_set_last_error(
 					encoder, "The encoder did not return ownership of its isolated GPU input texture.");
 			}
 
-			send_off_encoder_packet_gpu(encoder, success && texture_returned, received, &packet);
+			send_off_encoder_packet_gpu(encoder, success && (texture_returned || async_lease_pending ||
+									 ownership_returned), received, &packet);
 			const uint64_t worker_service_ns = os_gettime_ns() - worker_service_start_ns;
 			if (frame_submitted)
 				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
@@ -453,7 +574,7 @@ static void *gpu_encoder_lane_thread(void *data)
 				lane->worker_service_time_ns_max = worker_service_ns;
 			if (!success || !ownership_returned)
 				lane->callback_failures++;
-			if (ownership_returned) {
+			if (ownership_returned && !async_lease_handled) {
 				/* A failed encode can still return the keyed-mutex ownership.
 				 * Preserve that surface for the shared pool after this lane stops. */
 				frame.lock_key = next_key;
@@ -471,10 +592,10 @@ static void *gpu_encoder_lane_thread(void *data)
 				}
 #endif
 				deque_push_back(&lane->available, &frame, sizeof(frame));
-			} else {
+			} else if (!async_lease_handled) {
 				deque_push_back(&lane->retired, &frame, sizeof(frame));
 			}
-			if (!success || !ownership_returned) {
+			if (!success || (!ownership_returned && !async_lease_pending)) {
 				/*
 				 * The callback has already scheduled the encoder's deferred stop.
 				 * Close this lane to new fan-out, but keep its worker alive to
@@ -498,6 +619,8 @@ static void *gpu_encoder_lane_thread(void *data)
 			profile_reenable_thread();
 			continue;
 		} else if (lane->overflowed) {
+			lane_return_queued_frames(lane);
+			lane_retire_inflight_frames(lane);
 			stop = true;
 			if (!lane->failure_reported) {
 				lane->failure_reported = true;
@@ -505,6 +628,13 @@ static void *gpu_encoder_lane_thread(void *data)
 				failure_reason = lane->failure_reason ? lane->failure_reason
 								      : "The isolated GPU encoder lane could not retain another frame.";
 			}
+		} else if (lane->stop_requested && lane->inflight.size) {
+			/*
+			 * Accepted asynchronous inputs remain leased until the encoder's
+			 * completion worker returns them. Keep this lane worker alive so
+			 * stop_gpu_encode() joins only after those completion leases drain.
+			 */
+			pthread_cond_wait(&lane->cond, &lane->mutex);
 		} else if (lane->stop_requested) {
 			stop = true;
 		}
@@ -520,6 +650,7 @@ static void *gpu_encoder_lane_thread(void *data)
 
 	pthread_mutex_lock(&lane->mutex);
 	lane_return_queued_frames(lane);
+	lane_retire_inflight_frames(lane);
 	lane->worker_processing = false;
 	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
@@ -634,6 +765,7 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 	deque_reserve(&lane->available, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->queue, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->retired, GPU_ENCODE_LANE_MAX_TEXTURES);
+	deque_reserve(&lane->inflight, GPU_ENCODE_LANE_MAX_TEXTURES * sizeof(struct obs_tex_frame));
 
 #ifdef _WIN32
 	/*
@@ -704,6 +836,7 @@ fail:
 	deque_free(&lane->available);
 	deque_free(&lane->queue);
 	deque_free(&lane->retired);
+	deque_free(&lane->inflight);
 	if (lane->encoder)
 		obs_encoder_release(lane->encoder);
 	bfree(lane);
