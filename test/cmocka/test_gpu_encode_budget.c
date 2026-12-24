@@ -1,0 +1,55 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <setjmp.h>
+#include <cmocka.h>
+
+#include "obs-video-gpu-encode-budget.h"
+
+#define MiB (1024ULL * 1024ULL)
+
+static void invalid_dxgi_query_uses_configured_cap(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 0, 0, 64 * MiB, false), 256 * MiB);
+}
+
+static void budget_is_capped_by_available_headroom(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 2048 * MiB, 1024 * MiB, 64 * MiB, true),
+			 256 * MiB);
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 512 * MiB, 400 * MiB, 32 * MiB, true),
+			 80 * MiB);
+}
+
+static void adapter_reserve_is_not_consumed(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 512 * MiB, 448 * MiB, 64 * MiB, true), 0);
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 512 * MiB, 512 * MiB, 64 * MiB, true), 0);
+}
+
+static void configured_hard_cap_is_never_exceeded(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 4096 * MiB, 1024 * MiB, 64 * MiB, true),
+			 256 * MiB);
+}
+
+static void usage_over_budget_is_safely_clamped(void **state)
+{
+	(void)state;
+	assert_int_equal(gpu_encode_select_memory_budget(256 * MiB, 1024 * MiB, 1200 * MiB, 64 * MiB, true), 0);
+}
+
+int main(void)
+{
+	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(invalid_dxgi_query_uses_configured_cap),
+		cmocka_unit_test(budget_is_capped_by_available_headroom),
+		cmocka_unit_test(adapter_reserve_is_not_consumed),
+		cmocka_unit_test(configured_hard_cap_is_never_exceeded),
+		cmocka_unit_test(usage_over_budget_is_safely_clamped),
+	};
+	return cmocka_run_group_tests(tests, NULL, NULL);
+}

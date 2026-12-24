@@ -16,10 +16,12 @@
 ******************************************************************************/
 
 #include "obs-internal.h"
+#include "obs-video-gpu-encode-budget.h"
 
 #ifdef _WIN32
 #include <d3d11_4.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 
 typedef HRESULT(WINAPI *obs_d3d11_create_device_t)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
 						   const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
@@ -140,6 +142,54 @@ static bool gpu_dispatch_initialize_device(struct obs_core_video_mix *video)
 	video->gpu_dispatch_device = device;
 	video->gpu_dispatch_context = context;
 	return true;
+}
+
+static bool gpu_dispatch_query_memory_budget(struct obs_core_video_mix *video, uint64_t *budget_bytes,
+						  uint64_t *current_usage_bytes)
+{
+	if (!video || !video->gpu_dispatch_device || !budget_bytes || !current_usage_bytes)
+		return false;
+
+	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
+	IDXGIDevice *dxgi_device = NULL;
+	IDXGIAdapter *adapter = NULL;
+	IDXGIAdapter3 *adapter3 = NULL;
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory_info = {0};
+
+	HRESULT hr = device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+	if (FAILED(hr) || !dxgi_device)
+		goto fail;
+
+	hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+	dxgi_device->lpVtbl->Release(dxgi_device);
+	dxgi_device = NULL;
+	if (FAILED(hr) || !adapter)
+		goto fail;
+
+	hr = adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&adapter3);
+	adapter->lpVtbl->Release(adapter);
+	adapter = NULL;
+	if (FAILED(hr) || !adapter3)
+		goto fail;
+
+	hr = adapter3->lpVtbl->QueryVideoMemoryInfo(adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory_info);
+	adapter3->lpVtbl->Release(adapter3);
+	adapter3 = NULL;
+	if (FAILED(hr) || !memory_info.Budget)
+		goto fail;
+
+	*budget_bytes = memory_info.Budget;
+	*current_usage_bytes = memory_info.CurrentUsage;
+	return true;
+
+fail:
+	if (adapter3)
+		adapter3->lpVtbl->Release(adapter3);
+	if (adapter)
+		adapter->lpVtbl->Release(adapter);
+	if (dxgi_device)
+		dxgi_device->lpVtbl->Release(dxgi_device);
+	return false;
 }
 
 static bool gpu_dispatch_open_texture(struct obs_core_video_mix *video, struct obs_tex_frame *frame)
@@ -1526,13 +1576,74 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	if (!frame_bytes)
 		return false;
 
-	size_t surface_budget = (size_t)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / frame_bytes);
+	uint64_t selected_budget_bytes = GPU_ENCODE_TEXTURE_BUDGET_BYTES;
+#ifdef _WIN32
+	/*
+	 * Query the adapter backing OBS's D3D11 device, not a separately selected
+	 * adapter. DXGI reports this process's local-memory usage and budget, so
+	 * the recording pools share headroom with OBS rendering and other GPU work.
+	 */
+	video->gpu_encoder_memory_budget_valid = false;
+	video->gpu_encoder_adapter_budget_bytes = 0;
+	video->gpu_encoder_adapter_usage_bytes = 0;
+	video->gpu_encoder_adapter_headroom_bytes = 0;
+	video->gpu_encoder_pool_budget_bytes = 0;
+
+	if (info->format == VIDEO_FORMAT_P010) {
+		if (!gs_p010_available()) {
+			blog(LOG_ERROR, "P010 shared-texture encoding is unavailable on this D3D11 device.");
+			goto fail;
+		}
+	} else if (info->format == VIDEO_FORMAT_NV12) {
+		if (!gs_nv12_available()) {
+			blog(LOG_ERROR, "NV12 shared-texture encoding is unavailable on this D3D11 device.");
+			goto fail;
+		}
+	} else {
+		blog(LOG_ERROR, "The D3D11 GPU encoder dispatcher received an unsupported video format (%d).",
+		     info->format);
+		goto fail;
+	}
+	if (!gpu_dispatch_initialize_device(video))
+		goto fail;
+
+	uint64_t adapter_budget_bytes = 0;
+	uint64_t current_usage_bytes = 0;
+	if (gpu_dispatch_query_memory_budget(video, &adapter_budget_bytes, &current_usage_bytes)) {
+		video->gpu_encoder_memory_budget_valid = true;
+		video->gpu_encoder_adapter_budget_bytes = adapter_budget_bytes;
+		video->gpu_encoder_adapter_usage_bytes = current_usage_bytes;
+		video->gpu_encoder_adapter_headroom_bytes =
+			current_usage_bytes < adapter_budget_bytes ? adapter_budget_bytes - current_usage_bytes : 0;
+		selected_budget_bytes = gpu_encode_select_memory_budget(
+			GPU_ENCODE_TEXTURE_BUDGET_BYTES, adapter_budget_bytes, current_usage_bytes,
+			64ULL * 1024ULL * 1024ULL, true);
+		blog(LOG_INFO,
+		     "GPU encoder texture budget: DXGI local budget=%llu MiB usage=%llu MiB headroom=%llu MiB; "
+		     "reserving 64 MiB for OBS rendering/other allocations; encoder pool cap=%llu MiB.",
+		     (unsigned long long)(adapter_budget_bytes / (1024ULL * 1024ULL)),
+		     (unsigned long long)(current_usage_bytes / (1024ULL * 1024ULL)),
+		     (unsigned long long)(video->gpu_encoder_adapter_headroom_bytes / (1024ULL * 1024ULL)),
+		     (unsigned long long)(selected_budget_bytes / (1024ULL * 1024ULL)));
+	} else {
+		blog(LOG_WARNING,
+		     "DXGI local-memory budget query is unavailable; using the fixed %llu MiB GPU encoder texture cap.",
+		     (unsigned long long)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / (1024ULL * 1024ULL)));
+	}
+#endif
+
+	size_t surface_budget = (size_t)(selected_budget_bytes / frame_bytes);
 	if (surface_budget > MAX_ENCODE_TEXTURES)
 		surface_budget = MAX_ENCODE_TEXTURES;
 	if (surface_budget < GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN + GPU_ENCODE_LANE_MIN_TEXTURES) {
-		blog(LOG_ERROR, "The GPU retention budget is too small for an isolated encoder lane.");
-		return false;
+		blog(LOG_ERROR,
+		     "The available GPU memory budget cannot retain the minimum source and encoder lane textures "
+		     "(available pool budget=%llu MiB, frame=%llu MiB).",
+		     (unsigned long long)(selected_budget_bytes / (1024ULL * 1024ULL)),
+		     (unsigned long long)(frame_bytes / (1024ULL * 1024ULL)));
+		goto fail;
 	}
+	video->gpu_encoder_pool_budget_bytes = (uint64_t)surface_budget * frame_bytes;
 
 	/*
 	 * Keep up to sixteen preallocated surfaces for independent encoder lanes,
@@ -1562,6 +1673,13 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_fanout_failures = 0;
 	video->gpu_encoder_source_backpressure_drops = 0;
 	video->gpu_encoder_source_backpressure_last_ns = 0;
+#ifdef _WIN32
+	if (!video->gpu_encoder_memory_budget_valid) {
+		video->gpu_encoder_adapter_budget_bytes = 0;
+		video->gpu_encoder_adapter_usage_bytes = 0;
+		video->gpu_encoder_adapter_headroom_bytes = 0;
+	}
+#endif
 	video->gpu_encoder_surface_budget = surface_budget;
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_source_capacity = source_capacity;
@@ -1581,30 +1699,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;
 
-#ifdef _WIN32
-	/*
-	 * The fan-out copies a single native NV12/P010 resource, not a pair of
-	 * fallback R8/RG8 planes. Refuse to start if the active format cannot be
-	 * represented by the D3D11 shared-resource path.
-	 */
-	if (info->format == VIDEO_FORMAT_P010) {
-		if (!gs_p010_available()) {
-			blog(LOG_ERROR, "P010 shared-texture encoding is unavailable on this D3D11 device.");
-			goto fail;
-		}
-	} else if (info->format == VIDEO_FORMAT_NV12) {
-		if (!gs_nv12_available()) {
-			blog(LOG_ERROR, "NV12 shared-texture encoding is unavailable on this D3D11 device.");
-			goto fail;
-		}
-	} else {
-		blog(LOG_ERROR, "The D3D11 GPU encoder dispatcher received an unsupported video format (%d).",
-		     info->format);
-		goto fail;
-	}
-	if (!gpu_dispatch_initialize_device(video))
-		goto fail;
-#endif
+
 
 	deque_reserve(&video->gpu_encoder_avail_queue, source_capacity);
 	deque_reserve(&video->gpu_encoder_queue, source_capacity);
@@ -1707,6 +1802,7 @@ fail:
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_surface_budget = 0;
 	video->gpu_encoder_source_capacity = 0;
+	video->gpu_encoder_pool_budget_bytes = 0;
 	return false;
 }
 

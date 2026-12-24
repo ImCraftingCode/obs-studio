@@ -34,3 +34,10 @@ add_executable(test_mp4_record_budget test_mp4_record_budget.c)
 target_include_directories(test_mp4_record_budget PRIVATE ${CMOCKA_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/plugins/obs-outputs)
 target_link_libraries(test_mp4_record_budget PRIVATE ${CMOCKA_LIBRARIES})
 add_test(test_mp4_record_budget ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_record_budget)
+
+
+# GPU encoder memory-budget selection tests
+add_executable(test_gpu_encode_budget test_gpu_encode_budget.c)
+target_include_directories(test_gpu_encode_budget PRIVATE ${CMAKE_SOURCE_DIR}/libobs)
+target_link_libraries(test_gpu_encode_budget PRIVATE ${CMOCKA_LIBRARIES})
+add_test(test_gpu_encode_budget ${CMAKE_CURRENT_BINARY_DIR}/test_gpu_encode_budget)

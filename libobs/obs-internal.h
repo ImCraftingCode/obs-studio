@@ -448,6 +448,11 @@ struct obs_core_video_mix {
 	size_t gpu_encoder_surface_budget;
 	size_t gpu_encoder_surface_count;
 	size_t gpu_encoder_source_capacity;
+	uint64_t gpu_encoder_adapter_budget_bytes;
+	uint64_t gpu_encoder_adapter_usage_bytes;
+	uint64_t gpu_encoder_adapter_headroom_bytes;
+	uint64_t gpu_encoder_pool_budget_bytes;
+	bool gpu_encoder_memory_budget_valid;
 	uint64_t gpu_encoder_fanout_time_ns_total;
 	uint64_t gpu_encoder_fanout_time_ns_max;
 	uint64_t gpu_encoder_fanout_samples;
