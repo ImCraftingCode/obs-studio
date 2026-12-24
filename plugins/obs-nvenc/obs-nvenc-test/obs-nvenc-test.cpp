@@ -1272,12 +1272,12 @@ static bool iterative_selection_logic_tests()
 	if (!nvenc_iterative_encode_eos_succeeded(0, 0) ||
 	    nvenc_iterative_encode_eos_succeeded(1, 0) ||
 	    nvenc_iterative_encode_eos_succeeded(2, 0) ||
-	    !nvenc_iterative_eos_should_retry(1, 1, 1, 3) ||
-	    !nvenc_iterative_eos_should_retry(1, 1, 2, 3) ||
-	    nvenc_iterative_eos_should_retry(1, 1, 3, 3) ||
-	    nvenc_iterative_eos_should_retry(0, 1, 1, 3) ||
-	    nvenc_iterative_eos_should_retry(2, 1, 1, 3) ||
-	    nvenc_iterative_eos_should_retry(1, 1, 1, 0))
+	    !nvenc_eos_should_retry(1, 1, 1, 3) ||
+	    !nvenc_eos_should_retry(1, 1, 2, 3) ||
+	    nvenc_eos_should_retry(1, 1, 3, 3) ||
+	    nvenc_eos_should_retry(0, 1, 1, 3) ||
+	    nvenc_eos_should_retry(2, 1, 1, 3) ||
+	    nvenc_eos_should_retry(1, 1, 1, 0))
 		return false;
 
 	/* A repeated EOS sequence may make progress, and exhaustion terminates. */
@@ -1287,7 +1287,7 @@ static bool iterative_selection_logic_tests()
 	do {
 		eos_status = eos_statuses[eos_attempts];
 		eos_attempts++;
-	} while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts, 3));
+	} while (nvenc_eos_should_retry(eos_status, 1, eos_attempts, 3));
 	if (eos_status != 0 || eos_attempts != 3)
 		return false;
 
@@ -1295,7 +1295,7 @@ static bool iterative_selection_logic_tests()
 	eos_status = 1;
 	do {
 		eos_attempts++;
-	} while (nvenc_iterative_eos_should_retry(eos_status, 1, eos_attempts, 3));
+	} while (nvenc_eos_should_retry(eos_status, 1, eos_attempts, 3));
 	if (eos_attempts != 3)
 		return false;
 
