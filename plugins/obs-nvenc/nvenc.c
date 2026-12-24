@@ -1878,6 +1878,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		if (!enc->iterative_recon_readback)
 			goto fail;
 
+		enc->iterative_work_thread_exited = false;
 		if (pthread_create(&enc->iterative_work_thread, NULL, nvenc_iterative_measure_thread, enc) != 0) {
 			NV_FAIL("Failed to create the iterative NVENC measurement worker.");
 			goto fail;
@@ -1886,6 +1887,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	}
 
 	if (!enc->iterative_enabled) {
+		enc->output_thread_exited = false;
 		if (pthread_create(&enc->output_thread, NULL, nvenc_output_thread, enc) != 0) {
 			NV_FAIL("Failed to create the NVENC bitstream completion thread.");
 			goto fail;
@@ -1896,6 +1898,7 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 	/* Both normal and iterative input paths use the same dedicated submission
 	 * worker. Iterative state/measurement processing must never run in the
 	 * shared OBS video-IO callback. */
+	enc->submit_thread_exited = false;
 	if (pthread_create(&enc->submit_thread, NULL, nvenc_submission_thread, enc) != 0) {
 		NV_FAIL("Failed to create the NVENC submission worker.");
 		goto fail;
@@ -2346,9 +2349,23 @@ static void nvenc_destroy(void *data)
 		pthread_cond_broadcast(&enc->iterative_work_cond);
 		pthread_mutex_unlock(&enc->iterative_work_mutex);
 		if (enc->iterative_work_thread_started) {
-			if (pthread_join(enc->iterative_work_thread, NULL) != 0) {
-				error("Failed to join iterative NVENC measurement worker; retaining encoder resources.");
+			if (pthread_equal(pthread_self(), enc->iterative_work_thread)) {
+				error("Iterative NVENC measurement worker cannot join itself.");
 				return;
+			}
+			int join_ret = pthread_join(enc->iterative_work_thread, NULL);
+			if (join_ret != 0) {
+				error("Iterative NVENC measurement worker join returned %s; waiting for its explicit exit boundary.",
+				      strerror(join_ret));
+				pthread_mutex_lock(&enc->iterative_work_mutex);
+				while (!enc->iterative_work_thread_exited)
+					pthread_cond_wait(&enc->iterative_work_cond, &enc->iterative_work_mutex);
+				pthread_mutex_unlock(&enc->iterative_work_mutex);
+
+				const int detach_ret = pthread_detach(enc->iterative_work_thread);
+				if (detach_ret != 0 && detach_ret != EINVAL)
+					error("Unable to detach exited iterative NVENC measurement worker: %s",
+					      strerror(detach_ret));
 			}
 			enc->iterative_work_thread_started = false;
 		}
@@ -3489,6 +3506,10 @@ static void *nvenc_submission_thread(void *data)
 		}
 	}
 
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->submit_thread_exited = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
 	return NULL;
 }
 
@@ -3504,10 +3525,23 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
+	if (pthread_equal(pthread_self(), enc->submit_thread)) {
+		error("NVENC submission worker cannot join itself.");
+		return false;
+	}
+
 	int ret = pthread_join(enc->submit_thread, NULL);
 	if (ret != 0) {
-		error("Unable to join NVENC submission worker: %s", strerror(ret));
-		return false;
+		error("NVENC submission worker join returned %s; waiting for its explicit exit boundary.",
+		      strerror(ret));
+		pthread_mutex_lock(&enc->output_mutex);
+		while (!enc->submit_thread_exited)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		const int detach_ret = pthread_detach(enc->submit_thread);
+		if (detach_ret != 0 && detach_ret != EINVAL)
+			error("Unable to detach exited NVENC submission worker: %s", strerror(detach_ret));
 	}
 	enc->submit_thread_started = false;
 
@@ -3669,6 +3703,10 @@ static void *nvenc_output_thread(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->output_thread_exited = true;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
 	return NULL;
 }
 
@@ -3686,10 +3724,23 @@ static bool nvenc_stop_output_thread(struct nvenc_data *enc)
 		SetEvent(enc->output_stop_event);
 #endif
 
+	if (pthread_equal(pthread_self(), enc->output_thread)) {
+		error("NVENC completion worker cannot join itself.");
+		return false;
+	}
+
 	int ret = pthread_join(enc->output_thread, NULL);
 	if (ret != 0) {
-		error("Unable to join NVENC completion worker: %s", strerror(ret));
-		return false;
+		error("NVENC completion worker join returned %s; waiting for its explicit exit boundary.",
+		      strerror(ret));
+		pthread_mutex_lock(&enc->output_mutex);
+		while (!enc->output_thread_exited)
+			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+		pthread_mutex_unlock(&enc->output_mutex);
+
+		const int detach_ret = pthread_detach(enc->output_thread);
+		if (detach_ret != 0 && detach_ret != EINVAL)
+			error("Unable to detach exited NVENC completion worker: %s", strerror(detach_ret));
 	}
 
 	enc->output_thread_started = false;
@@ -4090,6 +4141,10 @@ static void *nvenc_iterative_measure_thread(void *data)
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
 
+	pthread_mutex_lock(&enc->iterative_work_mutex);
+	enc->iterative_work_thread_exited = true;
+	pthread_cond_broadcast(&enc->iterative_work_cond);
+	pthread_mutex_unlock(&enc->iterative_work_mutex);
 	return NULL;
 }
 
