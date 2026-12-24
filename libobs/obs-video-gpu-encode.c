@@ -1263,6 +1263,7 @@ fail:
 	deque_free(&video->gpu_encoder_avail_queue);
 	deque_free(&video->gpu_encoder_queue);
 	deque_free(&video->gpu_encoder_retired_queue);
+	deque_free(&video->gpu_encoder_lane_retired_queue);
 #ifdef _WIN32
 	if (video->gpu_dispatch_context) {
 		((ID3D11DeviceContext *)video->gpu_dispatch_context)->lpVtbl->Release(
