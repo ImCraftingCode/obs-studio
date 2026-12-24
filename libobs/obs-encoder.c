@@ -386,7 +386,10 @@ static void maybe_set_up_gpu_rescale(struct obs_encoder *encoder)
 	}
 
 	if (!create_mix) {
-		obs_free_video_mix(mix);
+		/* A temporary mix can still own a retained GPU dispatcher/resource set.
+		 * Keep it registered so a later backend cleanup retry can find it. */
+		if (!obs_free_video_mix(mix))
+			da_push_back(obs->video.mixes, &mix);
 	} else {
 		da_push_back(obs->video.mixes, &mix);
 		obs_encoder_set_video(encoder, mix->video);
@@ -891,10 +894,8 @@ static void maybe_clear_encoder_core_video_mix(obs_encoder_t *encoder)
 
 		encoder_set_video(encoder, encoder->original_video);
 		mix->encoder_refs -= 1;
-		if (mix->encoder_refs == 0) {
+		if (mix->encoder_refs == 0 && obs_free_video_mix(mix))
 			da_erase(obs->video.mixes, i);
-			obs_free_video_mix(mix);
-		}
 	}
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 }
