@@ -272,6 +272,7 @@ struct nvenc_data {
 	bool output_thread_exited; /* Protected by output_mutex. */
 	bool output_stop;
 	bool output_failed;
+	bool retention_failed; /* Protected by output_mutex; stops new D3D11 input retention. */
 	bool output_processing;
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
