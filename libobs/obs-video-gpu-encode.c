@@ -980,6 +980,13 @@ static void *gpu_encode_thread(void *data)
 	struct obs_core_video_mix *video = data;
 	DARRAY(struct obs_gpu_encoder_lane *) lanes;
 	da_init(lanes);
+	const size_t max_lanes =
+		(video->gpu_encoder_surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT) /
+		GPU_ENCODE_LANE_MIN_TEXTURES;
+	/* This allocation happens once on the dispatcher thread, never while the
+	 * render producer holds the scheduler mutex. Subsequent snapshots resize
+	 * only within this reserved capacity. */
+	da_reserve(lanes, max_lanes);
 
 	os_set_thread_name("obs gpu fan-out dispatcher");
 	const uint64_t interval = video_output_get_frame_time(video->video);
@@ -1109,6 +1116,18 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_surface_budget = surface_budget;
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_source_capacity = GPU_ENCODE_SOURCE_TEXTURE_COUNT;
+
+	/*
+	 * Registry growth also occurs under gpu_encoder_mutex. Reserve the
+	 * maximum possible lane count now, while the mix is initializing, so
+	 * frame publication and lane start/stop never trigger heap growth there.
+	 */
+	const size_t max_lanes =
+		(surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT) / GPU_ENCODE_LANE_MIN_TEXTURES;
+	da_reserve(video->gpu_encoder_lanes, max_lanes);
+	da_reserve(video->gpu_encoder_retired_lanes, max_lanes);
+	da_reserve(video->gpu_encoders, max_lanes);
+
 	os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
 	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;
