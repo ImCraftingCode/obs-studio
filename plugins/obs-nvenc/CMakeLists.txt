@@ -35,6 +35,7 @@ target_sources(
   PRIVATE
     $<$<PLATFORM_ID:Linux>:nvenc-opengl.c>
     $<$<PLATFORM_ID:Windows>:nvenc-d3d11.c>
+    nvenc-d3d11-ownership.h
     cuda-helpers.c
     cuda-helpers.h
     nvenc-compat.c

@@ -7,6 +7,7 @@
 #include "../nvenc-codec-helpers.h"
 #include "../nvenc-iterative-selection.h"
 #include "../nvenc-capability-helpers.h"
+#include "../nvenc-d3d11-ownership.h"
 
 #include <ffnvcodec/nvEncodeAPI.h>
 #include <ffnvcodec/dynlink_loader.h>
@@ -802,6 +803,24 @@ int check_thread()
 
 static bool iterative_selection_logic_tests()
 {
+	/* Keyed-mutex wait results are not interchangeable with generic HRESULT
+	 * failures: timeout is retryable, abandonment/device loss are terminal. */
+	if (nvenc_d3d11_classify_keyed_mutex_result(0x00000000) != NVENC_D3D11_KEYED_MUTEX_ACQUIRED ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x00000102) != NVENC_D3D11_KEYED_MUTEX_TIMEOUT ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x00000080) != NVENC_D3D11_KEYED_MUTEX_ABANDONED ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x887A0005) != NVENC_D3D11_KEYED_MUTEX_DEVICE_LOST ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x887A0006) != NVENC_D3D11_KEYED_MUTEX_DEVICE_LOST ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x887A0007) != NVENC_D3D11_KEYED_MUTEX_DEVICE_LOST ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x887A0020) != NVENC_D3D11_KEYED_MUTEX_DEVICE_LOST ||
+	    nvenc_d3d11_classify_keyed_mutex_result(0x80004005) != NVENC_D3D11_KEYED_MUTEX_ERROR ||
+	    !nvenc_d3d11_keyed_mutex_retryable(0x00000102, 1, 100) ||
+	    !nvenc_d3d11_keyed_mutex_retryable(0x00000102, 99, 100) ||
+	    nvenc_d3d11_keyed_mutex_retryable(0x00000102, 100, 100) ||
+	    nvenc_d3d11_keyed_mutex_retryable(0x00000080, 1, 100) ||
+	    nvenc_d3d11_keyed_mutex_retryable(0x887A0005, 1, 100) ||
+	    nvenc_d3d11_keyed_mutex_retryable(0x00000102, 1, 0))
+		return false;
+
 	struct nvenc_frame_staging_layout layout = {0};
 	if (!nvenc_frame_staging_layout_init(3840, 2160, 1, false, &layout) ||
 	    layout.plane_count != 2 || layout.plane_row_bytes[0] != 3840 ||

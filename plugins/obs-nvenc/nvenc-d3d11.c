@@ -1,7 +1,10 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
+#include "nvenc-d3d11-ownership.h"
 
 #include <util/platform.h>
+
+#include <stdio.h>
 
 #include <d3d11_4.h>
 
@@ -385,6 +388,69 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 	return input_tex;
 }
 
+/*
+ * Only an encoder's isolated lane worker calls this helper. A transient
+ * WAIT_TIMEOUT is retried for a bounded interval so temporary keyed-mutex
+ * scheduling delays are not confused with resource corruption. The shared
+ * dispatcher, render thread and UI never wait here.
+ */
+static HRESULT d3d11_acquire_keyed_mutex(IDXGIKeyedMutex *mutex, UINT64 key)
+{
+	const uint64_t start_ns = os_gettime_ns();
+	const uint64_t maximum_wait_ns = UINT64_C(5000000000);
+	const uint32_t maximum_attempts = 100;
+	uint32_t attempts = 0;
+	HRESULT hr;
+
+	do {
+		hr = mutex->lpVtbl->AcquireSync(mutex, key, 50);
+		attempts++;
+		if (nvenc_d3d11_classify_keyed_mutex_result((uint32_t)hr) !=
+		    NVENC_D3D11_KEYED_MUTEX_TIMEOUT)
+			return hr;
+	} while (nvenc_d3d11_keyed_mutex_retryable((uint32_t)hr, attempts, maximum_attempts) &&
+		 os_gettime_ns() - start_ns < maximum_wait_ns);
+
+	return hr;
+}
+
+static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr)
+{
+	const enum nvenc_d3d11_keyed_mutex_result result =
+		nvenc_d3d11_classify_keyed_mutex_result((uint32_t)hr);
+	const char *reason;
+	HRESULT device_reason = S_OK;
+
+	switch (result) {
+	case NVENC_D3D11_KEYED_MUTEX_TIMEOUT:
+		reason = "timed out waiting for the expected ownership key";
+		break;
+	case NVENC_D3D11_KEYED_MUTEX_ABANDONED:
+		reason = "the shared texture mutex was abandoned; the texture must be retired";
+		break;
+	case NVENC_D3D11_KEYED_MUTEX_DEVICE_LOST:
+		reason = "the D3D11 device was removed, reset or hung";
+		if (enc->device)
+			device_reason = enc->device->lpVtbl->GetDeviceRemovedReason(enc->device);
+		break;
+	default:
+		reason = "the keyed-mutex operation failed";
+		break;
+	}
+
+	char message[512];
+	if (device_reason != S_OK) {
+		snprintf(message, sizeof(message),
+			 "D3D11 keyed mutex %s failed (0x%08lX): %s; GetDeviceRemovedReason=0x%08lX.",
+			 operation, (unsigned long)hr, reason, (unsigned long)device_reason);
+	} else {
+		snprintf(message, sizeof(message), "D3D11 keyed mutex %s failed (0x%08lX): %s.",
+			 operation, (unsigned long)hr, reason);
+	}
+	error("%s", message);
+	obs_encoder_set_last_error(enc->encoder, message);
+}
+
 bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key, uint64_t *next_key,
 		  struct encoder_packet *packet, bool *received_packet, bool *texture_returned, bool *frame_submitted)
 {
@@ -420,12 +486,11 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * this callback is queued; poll rather than letting one encoder worker wait
 	 * indefinitely on a broken keyed-mutex handoff.
 	 */
-	hr = km->lpVtbl->AcquireSync(km, lock_key, 0);
+	hr = d3d11_acquire_keyed_mutex(km, lock_key);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		error("AcquireSync failed (HRESULT 0x%08lX).", (unsigned long)hr);
-		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexAcquireFailed"));
+		d3d11_report_keyed_mutex_failure(enc, "AcquireSync", hr);
 		*next_key = lock_key;
 		return false;
 	}
@@ -443,9 +508,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 			*texture_returned = true;
 		} else {
 			nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
-			error("ReleaseSync failed after NVENC retention wait (HRESULT 0x%08lX).",
-			      (unsigned long)hr);
-			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+			d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after NVENC retention wait", hr);
 		}
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		if (retention_failed || hr != S_OK)
@@ -466,9 +529,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
-		error("ReleaseSync failed (HRESULT 0x%08lX); shared texture ownership was not returned.",
-		      (unsigned long)hr);
-		obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
+		d3d11_report_keyed_mutex_failure(enc, "ReleaseSync", hr);
 		if (input_surface_index != SIZE_MAX)
 			nvenc_release_input_slot(enc, input_surface_index);
 		if (pending_texture_index != SIZE_MAX)
