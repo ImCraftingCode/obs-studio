@@ -424,7 +424,7 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 bool nvenc_acquire_pending_texture_slot(struct nvenc_data *enc, size_t *pending_texture_index);
 void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_texture_index);
 bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
-				     size_t *pending_texture_index);
+				     size_t *pending_texture_index, bool *retention_failed);
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
 				struct encoder_packet *packet, bool *received_packet);
 #endif
