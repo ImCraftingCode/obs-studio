@@ -396,7 +396,14 @@ static void *gpu_encoder_lane_thread(void *data)
 				deque_push_back(&lane->retired, &frame, sizeof(frame));
 			}
 			if (!success || !ownership_returned) {
-				lane->failed = true;
+				/*
+				 * The callback has already scheduled the encoder's deferred stop.
+				 * Close this lane to new fan-out, but keep its worker alive to
+				 * attempt every frame that was already accepted into its queue.
+				 * The lane exits only after that queue has drained.
+				 */
+				lane->overflowed = true;
+				lane->stop_pending = true;
 				lane->failure_reason = "The GPU encoder callback failed or did not return texture ownership.";
 				lane->failure_reported = true;
 			}
