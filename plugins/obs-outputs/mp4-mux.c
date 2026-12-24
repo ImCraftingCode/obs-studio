@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 #define MP4_MUX_IO_BUFFER_SIZE (64 * 1024)
@@ -185,7 +186,7 @@ static bool mp4_mux_set_video_extradata(AVCodecParameters *parameters, obs_encod
 	uint8_t *source = NULL;
 	size_t source_size = 0;
 	if (!obs_encoder_get_extra_data(encoder, &source, &source_size) || !source || !source_size)
-		return false;
+		return parameters->codec_id == AV_CODEC_ID_PRORES;
 
 	uint8_t *parsed = NULL;
 	size_t parsed_size = source_size;
@@ -374,20 +375,20 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 
 static bool mp4_mux_add_tracks(struct mp4_mux *mux)
 {
+	/*
+	 * Encoder slots can be sparse: a multi-track output may use a later mixer
+	 * index while earlier slots are empty. Scan every supported slot instead
+	 * of treating the first NULL as the end of the list.
+	 */
 	for (size_t i = 0; i < MP4_MUX_MAX_TRACKS; i++) {
-		obs_encoder_t *encoder = i == 0 ? obs_output_get_video_encoder(mux->output)
-						 : obs_output_get_video_encoder2(mux->output, i);
-		if (!encoder)
-			break;
-		if (!mp4_mux_add_video_track(mux, encoder))
+		obs_encoder_t *encoder = obs_output_get_video_encoder2(mux->output, i);
+		if (encoder && !mp4_mux_add_video_track(mux, encoder))
 			return false;
 	}
 
 	for (size_t i = 0; i < MP4_MUX_MAX_TRACKS; i++) {
 		obs_encoder_t *encoder = obs_output_get_audio_encoder(mux->output, i);
-		if (!encoder)
-			break;
-		if (!mp4_mux_add_audio_track(mux, encoder))
+		if (encoder && !mp4_mux_add_audio_track(mux, encoder))
 			return false;
 	}
 	return mux->track_count != 0;
@@ -405,13 +406,15 @@ static struct mp4_mux_track *mp4_mux_find_track(struct mp4_mux *mux, const struc
 static bool mp4_mux_write_header(struct mp4_mux *mux)
 {
 	AVDictionary *options = NULL;
-	av_dict_set(&options, "movflags", "hybrid_fragmented+empty_moov+frag_keyframe", 0);
-	av_dict_set_int(&options, "frag_duration", MP4_MUX_FRAGMENT_DURATION_US, 0);
+	struct dstr movflags = {0};
+	dstr_copy(&movflags, "hybrid_fragmented+empty_moov+frag_keyframe");
 	if (mux->flags & MP4_USE_NEGATIVE_CTS)
-		av_dict_set(&options, "movflags",
-			    "hybrid_fragmented+empty_moov+frag_keyframe+negative_cts_offsets", 0);
+		dstr_cat(&movflags, "+negative_cts_offsets");
 	if (mux->flags & MP4_USE_MDTA_KEY_VALUE)
-		av_dict_set(&options, "use_metadata_tags", "1", 0);
+		dstr_cat(&movflags, "+use_metadata_tags");
+	av_dict_set(&options, "movflags", movflags.array, 0);
+	av_dict_set_int(&options, "frag_duration", MP4_MUX_FRAGMENT_DURATION_US, 0);
+	dstr_free(&movflags);
 
 	if (mux->flags & MP4_WRITE_ENCODER_INFO) {
 		for (size_t i = 0; i < mux->track_count; i++) {
@@ -509,7 +512,7 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 		obs_encoder_packet_ref(&converted, packet);
 		break;
 	}
-	if (!converted.data || !converted.size) {
+	if (!converted.data || !converted.size || converted.size > INT_MAX) {
 		obs_encoder_packet_release(&converted);
 		return MP4_MUX_SUBMIT_ERROR;
 	}
@@ -538,7 +541,7 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 	}
 	av_packet->pos = -1;
 	av_packet->time_base = (AVRational){(int)packet->timebase_num, (int)packet->timebase_den};
-	if (packet->keyframe)
+	if (converted.keyframe || packet->keyframe)
 		av_packet->flags |= AV_PKT_FLAG_KEY;
 	av_packet_rescale_ts(av_packet, av_packet->time_base, track->stream->time_base);
 	av_packet->time_base = track->stream->time_base;
