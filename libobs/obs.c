@@ -1161,7 +1161,7 @@ void obs_main_view_free(struct obs_view *view)
 			blog(LOG_INFO, "\t%d " #type "(s) were remaining", unfreed); \
 	} while (false)
 
-static void obs_free_data(void)
+static bool obs_free_data(void)
 {
 	struct obs_core_data *data = &obs->data;
 
@@ -1173,14 +1173,44 @@ static void obs_free_data(void)
 	obs_canvas_release(data->main_canvas);
 
 	FREE_OBS_LINKED_LIST(output);
-	FREE_OBS_LINKED_LIST(encoder);
+
+	/*
+	 * Encoders can retain a strong reference while a GPU lane is completing
+	 * backend cleanup. Release OBS's owner reference instead of forcibly
+	 * destroying the object; if it remains registered, keep every core
+	 * registry/mutex alive so the retained lane can still finish safely.
+	 */
+	while (data->first_encoder) {
+		struct obs_encoder *encoder = (struct obs_encoder *)data->first_encoder;
+		obs_encoder_release(encoder);
+		if (data->first_encoder == &encoder->context) {
+			blog(LOG_ERROR,
+			     "OBS shutdown deferred because encoder '%s' is still retained by a GPU worker or backend cleanup.",
+			     encoder->context.name);
+			data->valid = true;
+			return false;
+		}
+	}
+
 	FREE_OBS_LINKED_LIST(display);
 	FREE_OBS_LINKED_LIST(service);
 
 	FREE_OBS_HASH_TABLE(hh, &data->public_sources, source);
 	FREE_OBS_HASH_TABLE(hh_uuid, &data->sources, source);
-	FREE_OBS_HASH_TABLE(hh, &data->named_canvases, canvas);
-	FREE_OBS_HASH_TABLE(hh_uuid, &data->canvases, canvas);
+
+	/* Canvas destruction can be deferred while a GPU mix retains its view.
+	 * Do not destroy canvases_mutex or discard either hash table until all
+	 * canvas-owned mixes have crossed the successful teardown boundary. */
+	struct obs_context_data *ctx, *tmp;
+	HASH_ITER(hh, (struct obs_context_data *)data->named_canvases, ctx, tmp)
+		obs_canvas_destroy((obs_canvas_t *)ctx);
+	HASH_ITER(hh_uuid, (struct obs_context_data *)data->canvases, ctx, tmp)
+		obs_canvas_destroy((obs_canvas_t *)ctx);
+	if (data->canvases || data->named_canvases) {
+		blog(LOG_ERROR, "OBS shutdown deferred because one or more canvases still own retained GPU video mixes.");
+		data->valid = true;
+		return false;
+	}
 
 	os_task_queue_wait(obs->destruction_task_thread);
 
@@ -1201,6 +1231,7 @@ static void obs_free_data(void)
 		bfree(data->protocols.array[i]);
 	da_free(data->protocols);
 	da_free(data->sources_to_tick);
+	return true;
 }
 
 static const char *obs_signals[] = {
@@ -1544,6 +1575,23 @@ void obs_shutdown(void)
 	stop_audio();
 	stop_hotkeys();
 
+	/*
+	 * Destroy data objects and their encoders while plugin code is still
+	 * loaded. A GPU lane may retain an encoder reference after an unregister
+	 * failure; in that case stop shutdown before unloading the backend module
+	 * or destroying the registries that its cleanup callback still needs.
+	 */
+	if (!obs_free_data()) {
+		blog(LOG_ERROR, "OBS shutdown retained its core context until GPU encoder cleanup can complete.");
+		return;
+	}
+	obs_free_audio();
+	if (!obs_free_video()) {
+		blog(LOG_ERROR,
+		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
+		return;
+	}
+
 	module = obs->first_module;
 	while (module) {
 		struct obs_module *next = module->next;
@@ -1560,13 +1608,6 @@ void obs_shutdown(void)
 	}
 	obs->first_disabled_module = NULL;
 
-	obs_free_data();
-	obs_free_audio();
-	if (!obs_free_video()) {
-		blog(LOG_ERROR,
-		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
-		return;
-	}
 	os_task_queue_destroy(obs->destruction_task_thread);
 	obs_free_hotkeys();
 	obs_free_graphics();
