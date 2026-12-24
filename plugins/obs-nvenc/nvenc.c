@@ -3655,8 +3655,6 @@ static void *nvenc_output_thread(void *data)
 					bool output_failed;
 					bool eos_sent;
 					bool submit_eos_requested;
-					size_t next_bitstream;
-					size_t cur_bitstream;
 
 					pthread_mutex_lock(&enc->output_mutex);
 					buffers_queued = enc->buffers_queued;
@@ -3670,20 +3668,17 @@ static void *nvenc_output_thread(void *data)
 					output_failed = enc->output_failed;
 					eos_sent = enc->eos_sent;
 					submit_eos_requested = enc->submit_eos_requested;
-					next_bitstream = enc->next_bitstream;
-					cur_bitstream = enc->cur_bitstream;
 					enc->pipeline_stats.completion_timeouts++;
 					pthread_mutex_unlock(&enc->output_mutex);
 
 					error("NVENC completion event timed out after 20 seconds: bitstream=%zu input_surface=%zu "
 					      "buffers_queued=%d output_pending=%u queued_requests=%zu submit_processing=%s "
-					      "eos_sent=%s submit_eos_requested=%s next_bitstream=%zu cur_bitstream=%zu "
+					      "eos_sent=%s submit_eos_requested=%s "
 					      "submissions_accepted=%llu completion_signalled=%llu packets_produced=%llu "
 					      "empty_outputs=%llu output_failed=%s.",
 					      waited_bitstream_index, waited_input_surface_index, buffers_queued, output_pending,
 					      queued_requests, submit_processing ? "true" : "false",
 					      eos_sent ? "true" : "false", submit_eos_requested ? "true" : "false",
-					      next_bitstream, cur_bitstream,
 					      (unsigned long long)submissions_accepted,
 					      (unsigned long long)completion_events_signalled,
 					      (unsigned long long)packets_produced, (unsigned long long)empty_outputs,
