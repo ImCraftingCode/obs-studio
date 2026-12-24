@@ -1010,6 +1010,8 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 	const uint64_t callback_max_us = lane->callback_time_ns_max / 1000;
 	const uint64_t service_max_us = lane->worker_service_time_ns_max / 1000;
 	const uint64_t service_samples = lane->worker_service_time_samples;
+	const uint64_t backpressure_drops = lane->backpressure_drops;
+	const uint64_t last_backpressure_drop_sequence = lane->last_backpressure_drop_sequence;
 
 	if (!lane->overflowed && !lane->failed) {
 		if (queue_saturation)
@@ -1031,13 +1033,48 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
 		     "GPU encoder lane '%s' entering draining failure: reason='%s' source_sequence=%llu "
 		     "available=%zu queued=%zu retired=%zu dispatcher_owned=%u leased_capacity=%u/%u shared_lane_reserve=%zu "
 		     "worker_processing=%s queue_peak=%u callback_us(avg/max)=%llu/%llu "
-		     "service_us(avg/max)=%llu/%llu service_samples=%llu.",
+		     "service_us(avg/max)=%llu/%llu service_samples=%llu admission_drops=%llu last_drop_sequence=%llu.",
 		     encoder_name, reason ? reason : "(unspecified)",
 		     (unsigned long long)sequence, available, queued, retired, surface_dispatching, leased_capacity,
 		     GPU_ENCODE_LANE_MAX_TEXTURES, shared_reserve, worker_processing ? "true" : "false",
 		     queue_peak, (unsigned long long)callback_avg_us, (unsigned long long)callback_max_us,
 		     (unsigned long long)service_avg_us, (unsigned long long)service_max_us,
-		     (unsigned long long)service_samples);
+		     (unsigned long long)service_samples, (unsigned long long)backpressure_drops,
+		     (unsigned long long)last_backpressure_drop_sequence);
+	}
+}
+
+/*
+ * Pool exhaustion is not automatically an encoder failure. A frame is
+ * accepted for a lane only after a dedicated surface credit is reserved.
+ * When no credit exists, explicitly account for this unaccepted source frame
+ * and keep the lane alive so it can resume as soon as a completion returns a
+ * surface. Log periodically rather than flooding logs during sustained load.
+ */
+static void mark_lane_backpressure_drop(struct obs_gpu_encoder_lane *lane, uint64_t sequence)
+{
+	if (!lane)
+		return;
+
+	uint64_t drops = 0;
+	bool report = false;
+	const char *encoder_name;
+	pthread_mutex_lock(&lane->mutex);
+	if (!lane->overflowed && !lane->failed) {
+		drops = ++lane->backpressure_drops;
+		lane->last_backpressure_drop_sequence = sequence;
+		lane->completed_sequence = sequence;
+		report = drops == 1 || (drops % 60) == 0;
+	}
+	encoder_name = lane->encoder ? lane->encoder->context.name : "(released)";
+	pthread_mutex_unlock(&lane->mutex);
+
+	if (report) {
+		blog(LOG_WARNING,
+		     "GPU encoder lane '%s' did not admit source frame %llu because all bounded texture credits were occupied. "
+		     "The recording lane remains active; this is unaccepted backpressure, not an encoder failure "
+		     "(total admission drops=%llu).",
+		     encoder_name, (unsigned long long)sequence, (unsigned long long)drops);
 	}
 }
 
@@ -1085,9 +1122,14 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	if (!try_acquire_lane_surface(video, lane, &surface, source->sequence, &eligible)) {
 		if (!eligible)
 			return true;
-		mark_lane_overflow(lane, source->sequence,
-				   "This encoder's isolated GPU texture pool is saturated. Its accepted frames will drain before it is stopped.", true);
-		return false;
+		/*
+		 * No lane surface is available and the preallocated mix reserve is
+		 * exhausted. Do not stop the encoder for ordinary queue pressure:
+		 * reject this source frame before it is accepted, account for it, and
+		 * let later frames resume when an NVENC completion returns a credit.
+		 */
+		mark_lane_backpressure_drop(lane, source->sequence);
+		return true;
 	}
 
 	IDXGIKeyedMutex *keyed_mutex = (IDXGIKeyedMutex *)surface.dispatch_mutex;
@@ -1180,9 +1222,8 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	}
 	if (lane->available.size < sizeof(surface)) {
 		pthread_mutex_unlock(&lane->mutex);
-		mark_lane_overflow(lane, source->sequence,
-				   "This encoder's isolated GPU texture pool is saturated. Its accepted frames will drain before it is stopped.", true);
-		return false;
+		mark_lane_backpressure_drop(lane, source->sequence);
+		return true;
 	}
 	deque_pop_front(&lane->available, &surface, sizeof(surface));
 	pthread_mutex_unlock(&lane->mutex);

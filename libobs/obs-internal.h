@@ -382,6 +382,9 @@ struct obs_gpu_encoder_lane {
 	uint64_t dispatch_failures;
 	uint64_t queue_saturations;
 	uint64_t callback_failures;
+	/* Input frames not admitted because this lane had no free texture credit. */
+	uint64_t backpressure_drops;
+	uint64_t last_backpressure_drop_sequence;
 	size_t dispatch_references;
 	uint32_t surface_capacity;
 	uint32_t surface_dispatching;
