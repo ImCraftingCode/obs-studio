@@ -3397,15 +3397,9 @@ extern obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video,
 
 static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane *lane)
 {
-	if (!lane)
-		return false;
-	if (!lane->preallocated_pool)
-		return true;
-
-	pthread_mutex_lock(&lane->mutex);
-	const bool has_retired_textures = lane->retired.size || lane->queue.size;
-	pthread_mutex_unlock(&lane->mutex);
-	return has_retired_textures;
+	/* Preallocated Windows lanes transfer safe surfaces back to the pool and
+	 * defer retired-surface destruction until mix teardown. */
+	return lane && !lane->preallocated_pool;
 }
 
 bool start_gpu_encode(obs_encoder_t *encoder)
