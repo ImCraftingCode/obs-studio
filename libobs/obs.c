@@ -3568,26 +3568,19 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	obs_encoder_t *lane_encoder_ref = NULL;
 
-	if (!encoder->gpu_texture_cleanup_failed) {
-		/*
-		 * The backend retry worker can finish between the drain callback and
-		 * stop_gpu_encode() publishing gpu_texture_cleanup_failed. The lane has
-		 * already been removed from active dispatcher snapshots at that point.
-		 * Latch the completion request; stop_gpu_encode() consumes it after
-		 * publishing the retained-lane state.
-		 */
-		struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
-		if (lane && video->gpu_encoder_mutex_initialized) {
-			pthread_mutex_lock(&video->gpu_encoder_mutex);
-			const bool lane_detached = da_find(video->gpu_encoder_lanes, &lane, 0) == DARRAY_INVALID;
-			pthread_mutex_unlock(&video->gpu_encoder_mutex);
-			if (lane_detached)
-				encoder->gpu_texture_cleanup_clear_requested = true;
-		}
+\tbool stop_pending = false;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	stop_pending = encoder->gpu_encode_stop_pending;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	if (stop_pending) {
+		encoder->gpu_texture_cleanup_clear_requested = true;
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 		return;
 	}
-
+	if (!encoder->gpu_texture_cleanup_failed) {
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return;
+	}
 	encoder->gpu_texture_cleanup_clear_requested = false;
 	if (encoder->gpu_texture_cleanup_failed) {
 		struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
@@ -3624,7 +3617,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			blog(LOG_ERROR, "GPU texture cleanup failure accounting underflow for encoder '%s'.",
 			     encoder->context.name);
 		}
-		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0;
+		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0 ||\n\t\t\t\t\t\t video->gpu_encoder_dispatcher_cleanup_failed;
 
 		/* The source pool and dispatcher device back every retired lane. Release
 		 * them only after every backend has confirmed that its registrations are gone. */
@@ -3868,7 +3861,6 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	encoder->gpu_encode_stop_pending = false;
 
 	if (!cleanup_success) {
 		if (!encoder->gpu_texture_cleanup_failed) {
@@ -3919,8 +3911,6 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		if (graphics_cleanup)
 			obs_leave_graphics();
 	}
-	cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
-	encoder->gpu_texture_cleanup_clear_requested = false;
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 
 	if (!cleanup_success && !worker_joined) {
@@ -3936,8 +3926,14 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		const bool dispatcher_joined = stop_gpu_encoding_thread(video);
 		if (!dispatcher_joined) {
 			pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+			video->gpu_encoder_dispatcher_cleanup_failed = true;
 			video->gpu_encoder_cleanup_failed = true;
 			video->gpu_encoder_teardown = true;
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			encoder->gpu_encode_stop_pending = false;
+			cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
+			encoder->gpu_texture_cleanup_clear_requested = false;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 			obs_encoder_set_last_error(
 				encoder, "The GPU fan-out dispatcher did not stop cleanly; its resources have been retained.");
@@ -3960,6 +3956,14 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		video->gpu_encoder_teardown = false;
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	}
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	encoder->gpu_encode_stop_pending = false;
+	cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
+	encoder->gpu_texture_cleanup_clear_requested = false;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 
 	if (cleanup_clear_requested)
 		obs_encoder_clear_gpu_texture_cleanup_failure(encoder);

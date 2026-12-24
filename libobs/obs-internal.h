@@ -486,6 +486,8 @@ struct obs_core_video_mix {
 	bool gpu_encode_thread_initialized;
 	bool gpu_encode_thread_exited;
 	bool gpu_encoder_cleanup_failed;
+	/* Kept separate from per-lane cleanup failures so a lane retry cannot clear a dispatcher failure. */
+	bool gpu_encoder_dispatcher_cleanup_failed;
 	uint32_t gpu_encoder_cleanup_failures;
 	volatile bool gpu_encode_stop;
 
