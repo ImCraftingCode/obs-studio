@@ -287,6 +287,16 @@ static bool lane_remove_inflight(struct obs_gpu_encoder_lane *lane, uint64_t seq
 
 static void lane_retire_inflight_frames(struct obs_gpu_encoder_lane *lane)
 {
+	/*
+	 * An asynchronous encoder owns these surfaces until its completion worker
+	 * returns them. Do not erase the core lease here: stop_gpu_encode() invokes
+	 * the backend drain hook after this worker stops, and that hook must still
+	 * be able to complete or explicitly retire each lease. If drain fails, the
+	 * libobs cleanup-failure path retains the lane and its textures.
+	 */
+	if (lane->encoder && lane->encoder->info.async_texture_release)
+		return;
+
 	struct obs_tex_frame frame;
 	while (lane->inflight.size >= sizeof(frame)) {
 		deque_pop_front(&lane->inflight, &frame, sizeof(frame));

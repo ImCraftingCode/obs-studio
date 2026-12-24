@@ -501,30 +501,39 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 	if (!input->busy || !input->lease_id)
 		return false;
 
+	bool d3d11_ownership_returned = true;
 	if (input->mapped_res) {
 		NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, input->mapped_res);
 		if (NV_FAILED(status)) {
 			nv_failed(enc->encoder, status, __FUNCTION__, "nvEncUnmapInputResource(shared D3D11 cancel)");
 			reusable = false;
+			d3d11_ownership_returned = false;
 		} else {
 			input->mapped_res = NULL;
 		}
 	}
 
-	if (reusable) {
+	/*
+	 * A failed submission still returns the keyed mutex when NVENC has
+	 * successfully unmapped the input. The core will retire (not reuse) that
+	 * texture, but releasing the mutex gives teardown a known ownership
+	 * boundary. If unmap failed, leave the resource locked and retained.
+	 */
+	if (d3d11_ownership_returned) {
 		HRESULT hr = input->km->lpVtbl->ReleaseSync(input->km, input->next_key);
 		if (hr != S_OK) {
 			d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after external input cancel", hr);
 			reusable = false;
+			d3d11_ownership_returned = false;
 		}
 	}
 
 	const uint64_t lease_id = input->lease_id;
-	if (reusable) {
+	if (reusable || d3d11_ownership_returned) {
 		/*
-		 * Publish the input slot as free before releasing the core lease. The
-		 * core may wake its lane worker as soon as the lease enters the
-		 * available queue, so the backend slot must already be reusable then.
+		 * Publish the backend slot state before releasing the core lease. The
+		 * lane may immediately wake and reuse a returned surface, or move a
+		 * retired surface into its teardown list.
 		 */
 		pthread_mutex_lock(&enc->output_mutex);
 		input->busy = false;
@@ -536,7 +545,7 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 
 	const bool released = obs_encoder_release_gpu_texture(enc->encoder, lease_id, input->next_key, reusable);
 	if (!released) {
-		if (reusable) {
+		if (reusable || d3d11_ownership_returned) {
 			pthread_mutex_lock(&enc->output_mutex);
 			input->busy = true;
 			input->lease_id = lease_id;
