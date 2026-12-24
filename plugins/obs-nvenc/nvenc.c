@@ -4209,11 +4209,14 @@ static void *nvenc_texture_cleanup_retry_thread(void *data)
 {
 	struct nvenc_data *enc = data;
 	os_set_thread_name("NVENC texture cleanup retry");
+	uint32_t retry_delay_ms = 250;
 
 	for (;;) {
 		if (nvenc_abort_texture_pipeline(enc) && nvenc_retry_texture_resources(enc))
 			break;
-		os_sleep_ms(250);
+		os_sleep_ms(retry_delay_ms);
+		if (retry_delay_ms < 5000)
+			retry_delay_ms = retry_delay_ms > 2500 ? 5000 : retry_delay_ms * 2;
 	}
 
 	pthread_mutex_lock(&enc->output_mutex);
@@ -4221,6 +4224,7 @@ static void *nvenc_texture_cleanup_retry_thread(void *data)
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
+	enc->texture_cleanup_failed = false;
 	obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
 	return NULL;
 }

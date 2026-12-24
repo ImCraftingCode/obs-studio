@@ -3542,6 +3542,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			obs_leave_graphics();
 		} else {
+			video->gpu_encoder_dispatcher_cleanup_failed = true;
 			video->gpu_encoder_cleanup_failed = true;
 			video->gpu_encoder_teardown = true;
 		}
