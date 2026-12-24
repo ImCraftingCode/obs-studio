@@ -345,12 +345,30 @@ static void *gpu_encoder_lane_thread(void *data)
 			profile_start(profile_name);
 			if (!lane_prepare_frame(lane, &frame)) {
 				/* No callback acquired this lane surface. Return it at the same key. */
+#ifdef _WIN32
+				pthread_mutex_lock(&lane->video->gpu_encoder_mutex);
+#endif
 				pthread_mutex_lock(&lane->mutex);
+#ifdef _WIN32
+				if (lane->preallocated_pool && !lane->queue.size) {
+					while (lane->surface_capacity > GPU_ENCODE_LANE_INITIAL_TEXTURES &&
+					       lane->available.size >= sizeof(frame)) {
+						struct obs_tex_frame excess = {0};
+						deque_pop_back(&lane->available, &excess, sizeof(excess));
+						deque_push_back(&lane->video->gpu_encoder_lane_avail_queue, &excess,
+								 sizeof(excess));
+						lane->surface_capacity--;
+					}
+				}
+#endif
 				lane->worker_processing = false;
 				deque_push_back(&lane->available, &frame, sizeof(frame));
 				lane->completed_sequence = frame.sequence;
 				pthread_cond_broadcast(&lane->cond);
 				pthread_mutex_unlock(&lane->mutex);
+#ifdef _WIN32
+				pthread_mutex_unlock(&lane->video->gpu_encoder_mutex);
+#endif
 				profile_end(profile_name);
 				profile_reenable_thread();
 				continue;
