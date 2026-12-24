@@ -2914,24 +2914,8 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	*pending_texture_index = SIZE_MAX;
 	*retention_failed = false;
 
-	struct timespec deadline = {0};
-	if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
-		error("Unable to establish a deadline for NVENC input-retention backpressure.");
-		obs_encoder_set_last_error(enc->encoder,
-					   "NVENC could not establish a bounded input-retention wait. Recording was stopped.");
-		*retention_failed = true;
-		return false;
-	}
-	deadline.tv_sec += NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS / 1000U;
-	deadline.tv_nsec += (long)(NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS % 1000U) * 1000000L;
-	if (deadline.tv_nsec >= 1000000000L) {
-		deadline.tv_sec++;
-		deadline.tv_nsec -= 1000000000L;
-	}
-
 	const uint64_t wait_start_ns = os_gettime_ns();
 	bool wait_started = false;
-	bool timed_out = false;
 	int wait_error = 0;
 
 	pthread_mutex_lock(&enc->output_mutex);
@@ -2959,6 +2943,16 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 					enc->pipeline_stats.retention_wait_ns_max = wait_ns;
 				enc->pipeline_stats.retention_wait_samples++;
 			}
+
+			size_t busy_pending_slots = 0;
+			for (size_t i = 0; i < enc->pending_textures.num; i++)
+				busy_pending_slots += enc->pending_textures.array[i].busy ? 1U : 0U;
+			const int recovered_in_flight_limit = enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
+			if (!enc->submit_queue.num && !enc->submit_processing && !busy_pending_slots &&
+			    enc->buffers_queued <= recovered_in_flight_limit && enc->output_pending <= 1 &&
+			    !enc->output_processing)
+				enc->retention_stall_started_ns = 0;
+
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
 		}
@@ -2968,6 +2962,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 				continue;
 			enc->pending_textures.array[i].busy = true;
 			*pending_texture_index = i;
+
 			if (wait_started) {
 				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
 				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
@@ -2975,6 +2970,16 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 					enc->pipeline_stats.retention_wait_ns_max = wait_ns;
 				enc->pipeline_stats.retention_wait_samples++;
 			}
+
+			size_t busy_pending_slots = 0;
+			for (size_t pending = 0; pending < enc->pending_textures.num; pending++)
+				busy_pending_slots += enc->pending_textures.array[pending].busy ? 1U : 0U;
+			const int recovered_in_flight_limit = enc->buf_count / 2U > 0 ? (int)(enc->buf_count / 2U) : 1;
+			if (!enc->submit_queue.num && !enc->submit_processing &&
+			    busy_pending_slots <= 1U && enc->buffers_queued <= recovered_in_flight_limit &&
+			    enc->output_pending <= 1 && !enc->output_processing)
+				enc->retention_stall_started_ns = 0;
+
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
 		}
@@ -2983,19 +2988,42 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			wait_started = true;
 			enc->pipeline_stats.input_slots_unavailable++;
 			enc->pipeline_stats.deferred_frame_queue_exhausted++;
+			if (!enc->retention_stall_started_ns)
+				enc->retention_stall_started_ns = os_gettime_ns();
 		}
 
-		if (timed_out)
+		const uint64_t now_ns = os_gettime_ns();
+		const uint64_t stalled_ns = now_ns - enc->retention_stall_started_ns;
+		const uint64_t timeout_ns = (uint64_t)NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS * 1000000ULL;
+		if (stalled_ns >= timeout_ns) {
+			wait_error = ETIMEDOUT;
 			break;
+		}
+
+		const uint64_t remaining_ns = timeout_ns - stalled_ns;
+		struct timespec deadline = {0};
+		if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+			wait_error = EINVAL;
+			break;
+		}
+		deadline.tv_sec += (time_t)(remaining_ns / 1000000000ULL);
+		deadline.tv_nsec += (long)(remaining_ns % 1000000000ULL);
+		if (deadline.tv_nsec >= 1000000000L) {
+			deadline.tv_sec++;
+			deadline.tv_nsec -= 1000000000L;
+		}
 
 		wait_error = pthread_cond_timedwait(&enc->output_cond, &enc->output_mutex, &deadline);
 		if (wait_error == ETIMEDOUT)
-			timed_out = true;
+			wait_error = 0; /* Recheck the monotonic episode deadline, not the wall clock. */
 		else if (wait_error != 0)
-			timed_out = true;
+			break;
 	}
 
 	const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
+	const uint64_t stalled_ns = enc->retention_stall_started_ns
+				    ? os_gettime_ns() - enc->retention_stall_started_ns
+				    : wait_ns;
 	enc->pipeline_stats.retention_wait_ns_total += wait_ns;
 	if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
 		enc->pipeline_stats.retention_wait_ns_max = wait_ns;
@@ -3023,16 +3051,16 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
-	error("NVENC input retention wait failed: deadline_ms=%u elapsed_ms=%llu wait_error=%d "
+	error("NVENC input retention wait failed: deadline_ms=%u episode_elapsed_ms=%llu callback_wait_ms=%llu wait_error=%d "
 	      "input_slots=%zu/%u deferred_slots=%zu/%zu queued_requests=%zu buffers_queued=%d "
 	      "output_pending=%u output_processing=%s submit_processing=%s output_failed=%s "
 	      "completion_timeouts=%llu completion_errors=%llu submission_errors=%llu.",
-	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, (unsigned long long)(wait_ns / 1000000ULL), wait_error,
-	      busy_input_slots, enc->input_surface_count, busy_deferred_slots, enc->pending_textures.num,
-	      queued_requests, buffers_queued, output_pending, output_processing ? "true" : "false",
-	      submit_processing ? "true" : "false", output_failed ? "true" : "false",
-	      (unsigned long long)completion_timeouts, (unsigned long long)completion_errors,
-	      (unsigned long long)submission_errors);
+	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, (unsigned long long)(stalled_ns / 1000000ULL),
+	      (unsigned long long)(wait_ns / 1000000ULL), wait_error, busy_input_slots, enc->input_surface_count,
+	      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
+	      output_processing ? "true" : "false", submit_processing ? "true" : "false",
+	      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
+	      (unsigned long long)completion_errors, (unsigned long long)submission_errors);
 
 	if (wait_error == ETIMEDOUT) {
 		obs_encoder_set_last_error(
