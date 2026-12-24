@@ -3435,7 +3435,8 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	 * before the UI can start an output. Do not fall back to allocating them
 	 * on the synchronous output-start path if initialization failed.
 	 */
-	if (success && (!video->gpu_encoder_preinitialized || !video->gpu_encode_thread_initialized)) {
+	if (success && (!video->gpu_encoder_preinitialized || !video->gpu_encode_thread_initialized ||
+			   video->gpu_encode_thread_exited)) {
 		obs_encoder_set_last_error(
 			encoder, "The D3D11 GPU dispatcher could not be initialized during video-mix setup.");
 		success = false;
