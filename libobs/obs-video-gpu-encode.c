@@ -173,16 +173,16 @@ static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_fr
 	gs_texture_t *tex_uv = NULL;
 
 	memset(frame, 0, sizeof(*frame));
+	bool created = false;
 	if (info->format == VIDEO_FORMAT_P010) {
-		if (!gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
-					    GS_RENDER_TARGET | GS_SHARED_KM_TEX))
-			return false;
-	} else if (!gs_texture_create_nv12(&tex, &tex_uv, info->width, info->height,
-					   GS_RENDER_TARGET | GS_SHARED_KM_TEX)) {
-		return false;
+		created = gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
+						 GS_RENDER_TARGET | GS_SHARED_KM_TEX);
+	} else {
+		created = gs_texture_create_nv12(&tex, &tex_uv, info->width, info->height,
+						GS_RENDER_TARGET | GS_SHARED_KM_TEX);
 	}
 
-	if (!tex || !tex_uv) {
+	if (!created || !tex || !tex_uv) {
 		if (tex)
 			gs_texture_destroy(tex);
 		if (tex_uv && tex_uv != tex)
@@ -316,7 +316,7 @@ static void *gpu_encoder_lane_thread(void *data)
 			bool success = false;
 			bool texture_returned = false;
 			bool frame_submitted = false;
-			uint64_t next_key = frame.lock_key;
+			uint64_t next_key = frame.lock_key + 1;
 			const uint64_t encode_start_ns = os_gettime_ns();
 
 			packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
