@@ -557,7 +557,11 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 
 enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *packet)
 {
-	if (!mux || !packet || !packet->data || !packet->size || mux->finalised || !mux->header_written)
+	if (!mux)
+		return MP4_MUX_SUBMIT_ERROR;
+	const bool previous_failure = mux->mux_failed || mux->io_failed || (mux->avio && mux->avio->error < 0);
+	if (!packet || !packet->data || !packet->size ||
+	    !mp4_mux_can_accept_packet(mux->finalised, mux->header_written, previous_failure))
 		return mp4_mux_submit_error(mux);
 
 	struct mp4_mux_track *track = mp4_mux_find_track(mux, packet);
@@ -660,7 +664,8 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 
 bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name)
 {
-	if (!mux || !mux->format || mux->finalised || !name || dts_usec < 0)
+	if (!mux || !mux->format || mux->finalised || mux->mux_failed || mux->io_failed ||
+	    (mux->avio && mux->avio->error < 0) || !name || dts_usec < 0)
 		return false;
 
 	AVChapter *chapter = av_mallocz(sizeof(*chapter));

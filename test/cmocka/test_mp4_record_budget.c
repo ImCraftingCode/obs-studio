@@ -69,6 +69,15 @@ static void previous_mux_or_storage_failure_skips_trailer(void **state)
 	assert_false(mp4_mux_should_write_trailer(true, true));
 }
 
+static void muxer_packet_admission_stops_after_failure(void **state)
+{
+	(void)state;
+	assert_true(mp4_mux_can_accept_packet(false, true, false));
+	assert_false(mp4_mux_can_accept_packet(true, true, false));
+	assert_false(mp4_mux_can_accept_packet(false, false, false));
+	assert_false(mp4_mux_can_accept_packet(false, true, true));
+}
+
 static void budget_arithmetic_rejects_over_limit_inputs(void **state)
 {
 	(void)state;
@@ -89,6 +98,7 @@ int main(void)
 		cmocka_unit_test(clean_recordings_write_trailer),
 		cmocka_unit_test(fragmented_only_recording_skips_trailer),
 		cmocka_unit_test(previous_mux_or_storage_failure_skips_trailer),
+		cmocka_unit_test(muxer_packet_admission_stops_after_failure),
 		cmocka_unit_test(budget_arithmetic_rejects_over_limit_inputs),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);

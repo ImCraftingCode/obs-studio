@@ -12,3 +12,8 @@ static inline bool mp4_mux_should_write_trailer(bool skip_finalisation, bool pre
 {
 	return !skip_finalisation && !previous_failure;
 }
+
+static inline bool mp4_mux_can_accept_packet(bool finalised, bool header_written, bool previous_failure)
+{
+	return !finalised && header_written && !previous_failure;
+}
