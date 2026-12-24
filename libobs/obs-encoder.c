@@ -1932,6 +1932,26 @@ void obs_encoder_signal_failure(obs_encoder_t *encoder)
 	if (!obs_encoder_valid(encoder, "obs_encoder_signal_failure"))
 		return;
 
+	/*
+	 * When failure originates inside this encoder's own lane callback, close
+	 * that lane to new fan-out immediately. The deferred stop task still owns
+	 * lifecycle/flush work; marking overflow (not failed) lets the lane worker
+	 * continue draining descriptors already accepted into its queue.
+	 */
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (lane) {
+		pthread_mutex_lock(&lane->mutex);
+		if (lane->thread_started && pthread_equal(pthread_self(), lane->thread)) {
+			lane->overflowed = true;
+			lane->stop_pending = true;
+			if (!lane->failure_reason)
+				lane->failure_reason = "The encoder reported a fatal error from its isolated GPU lane.";
+			lane->failure_reported = true;
+			pthread_cond_broadcast(&lane->cond);
+		}
+		pthread_mutex_unlock(&lane->mutex);
+	}
+
 	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
 	if (!ref)
 		return;
