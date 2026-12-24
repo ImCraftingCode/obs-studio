@@ -2680,7 +2680,7 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 }
 
 /* Only the submission worker waits here; producer and render threads enqueue retained work. */
-static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
+bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
 {
 	if (!enc || !input_surface_index)
 		return false;

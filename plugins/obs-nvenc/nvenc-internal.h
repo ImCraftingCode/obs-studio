@@ -407,6 +407,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
 		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
 bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
+bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
 #ifdef _WIN32
 bool nvenc_acquire_pending_texture_slot(struct nvenc_data *enc, size_t *pending_texture_index);
