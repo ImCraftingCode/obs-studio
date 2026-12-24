@@ -3507,10 +3507,6 @@ static bool wait_gpu_encode_sequence(struct obs_core_video_mix *video, uint64_t 
 void stop_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
-	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
-	if (!lane)
-		return;
-
 	bool was_active = false;
 	uint64_t drain_sequence = 0;
 
@@ -3520,6 +3516,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	 * The final sequence boundary is captured after those producers leave.
 	 */
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (!lane) {
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return;
+	}
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	if (da_find(video->gpu_encoder_lanes, &lane, 0) == DARRAY_INVALID) {
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
