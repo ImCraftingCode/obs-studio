@@ -181,7 +181,7 @@ Stopping one lane must not wait for unrelated lane workers. The shared dispatche
 
 Do not hold the global lifecycle mutex while waiting for a lane worker, the dispatcher, a graphics operation, a plugin callback, or a thread join. Use explicit lane state and references to keep objects alive while waits occur. Lock ordering must be documented and consistent.
 
-The existing `stop_gpu_encode` synchronous contract must be audited against its callers. Its drain wait must not run on the render thread or Qt UI thread. User-triggered output stop must route the wait through the appropriate output/control worker. If a current caller can be the UI thread, that caller path needs a deferred completion design; moving the wait to a different function without moving the execution context is not a fix.
+The existing `stop_gpu_encode` drain remains synchronous, but the ordinary output shutdown route runs it on OBS's detached end-of-data-capture worker. Stop requests made from any GPU lane worker are deferred through OBS's destroy-task queue so a callback from lane A cannot synchronously join or wait for lane B. Direct API callers outside the ordinary output path still require thread-affinity verification; the API itself does not currently make every arbitrary caller asynchronous.
 
 ### 8. Telemetry
 
@@ -241,7 +241,7 @@ The current source tree implements the design as follows:
 - The Windows source and lane pools are prepared with the video mix. NVENC's D3D11 encoder descriptors declare `texture_handle_only`, so output start only leases existing lane surfaces and starts a worker; it does not allocate a new D3D11 texture pool.
 - The NVENC lane stop hook releases cached shared-handle COM references before returning the lane's surfaces to the mix-wide pool. Internal NVENC input/bitstream resources are flushed and destroyed later through the encoder's normal teardown sequence.
 - Lane saturation is isolated to that lane. Shared source-pool exhaustion is mix-wide. A new recording can clear the source-overflow state only after all accepted sequences and all source surfaces have reached a verified drained boundary; otherwise startup fails rather than silently resuming with reduced capacity.
-- The normal output shutdown route drains on OBS's detached end-of-data-capture worker. The lane worker never joins itself; a stop requested from its own packet callback is deferred through OBS's task queue. UI/render-thread stop affinity still requires verification for non-standard direct API callers.
+- The normal output shutdown route drains on OBS's detached end-of-data-capture worker. The lane worker never joins itself. A stop requested from any GPU lane packet callback is deferred through OBS's task queue, including a request to stop a different encoder's lane. UI/render-thread stop affinity still requires verification for non-standard direct API callers.
 
 ## Verification status and remaining work
 
