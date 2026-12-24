@@ -188,10 +188,13 @@ struct nvenc_pipeline_stats {
 	uint64_t texture_callback_failures;
 	uint64_t input_slots_unavailable;
 	uint64_t deferred_frames_queued;
+	uint64_t deferred_frames_promoted;
 	uint64_t deferred_frame_queue_exhausted;
 	uint64_t keyed_mutex_timeouts;
 	uint64_t keyed_mutex_failures;
 	uint64_t requests_queued;
+	uint64_t submission_requests_started;
+	uint64_t encode_picture_attempts;
 	uint64_t submissions_accepted;
 	uint64_t submissions_need_more_input;
 	uint64_t submissions_busy;
