@@ -1110,11 +1110,9 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 	 * return before the stop path drains and destroys the encoder context.
 	 */
 	if (obs_is_gpu_encoder_lane_thread()) {
-		bool found = false;
 		pthread_mutex_lock(&encoder->callbacks_mutex);
 		idx = get_callback_idx(encoder, new_packet, param);
 		if (idx != DARRAY_INVALID) {
-			found = true;
 			last = encoder->callbacks.num == 1;
 			da_erase(encoder->callbacks, idx);
 		}
@@ -1122,8 +1120,6 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 
 		if (last)
 			defer_encoder_stop_from_gpu_lane(encoder);
-		else if (found)
-			encoder->encoder_packet_times.num = 0;
 		return;
 	}
 
