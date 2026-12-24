@@ -905,12 +905,16 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		}
 	}
 
+	unsigned short version_major = 0;
+	unsigned short version_minor = 0;
 	if (update_settings(obsqsv, settings)) {
 		/* oneVPL's shared D3D11 allocator and encoder reference count are
 		 * process-wide. Serialize construction only, not EncodeFrameAsync. */
 		pthread_mutex_lock(&g_QsvLock);
 		obsqsv->context = qsv_encoder_open(&obsqsv->params, codec, useTexAlloc);
 		qsv_encoder_version(&g_verMajor, &g_verMinor);
+		version_major = g_verMajor;
+		version_minor = g_verMinor;
 		pthread_mutex_unlock(&g_QsvLock);
 
 		if (obsqsv->context == NULL)
@@ -927,7 +931,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 	blog(LOG_INFO,
 	     "\tmajor:          %d\n"
 	     "\tminor:          %d",
-	     g_verMajor, g_verMinor);
+	     version_major, version_minor);
 
 	if (!obsqsv->context) {
 		obs_qsv_destroy_uninitialized(obsqsv);
