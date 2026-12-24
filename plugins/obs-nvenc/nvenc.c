@@ -3518,17 +3518,17 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	if (!enc || !enc->submit_thread_started)
 		return true;
 
+	if (pthread_equal(pthread_self(), enc->submit_thread)) {
+		error("NVENC submission worker cannot stop itself.");
+		return false;
+	}
+
 	pthread_mutex_lock(&enc->output_mutex);
 	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 	enc->submit_stop = true;
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
-
-	if (pthread_equal(pthread_self(), enc->submit_thread)) {
-		error("NVENC submission worker cannot join itself.");
-		return false;
-	}
 
 	int ret = pthread_join(enc->submit_thread, NULL);
 	if (ret != 0) {
