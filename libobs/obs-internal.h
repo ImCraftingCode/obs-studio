@@ -362,6 +362,7 @@ struct obs_gpu_encoder_lane {
 	bool failure_reported;
 	bool cleanup_failed;
 	bool worker_processing;
+	bool native_pool;
 	const char *failure_reason;
 	uint64_t stop_sequence;
 	uint64_t dispatched_sequence;
@@ -412,6 +413,7 @@ struct obs_core_video_mix {
 	struct deque gpu_encoder_queue;
 	struct deque gpu_encoder_avail_queue;
 	struct deque gpu_encoder_retired_queue;
+	struct deque gpu_encoder_lane_avail_queue;
 	DARRAY(obs_encoder_t *) gpu_encoders;
 	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_lanes;
 	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_retired_lanes;
