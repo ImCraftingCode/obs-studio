@@ -644,17 +644,17 @@ bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane)
 	return true;
 }
 
-void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane)
+obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane)
 {
 	if (!lane)
-		return;
+		return NULL;
 
 	pthread_mutex_lock(&lane->mutex);
 	const bool thread_started = lane->thread_started;
 	pthread_mutex_unlock(&lane->mutex);
 	if (thread_started) {
 		blog(LOG_ERROR, "Refusing to destroy a GPU encoder lane before its worker join completes.");
-		return;
+		return NULL;
 	}
 
 	struct obs_tex_frame frame;
@@ -698,9 +698,10 @@ void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_e
 		pthread_cond_destroy(&lane->cond);
 	if (lane->mutex_initialized)
 		pthread_mutex_destroy(&lane->mutex);
-	if (lane->encoder)
-		obs_encoder_release(lane->encoder);
+	obs_encoder_t *encoder_ref = lane->encoder;
+	lane->encoder = NULL;
 	bfree(lane);
+	return encoder_ref;
 }
 
 static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t sequence, const char *reason)
