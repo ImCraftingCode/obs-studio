@@ -547,10 +547,10 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 
 #ifdef _WIN32
 		/*
-		 * Acquire key zero on first use as well as the returned key on reuse.
-		 * A newly created keyed-mutex texture is not implicitly owned by the
-		 * producer. The dispatcher also tracks this exact resource through its
-		 * opened D3D11 interface, so do not publish a different swapped texture.
+		 * init_gpu_encoding releases the GS constructor's initial key-zero
+		 * acquisition for every shared surface. Acquire that free key on first
+		 * use as well as the returned key on reuse, then publish this same
+		 * resource to the dispatcher through its opened D3D11 interface.
 		 */
 		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
 		if (sync_result != 0) {
