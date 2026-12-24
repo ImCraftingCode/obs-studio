@@ -3470,8 +3470,6 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	}
 
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-	if (lane_encoder_ref)
-		obs_encoder_release(lane_encoder_ref);
 }
 
 void activate_gpu_encode(obs_encoder_t *encoder)
@@ -3594,7 +3592,6 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 
 	bool final_lane = false;
 	bool teardown_dispatcher = false;
-	obs_encoder_t *lane_encoder_ref = NULL;
 	obs_encoder_t *destroyed_lane_encoder_ref = NULL;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
@@ -3610,10 +3607,9 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		lane->cleanup_failed = true;
 		encoder->gpu_lane = lane;
 		da_push_back(video->gpu_encoder_retired_lanes, &lane);
-		if (worker_joined) {
-			lane_encoder_ref = lane->encoder;
-			lane->encoder = NULL;
-		}
+		/* Keep the lane's strong encoder reference with the retired resources.
+		 * The backend may retry unregistering them and still needs a valid encoder
+		 * object when it calls obs_encoder_clear_gpu_texture_cleanup_failure(). */
 		blog(LOG_ERROR,
 		     "Encoder '%s' could not complete its GPU lane cleanup; retaining that lane's textures and the dispatcher device.",
 		     encoder->context.name);
@@ -3671,8 +3667,6 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 			obs_encoder_set_last_error(
 				encoder, "The GPU fan-out dispatcher did not stop cleanly; its resources have been retained.");
-			if (lane_encoder_ref)
-				obs_encoder_release(lane_encoder_ref);
 			if (destroyed_lane_encoder_ref)
 				obs_encoder_release(destroyed_lane_encoder_ref);
 			return;
