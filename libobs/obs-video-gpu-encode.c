@@ -488,17 +488,20 @@ static bool create_gpu_lane_frame(struct obs_core_video_mix *video, struct obs_t
 
 static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t *count)
 {
-	if (video->gpu_encoder_surface_count >= video->gpu_encoder_surface_budget)
-		return false;
-
-	const size_t remaining = video->gpu_encoder_surface_budget - video->gpu_encoder_surface_count;
-	size_t capacity = remaining < GPU_ENCODE_LANE_MAX_TEXTURES ? remaining : GPU_ENCODE_LANE_MAX_TEXTURES;
-	if (capacity < GPU_ENCODE_LANE_MIN_TEXTURES)
-		return false;
-
-	video->gpu_encoder_surface_count += capacity;
-	*count = capacity;
-	return true;
+	bool success = false;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget) {
+		const size_t remaining = video->gpu_encoder_surface_budget - video->gpu_encoder_surface_count;
+		const size_t capacity =
+			remaining < GPU_ENCODE_LANE_MAX_TEXTURES ? remaining : GPU_ENCODE_LANE_MAX_TEXTURES;
+		if (capacity >= GPU_ENCODE_LANE_MIN_TEXTURES) {
+			video->gpu_encoder_surface_count += capacity;
+			*count = capacity;
+			success = true;
+		}
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return success;
 }
 
 struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *video, obs_encoder_t *encoder)
@@ -565,7 +568,12 @@ fail_budget:
 		deque_pop_front(&lane->available, &frame, sizeof(frame));
 		destroy_gpu_frame(&frame);
 	}
-	video->gpu_encoder_surface_count -= surface_count;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (video->gpu_encoder_surface_count >= surface_count)
+		video->gpu_encoder_surface_count -= surface_count;
+	else
+		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 fail:
 	if (lane->cond_initialized)
 		pthread_cond_destroy(&lane->cond);
@@ -663,10 +671,12 @@ void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_e
 		destroy_gpu_frame(&frame);
 	}
 
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	if (video->gpu_encoder_surface_count >= lane->surface_capacity)
 		video->gpu_encoder_surface_count -= lane->surface_capacity;
 	else
 		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 	deque_free(&lane->available);
 	deque_free(&lane->retired);
