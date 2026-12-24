@@ -2388,6 +2388,8 @@ EXPORT size_t obs_encoder_get_frame_size(const obs_encoder_t *encoder);
 /** For audio encoders, returns the mixer index */
 EXPORT size_t obs_encoder_get_mixer_index(const obs_encoder_t *encoder);
 EXPORT bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
+/** Non-blocking audio stats snapshot; false means the snapshot lock was busy. */
+EXPORT bool obs_encoder_try_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
 EXPORT bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 						 struct obs_encoder_video_pipeline_stats *stats);
 EXPORT bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,

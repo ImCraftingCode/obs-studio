@@ -1215,11 +1215,10 @@ void OBSBasicStats::UpdateAudioStats(obs_output_t *stream, obs_output_t *record)
 
 		obs_encoder_t *encoder = entries[i].encoder;
 		struct obs_encoder_audio_stats stats = {};
-		if (!obs_encoder_get_audio_stats(encoder, &stats)) {
-			row.label->setText(QString("%1: audio statistics unavailable.").arg(obs_encoder_get_name(encoder)));
-			row.label->show();
+		/* Never make the Stats dock wait for the audio callback thread. Keep
+		 * the previous row and rate baseline when this refresh is contended. */
+		if (!obs_encoder_try_get_audio_stats(encoder, &stats))
 			continue;
-		}
 
 		const quintptr identity = reinterpret_cast<quintptr>(encoder);
 		const uint32_t sampleRate = obs_encoder_get_sample_rate(encoder);

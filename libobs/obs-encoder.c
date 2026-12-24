@@ -1387,6 +1387,18 @@ bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encode
 	return true;
 }
 
+bool obs_encoder_try_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_try_get_audio_stats") || !stats ||
+	    encoder->info.type != OBS_ENCODER_AUDIO)
+		return false;
+	if (pthread_mutex_trylock((pthread_mutex_t *)&encoder->audio_stats_mutex) != 0)
+		return false;
+	*stats = encoder->audio_stats;
+	pthread_mutex_unlock((pthread_mutex_t *)&encoder->audio_stats_mutex);
+	return true;
+}
+
 bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,
 						    obs_encoder_video_pipeline_stats_cb callback,
 						    void *data)
