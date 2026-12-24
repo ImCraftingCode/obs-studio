@@ -1886,6 +1886,11 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_surface_count = 0;
 	video->gpu_encoder_surface_budget = 0;
 	video->gpu_encoder_source_capacity = 0;
+	video->gpu_encoder_adapter_budget_bytes = 0;
+	video->gpu_encoder_adapter_usage_bytes = 0;
+	video->gpu_encoder_adapter_headroom_bytes = 0;
+	video->gpu_encoder_pool_budget_bytes = 0;
+	video->gpu_encoder_memory_budget_valid = false;
 	da_free(video->gpu_encoder_lanes);
 	da_free(video->gpu_encoder_retired_lanes);
 	da_free(video->gpu_encoders);
