@@ -225,6 +225,7 @@ struct nvenc_data {
 	uint32_t input_surface_count;
 	int buffers_queued;
 	bool submit_thread_started;
+	bool submit_thread_exited; /* Protected by output_mutex. */
 	bool submit_stop;
 	bool submit_processing;
 	bool submit_eos_requested;
@@ -242,6 +243,7 @@ struct nvenc_data {
 	bool iterative_flushing;
 	bool iterative_work_sync_initialized;
 	bool iterative_work_thread_started;
+	bool iterative_work_thread_exited; /* Protected by iterative_work_mutex. */
 	bool iterative_work_stop;
 	bool iterative_encode_requested;
 	bool iterative_encode_in_progress;
@@ -263,6 +265,7 @@ struct nvenc_data {
 	bool async_event_failed;
 	bool output_sync_initialized;
 	bool output_thread_started;
+	bool output_thread_exited; /* Protected by output_mutex. */
 	bool output_stop;
 	bool output_failed;
 	bool output_processing;
