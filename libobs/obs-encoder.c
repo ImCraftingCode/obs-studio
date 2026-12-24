@@ -1383,6 +1383,57 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 	const bool available = encoder->video_stats_data && encoder->info.get_video_pipeline_stats;
 	const bool success =
 		available && encoder->info.get_video_pipeline_stats(encoder->video_stats_data, stats);
+
+	/* The shared texture pool belongs to the encoder's video mix, not to an
+	 * individual backend. Hold mixes_mutex while locating the mix so teardown
+	 * cannot free it, then snapshot only fields protected by gpu_encoder_mutex. */
+	if (success && obs && encoder->media) {
+		pthread_mutex_lock(&obs->video.mixes_mutex);
+		for (size_t i = 0; i < obs->video.mixes.num; i++) {
+			struct obs_core_video_mix *mix = obs->video.mixes.array[i];
+			if (mix->video != encoder->media || !mix->gpu_encoder_mutex_initialized)
+				continue;
+
+			pthread_mutex_lock(&mix->gpu_encoder_mutex);
+			const size_t queued = mix->gpu_encoder_queue.size / sizeof(struct obs_tex_frame);
+			const size_t available_surfaces =
+				mix->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame);
+			const size_t retired = mix->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame);
+			const size_t active = mix->gpu_encoder_active_sequence ? 1U : 0U;
+			const size_t producers = mix->gpu_encoder_producers;
+			const size_t in_use = queued + retired + active + producers;
+			const size_t capacity = available_surfaces + in_use;
+
+			stats->shared_gpu_pool_present = capacity != 0;
+			stats->shared_gpu_overflowed = os_atomic_load_bool(&mix->gpu_encoder_overflowed);
+			stats->shared_gpu_active_sequence = active != 0;
+			stats->shared_gpu_queue_depth = (uint32_t)queued;
+			stats->shared_gpu_surface_capacity = (uint32_t)capacity;
+			stats->shared_gpu_surfaces_in_use = (uint32_t)in_use;
+			stats->shared_gpu_surfaces_available = (uint32_t)available_surfaces;
+			stats->shared_gpu_surfaces_retired = (uint32_t)retired;
+			stats->shared_gpu_producers = (uint32_t)producers;
+			const long active_encoders = os_atomic_load_long(&mix->gpu_encoder_active);
+			stats->shared_gpu_active_encoders = active_encoders > 0 ? (uint32_t)active_encoders : 0;
+			stats->shared_gpu_sequence_backlog =
+				mix->gpu_encoder_next_sequence >= mix->gpu_encoder_completed_sequence
+					? mix->gpu_encoder_next_sequence - mix->gpu_encoder_completed_sequence
+					: 0;
+
+			if (stats->bottleneck == OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE) {
+				if (stats->shared_gpu_overflowed ||
+				    (capacity && available_surfaces == 0 && in_use == capacity)) {
+					stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED;
+				} else if (capacity > 1 && queued >= (capacity + 1U) / 2U) {
+					stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP;
+				}
+			}
+			pthread_mutex_unlock(&mix->gpu_encoder_mutex);
+			break;
+		}
+		pthread_mutex_unlock(&obs->video.mixes_mutex);
+	}
+
 	pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_stats_mutex);
 
 	if (!success)

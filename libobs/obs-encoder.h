@@ -68,6 +68,8 @@ enum obs_encoder_video_pipeline_bottleneck {
 	OBS_ENCODER_VIDEO_PIPELINE_SUBMISSION_QUEUE_BACKED_UP,
 	OBS_ENCODER_VIDEO_PIPELINE_INPUT_SURFACES_OCCUPIED,
 	OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED,
+	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP,
 };
 
 struct obs_encoder_video_pipeline_stats {
@@ -88,6 +90,15 @@ struct obs_encoder_video_pipeline_stats {
 	uint64_t submit_completion_avg_us, submit_completion_max_us;
 	uint64_t bitstream_lock_avg_us, bitstream_lock_max_us;
 	enum obs_encoder_video_pipeline_bottleneck bottleneck;
+
+	/* Mix-wide shared texture pool; repeated on each encoder using this mix. */
+	bool shared_gpu_pool_present;
+	bool shared_gpu_overflowed;
+	bool shared_gpu_active_sequence;
+	uint32_t shared_gpu_queue_depth, shared_gpu_surface_capacity;
+	uint32_t shared_gpu_surfaces_in_use, shared_gpu_surfaces_available;
+	uint32_t shared_gpu_surfaces_retired, shared_gpu_producers, shared_gpu_active_encoders;
+	uint64_t shared_gpu_sequence_backlog;
 };
 
 /* encoder_packet_time is used for timestamping events associated
