@@ -538,6 +538,12 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		      (unsigned long long)lease_id);
 		return false;
 	}
+	if (!reusable) {
+		pthread_mutex_lock(&enc->output_mutex);
+		if (input->lease_id == lease_id)
+			input->lease_id = 0; /* Core has retired this resource; do not release it twice. */
+		pthread_mutex_unlock(&enc->output_mutex);
+	}
 	return reusable;
 }
 
@@ -566,8 +572,20 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 	for (size_t i = 0; i < leases.num; i++) {
 		const size_t index = leases.array[i].index;
 		const uint64_t lease_id = leases.array[i].lease_id;
-		if (!obs_encoder_release_gpu_texture(enc->encoder, lease_id, 0, false))
-			error("Could not retire failed NVENC input texture lease %llu.", (unsigned long long)lease_id);
+		if (obs_encoder_release_gpu_texture(enc->encoder, lease_id, 0, false)) {
+			pthread_mutex_lock(&enc->output_mutex);
+			if (index < enc->input_textures.num && enc->input_textures.array[index].lease_id == lease_id)
+				enc->input_textures.array[index].lease_id = 0;
+			pthread_mutex_unlock(&enc->output_mutex);
+		} else {
+			/* A concurrent failure path may already have retired this lease. */
+			pthread_mutex_lock(&enc->output_mutex);
+			const bool still_owned = index < enc->input_textures.num &&
+						 enc->input_textures.array[index].lease_id == lease_id;
+			pthread_mutex_unlock(&enc->output_mutex);
+			if (still_owned)
+				error("Could not retire failed NVENC input texture lease %llu.", (unsigned long long)lease_id);
+		}
 	}
 	da_free(leases);
 }
