@@ -88,6 +88,7 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 {
 	pthread_mutex_init_value(&encoder->init_mutex);
 	pthread_mutex_init_value(&encoder->audio_stats_mutex);
+	pthread_mutex_init_value(&encoder->video_stats_mutex);
 	pthread_mutex_init_value(&encoder->callbacks_mutex);
 	pthread_mutex_init_value(&encoder->outputs_mutex);
 	pthread_mutex_init_value(&encoder->pause.mutex);
@@ -100,6 +101,9 @@ static bool init_encoder(struct obs_encoder *encoder, const char *name, obs_data
 		return false;
 	if (pthread_mutex_init(&encoder->audio_stats_mutex, NULL) != 0)
 		return false;
+	if (pthread_mutex_init(&encoder->video_stats_mutex, NULL) != 0)
+		return false;
+	encoder->video_stats_mutex_initialized = true;
 	if (pthread_mutex_init_recursive(&encoder->callbacks_mutex) != 0)
 		return false;
 	if (pthread_mutex_init(&encoder->outputs_mutex, NULL) != 0)
@@ -562,13 +566,28 @@ void obs_encoder_destroy(obs_encoder_t *encoder)
 
 		free_audio_buffers(encoder);
 
-		if (encoder->context.data)
-			encoder->info.destroy(encoder->context.data);
+		void *context_data = NULL;
+		struct obs_encoder_info context_info = {0};
+		if (encoder->video_stats_mutex_initialized) {
+			pthread_mutex_lock(&encoder->video_stats_mutex);
+			context_data = encoder->context.data;
+			context_info = encoder->info;
+			encoder->context.data = NULL;
+			pthread_mutex_unlock(&encoder->video_stats_mutex);
+		} else {
+			context_data = encoder->context.data;
+			context_info = encoder->info;
+			encoder->context.data = NULL;
+		}
+		if (context_data && context_info.destroy)
+			context_info.destroy(context_data);
 		da_free(encoder->callbacks);
 		da_free(encoder->roi);
 		da_free(encoder->encoder_packet_times);
 		pthread_mutex_destroy(&encoder->init_mutex);
 		pthread_mutex_destroy(&encoder->audio_stats_mutex);
+		if (encoder->video_stats_mutex_initialized)
+			pthread_mutex_destroy(&encoder->video_stats_mutex);
 		pthread_mutex_destroy(&encoder->callbacks_mutex);
 		pthread_mutex_destroy(&encoder->outputs_mutex);
 		pthread_mutex_destroy(&encoder->pause.mutex);
@@ -772,8 +791,14 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 
 	if (encoder->orig_info.create) {
 		can_reroute = true;
+		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->info = encoder->orig_info;
-		encoder->context.data = encoder->orig_info.create(encoder->context.settings, encoder);
+		pthread_mutex_unlock(&encoder->video_stats_mutex);
+
+		void *context_data = encoder->orig_info.create(encoder->context.settings, encoder);
+		pthread_mutex_lock(&encoder->video_stats_mutex);
+		encoder->context.data = context_data;
+		pthread_mutex_unlock(&encoder->video_stats_mutex);
 		can_reroute = false;
 	}
 	if (!encoder->context.data)
@@ -800,8 +825,11 @@ void *obs_encoder_create_rerouted(obs_encoder_t *encoder, const char *reroute_id
 		if (ei->type != encoder->orig_info.type || astrcmpi(ei->codec, encoder->orig_info.codec) != 0) {
 			return NULL;
 		}
-		encoder->info = *ei;
-		return encoder->info.create(encoder->context.settings, encoder);
+		struct obs_encoder_info info = *ei;
+		pthread_mutex_lock(&encoder->video_stats_mutex);
+		encoder->info = info;
+		pthread_mutex_unlock(&encoder->video_stats_mutex);
+		return info.create(encoder->context.settings, encoder);
 	}
 
 	return NULL;
@@ -848,9 +876,17 @@ static void maybe_clear_encoder_core_video_mix(obs_encoder_t *encoder)
 
 static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 {
-	if (encoder->context.data) {
-		encoder->info.destroy(encoder->context.data);
-		encoder->context.data = NULL;
+	void *context_data = NULL;
+	struct obs_encoder_info context_info = {0};
+	pthread_mutex_lock(&encoder->video_stats_mutex);
+	context_data = encoder->context.data;
+	context_info = encoder->info;
+	encoder->context.data = NULL;
+	pthread_mutex_unlock(&encoder->video_stats_mutex);
+
+	if (context_data) {
+		if (context_info.destroy)
+			context_info.destroy(context_data);
 		encoder->first_received = false;
 		encoder->offset_usec = 0;
 		encoder->start_ts = 0;
@@ -1320,6 +1356,24 @@ bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encode
 	*stats = encoder->audio_stats;
 	pthread_mutex_unlock((pthread_mutex_t *)&encoder->audio_stats_mutex);
 	return true;
+}
+
+bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
+					  struct obs_encoder_video_pipeline_stats *stats)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_get_video_pipeline_stats") || !stats ||
+	    encoder->orig_info.type != OBS_ENCODER_VIDEO)
+		return false;
+
+	memset(stats, 0, sizeof(*stats));
+	pthread_mutex_lock((pthread_mutex_t *)&encoder->video_stats_mutex);
+	const bool available = encoder->context.data && encoder->info.get_video_pipeline_stats;
+	const bool success = available && encoder->info.get_video_pipeline_stats(encoder->context.data, stats);
+	pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_stats_mutex);
+
+	if (!success)
+		memset(stats, 0, sizeof(*stats));
+	return success;
 }
 
 void obs_encoder_reset_audio_stats(obs_encoder_t *encoder)

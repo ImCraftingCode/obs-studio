@@ -59,6 +59,37 @@ struct obs_encoder_audio_stats {
 	uint64_t flush_time_ns_total, flush_time_ns_max;
 };
 
+/* Live queue and latency snapshot for asynchronous video encoders. */
+enum obs_encoder_video_pipeline_bottleneck {
+	OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE,
+	OBS_ENCODER_VIDEO_PIPELINE_WORKER_FAILED,
+	OBS_ENCODER_VIDEO_PIPELINE_INPUT_RETENTION_FULL,
+	OBS_ENCODER_VIDEO_PIPELINE_NVENC_RING_FULL,
+	OBS_ENCODER_VIDEO_PIPELINE_SUBMISSION_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_INPUT_SURFACES_OCCUPIED,
+	OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP,
+};
+
+struct obs_encoder_video_pipeline_stats {
+	bool worker_active;
+	bool output_failed;
+	bool async_completion_enabled;
+	bool iterative;
+	uint32_t input_slots_used, input_slots_capacity;
+	uint32_t deferred_slots_used, deferred_slots_capacity;
+	uint32_t submission_queue_used, submission_queue_capacity;
+	uint32_t nvenc_in_flight, nvenc_capacity, completion_pending;
+	bool completion_processing;
+	uint64_t requests_queued, submissions_accepted;
+	uint64_t packets_produced, bytes_produced;
+	uint64_t callback_failures, submission_errors, completion_timeouts;
+	uint64_t queue_dispatch_avg_us, queue_dispatch_max_us;
+	uint64_t encode_call_avg_us, encode_call_max_us;
+	uint64_t submit_completion_avg_us, submit_completion_max_us;
+	uint64_t bitstream_lock_avg_us, bitstream_lock_max_us;
+	enum obs_encoder_video_pipeline_bottleneck bottleneck;
+};
+
 /* encoder_packet_time is used for timestamping events associated
  * with each video frame. This is useful for deriving absolute
  * timestamps (i.e. wall-clock based formats) and measuring latency.
@@ -401,6 +432,12 @@ struct obs_encoder_info {
 	bool (*encode_texture3)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
 				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
 				bool *texture_returned, bool *frame_submitted);
+
+	/**
+	 * Returns a short, lock-bounded snapshot of an asynchronous video pipeline.
+	 * Implementations should only copy counters and queue occupancy.
+	 */
+	bool (*get_video_pipeline_stats)(void *data, struct obs_encoder_video_pipeline_stats *stats);
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
