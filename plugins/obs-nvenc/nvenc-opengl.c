@@ -187,10 +187,17 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 		return false;
 	}
 	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		*next_key = lock_key;
-		*texture_returned = true;
-		nvenc_poll_packet(enc, packet, received_packet);
-		return true;
+		/*
+		 * This callback runs on OBS's dedicated GPU-encode worker. Preserve
+		 * the current shared GL frame until a CUDA/NVENC input surface is
+		 * released; never claim it was accepted while silently omitting it.
+		 * The render thread and UI do not wait here.
+		 */
+		if (!nvenc_wait_acquire_input_slot(enc, &input_surface_index)) {
+			*next_key = lock_key;
+			*texture_returned = true;
+			return false;
+		}
 	}
 	surf = &enc->surfaces.array[input_surface_index];
 
