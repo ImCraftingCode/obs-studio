@@ -1117,6 +1117,28 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 				  .arg(stats.shared_gpu_overflowed ? QTStr("Basic.Stats.NVENC.Overflowed")
 							   : QTStr("Basic.Stats.NVENC.NotOverflowed"))
 			: QTStr("Basic.Stats.NVENC.SharedGPUInactive"));
+		const QString lane = !stats.lane_snapshot_valid
+			? QTStr("Basic.Stats.NVENC.LaneDeferred")
+			: (stats.lane_present
+			   ? QTStr("Basic.Stats.NVENC.Lane")
+				     .arg((qulonglong)stats.lane_surfaces_in_use)
+				     .arg((qulonglong)stats.lane_surface_capacity)
+				     .arg((qulonglong)stats.lane_queue_depth)
+				     .arg((qulonglong)stats.lane_queue_peak)
+				     .arg((qulonglong)stats.lane_surfaces_available)
+				     .arg((qulonglong)stats.lane_surfaces_retired)
+				     .arg(stats.lane_worker_active ? QTStr("Basic.Stats.NVENC.WorkerActive")
+							     : QTStr("Basic.Stats.NVENC.WorkerStopped"))
+				     .arg(stats.lane_worker_processing ? QTStr("Basic.Stats.NVENC.Processing")
+								    : QTStr("Basic.Stats.NVENC.Idle"))
+				     .arg((qulonglong)stats.lane_dispatch_references)
+				     .arg((qulonglong)stats.lane_dispatched_sequence)
+				     .arg((qulonglong)stats.lane_completed_sequence)
+				     .arg(stats.lane_overflowed ? QTStr("Basic.Stats.NVENC.Overflowed")
+							 : QTStr("Basic.Stats.NVENC.NotOverflowed"))
+				     .arg(stats.lane_failed ? QTStr("Basic.Stats.NVENC.Overflowed")
+						    : QTStr("Basic.Stats.NVENC.NotOverflowed"))
+			   : QTStr("Basic.Stats.NVENC.LaneInactive"));
 		const QString flow = QTStr("Basic.Stats.NVENC.Flow")
 			.arg((qulonglong)stats.requests_queued).arg((qulonglong)stats.submissions_accepted)
 			.arg((qulonglong)stats.packets_produced).arg(FormatStorageBytes(stats.bytes_produced))
@@ -1163,14 +1185,20 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 		case OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP:
 			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.SharedGPUQueueBackedUp";
 			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_POOL_EXHAUSTED:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.EncoderLanePoolExhausted";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_QUEUE_BACKED_UP:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.EncoderLaneQueueBackedUp";
+			break;
 		case OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE:
 		default:
 			break;
 		}
 		const QString pressure = QTStr("Basic.Stats.NVENC.Bottleneck").arg(QTStr(bottleneckKey));
 		row.label->setText(heading + QLatin1Char('\n') + mode + QLatin1Char('\n') +
-				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') +
-				   flow + QLatin1Char('\n') + coreDelivery + QLatin1Char('\n') +
+				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') + lane +
+				   QLatin1Char('\n') + flow + QLatin1Char('\n') + coreDelivery + QLatin1Char('\n') +
 				   timing + QLatin1Char('\n') + pressure);
 
 		row.inputProgress->setValue(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity));
