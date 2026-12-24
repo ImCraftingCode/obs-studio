@@ -211,6 +211,10 @@ struct nvenc_pipeline_stats {
 	uint64_t bytes_produced;
 	uint64_t packets_delivered;
 	uint64_t bytes_delivered;
+	uint64_t retention_wait_ns_total;
+	uint64_t retention_wait_ns_max;
+	uint64_t retention_wait_samples;
+	uint64_t retention_wait_timeouts;
 };
 
 struct nvenc_data {
@@ -419,6 +423,8 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 #ifdef _WIN32
 bool nvenc_acquire_pending_texture_slot(struct nvenc_data *enc, size_t *pending_texture_index);
 void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_texture_index);
+bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
+				     size_t *pending_texture_index);
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
 				struct encoder_packet *packet, bool *received_packet);
 #endif
