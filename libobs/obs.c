@@ -2040,6 +2040,12 @@ void obs_set_output_source(uint32_t channel, obs_source_t *source)
 
 void obs_enum_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	/* Module unload runs after obs_free_data() on the GPU-safe shutdown path.
+	 * The registries and their mutexes are no longer available at that point;
+	 * plugins that enumerate during unload must observe an empty registry. */
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_source_t *source;
 
 	pthread_mutex_lock(&obs->data.sources_mutex);
@@ -2068,6 +2074,9 @@ void obs_enum_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 
 void obs_canvas_enum_scenes(obs_canvas_t *canvas, bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !canvas || !enum_proc)
+		return;
+
 	obs_source_t *source;
 
 	pthread_mutex_lock(&canvas->sources_mutex);
@@ -2091,6 +2100,9 @@ void obs_canvas_enum_scenes(obs_canvas_t *canvas, bool (*enum_proc)(void *, obs_
 
 void obs_enum_scenes(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !obs->data.main_canvas || !enum_proc)
+		return;
+
 	obs_canvas_enum_scenes(obs->data.main_canvas, enum_proc, param);
 }
 
@@ -2137,26 +2149,41 @@ static inline void obs_enum_uuid(void *pstart, pthread_mutex_t *mutex, void *pro
 
 void obs_enum_all_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum_uuid(&obs->data.sources, &obs->data.sources_mutex, enum_proc, param);
 }
 
 void obs_enum_outputs(bool (*enum_proc)(void *, obs_output_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_output, &obs->data.outputs_mutex, enum_proc, param);
 }
 
 void obs_enum_encoders(bool (*enum_proc)(void *, obs_encoder_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_encoder, &obs->data.encoders_mutex, enum_proc, param);
 }
 
 void obs_enum_services(bool (*enum_proc)(void *, obs_service_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_service, &obs->data.services_mutex, enum_proc, param);
 }
 
 void obs_enum_canvases(bool (*enum_proc)(void *, obs_canvas_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	struct obs_context_data *start = (struct obs_context_data *)obs->data.named_canvases;
 	struct obs_context_data *context, *tmp;
 
