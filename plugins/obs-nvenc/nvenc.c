@@ -2548,10 +2548,15 @@ static void nvenc_destroy(void *data)
 		error("D3D11 shared input texture registrations or references could not be released; retaining encoder resources.");
 		return;
 	}
-	if (enc->texture_cleanup_failed) {
-		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
-		enc->texture_cleanup_failed = false;
-	}
+	/*
+	 * libobs can retain the lane independently of this backend's private
+	 * texture_cleanup_failed flag when its pre-destroy drain detects an
+	 * outstanding async lease. Once every D3D11 registration and COM reference
+	 * has been released, always give libobs the opportunity to clear that
+	 * retained lane. The core helper is a no-op when no cleanup failure exists.
+	 */
+	obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+	enc->texture_cleanup_failed = false;
 #endif
 	if (!cuda_ctx_free(enc)) {
 		error("CUDA context or pinned input registrations could not be released; retaining encoder resources.");
