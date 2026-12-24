@@ -416,6 +416,14 @@ static void *gpu_encoder_lane_thread(void *data)
 			if (frame_submitted)
 				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
 
+#ifdef _WIN32
+			/*
+			 * Keep the scheduler-global -> lane lock order used by dispatch.
+			 * When the queue has drained, give any burst-only surfaces back to
+			 * the shared reserve before publishing this completed surface.
+			 */
+			pthread_mutex_lock(&lane->video->gpu_encoder_mutex);
+#endif
 			pthread_mutex_lock(&lane->mutex);
 			lane->callback_time_ns_total += callback_time_ns;
 			lane->callback_time_samples++;
@@ -432,6 +440,18 @@ static void *gpu_encoder_lane_thread(void *data)
 				 * Preserve that surface for the shared pool after this lane stops. */
 				frame.lock_key = next_key;
 				frame.released = true;
+#ifdef _WIN32
+				if (lane->preallocated_pool && !lane->queue.size) {
+					while (lane->surface_capacity > GPU_ENCODE_LANE_INITIAL_TEXTURES &&
+					       lane->available.size >= sizeof(frame)) {
+						struct obs_tex_frame excess = {0};
+						deque_pop_back(&lane->available, &excess, sizeof(excess));
+						deque_push_back(&lane->video->gpu_encoder_lane_avail_queue, &excess,
+								 sizeof(excess));
+						lane->surface_capacity--;
+					}
+				}
+#endif
 				deque_push_back(&lane->available, &frame, sizeof(frame));
 			} else {
 				deque_push_back(&lane->retired, &frame, sizeof(frame));
@@ -452,6 +472,9 @@ static void *gpu_encoder_lane_thread(void *data)
 			lane->worker_processing = false;
 			pthread_cond_broadcast(&lane->cond);
 			pthread_mutex_unlock(&lane->mutex);
+#ifdef _WIN32
+			pthread_mutex_unlock(&lane->video->gpu_encoder_mutex);
+#endif
 
 			profile_end(profile_name);
 			profile_reenable_thread();
