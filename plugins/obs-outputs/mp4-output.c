@@ -104,10 +104,6 @@ struct mp4_output {
 	size_t record_queue_in_flight_bytes;
 	size_t record_queue_peak_count;
 	size_t record_queue_peak_bytes;
-	size_t record_mux_pending_count;
-	size_t record_mux_pending_bytes;
-	size_t record_mux_pending_peak_count;
-	size_t record_mux_pending_peak_bytes;
 	size_t record_retained_peak_bytes;
 	size_t audio_queue_packets, audio_queue_bytes;
 	size_t audio_in_flight_packets, audio_in_flight_bytes;
@@ -122,7 +118,6 @@ struct mp4_output {
 	uint64_t video_packets_discarded, video_bytes_discarded;
 	uint64_t video_packets_rejected, video_bytes_rejected;
 	bool record_queue_limit_reached;
-	bool record_fragment_limit_reached;
 	bool record_retained_limit_reached;
 	bool record_queue_accepting;
 	bool record_shutdown_pending;
@@ -185,9 +180,7 @@ static inline size_t size_add_saturating(size_t left, size_t right)
 /* Caller holds record_queue_mutex. */
 static size_t mp4_record_total_retained_bytes_locked(const struct mp4_output *out)
 {
-	return size_add_saturating(
-		size_add_saturating(out->record_queue_bytes, out->record_queue_in_flight_bytes),
-		out->record_mux_pending_bytes);
+	return size_add_saturating(out->record_queue_bytes, out->record_queue_in_flight_bytes);
 }
 
 static void mp4_get_storage_stats(void *data, calldata_t *cd);
@@ -227,7 +220,7 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 	enum mp4_record_admission_result admission = MP4_RECORD_ADMISSION_ACCEPTED;
 	size_t queue_bytes = 0, queue_packets = 0;
 	size_t in_flight_bytes = 0, in_flight_packets = 0;
-	size_t muxer_bytes = 0, muxer_packets = 0, retained_bytes = 0;
+	size_t retained_bytes = 0;
 	bool log_overflow = false;
 
 	pthread_mutex_lock(&out->record_queue_mutex);
@@ -250,8 +243,6 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 			queue_packets = out->record_queue_count;
 			in_flight_bytes = out->record_queue_in_flight_bytes;
 			in_flight_packets = out->record_queue_in_flight_count;
-			muxer_bytes = out->record_mux_pending_bytes;
-			muxer_packets = out->record_mux_pending_count;
 		} else {
 			out->record_queue[out->record_queue_tail] = *item;
 			out->record_queue_tail = (out->record_queue_tail + 1) % MP4_RECORD_QUEUE_CAPACITY;
@@ -290,14 +281,13 @@ static enum mp4_record_queue_result mp4_record_queue_push(struct mp4_output *out
 					       : "worker queue byte limit reached";
 		blog(LOG_WARNING,
 		     "[%s output: '%s'] Packet admission stopped: %s. "
-		     "Worker queue: %zu/%zu bytes, %zu/%zu packets; worker-owned: %zu bytes, %zu packets; "
-		     "muxer-retained: %zu bytes, %zu packets; total retained: %zu/%zu bytes; "
+		     "Worker queue: %zu/%zu bytes, %zu/%zu packets; worker-owned (processing/split hold): "
+		     "%zu bytes, %zu packets; total retained packet references: %zu/%zu bytes; "
 		     "rejected packet: %zu bytes. Finalising accepted packets.",
 		     out->muxer_flavor == FLAVOR_MOV ? "mov" : "mp4", obs_output_get_name(out->output), reason,
 		     queue_bytes, (size_t)MP4_RECORD_QUEUE_MAX_BYTES, queue_packets,
 		     (size_t)MP4_RECORD_QUEUE_CAPACITY, in_flight_bytes, in_flight_packets,
-		     muxer_bytes, muxer_packets, retained_bytes, (size_t)MP4_RECORD_RETAINED_MAX_BYTES,
-		     item->byte_size);
+		     retained_bytes, (size_t)MP4_RECORD_RETAINED_MAX_BYTES, item->byte_size);
 	}
 	return result;
 }
@@ -680,10 +670,9 @@ static void split_file_proc(void *data, calldata_t *cd)
 static void mp4_get_storage_stats(void *data, calldata_t *cd)
 {
 	struct mp4_output *out = data;
-	size_t queue_bytes, queue_packets, in_flight_bytes, in_flight_packets;
-	size_t muxer_bytes, muxer_packets, retained_bytes;
-	size_t queue_peak_bytes, queue_peak_packets, muxer_peak_bytes, muxer_peak_packets, retained_peak_bytes;
-	bool queue_accepting, queue_limit_reached, fragment_limit_reached, retained_limit_reached;
+	size_t queue_bytes, queue_packets, in_flight_bytes, in_flight_packets, retained_bytes;
+	size_t queue_peak_bytes, queue_peak_packets, retained_peak_bytes;
+	bool queue_accepting, queue_limit_reached, retained_limit_reached;
 	size_t audio_queue_packets, audio_queue_bytes, audio_in_flight_packets, audio_in_flight_bytes;
 	uint64_t audio_packets_queued, audio_bytes_queued, audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
 	uint64_t audio_packets_discarded, audio_bytes_discarded, audio_packets_rejected, audio_bytes_rejected;
@@ -700,17 +689,12 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	queue_packets = out->record_queue_count;
 	in_flight_bytes = out->record_queue_in_flight_bytes;
 	in_flight_packets = out->record_queue_in_flight_count;
-	muxer_bytes = out->record_mux_pending_bytes;
-	muxer_packets = out->record_mux_pending_count;
 	retained_bytes = mp4_record_total_retained_bytes_locked(out);
 	queue_peak_bytes = out->record_queue_peak_bytes;
 	queue_peak_packets = out->record_queue_peak_count;
-	muxer_peak_bytes = out->record_mux_pending_peak_bytes;
-	muxer_peak_packets = out->record_mux_pending_peak_count;
 	retained_peak_bytes = out->record_retained_peak_bytes;
 	queue_accepting = out->record_queue_accepting;
 	queue_limit_reached = out->record_queue_limit_reached;
-	fragment_limit_reached = out->record_fragment_limit_reached;
 	retained_limit_reached = out->record_retained_limit_reached;
 	audio_queue_packets = out->audio_queue_packets;
 	audio_queue_bytes = out->audio_queue_bytes;
@@ -751,17 +735,13 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	calldata_set_int(cd, "worker_queue_peak_packets", (long long)queue_peak_packets);
 	calldata_set_int(cd, "worker_in_flight_bytes", (long long)in_flight_bytes);
 	calldata_set_int(cd, "worker_in_flight_packets", (long long)in_flight_packets);
-	calldata_set_int(cd, "muxer_pending_bytes", (long long)muxer_bytes);
-	calldata_set_int(cd, "muxer_pending_limit_bytes", (long long)MP4_RECORD_FRAGMENT_MAX_BYTES);
-	calldata_set_int(cd, "muxer_pending_packets", (long long)muxer_packets);
-	calldata_set_int(cd, "muxer_pending_peak_bytes", (long long)muxer_peak_bytes);
-	calldata_set_int(cd, "muxer_pending_peak_packets", (long long)muxer_peak_packets);
+	calldata_set_int(cd, "mov_fragment_max_bytes", (long long)MP4_MOV_FRAGMENT_MAX_BYTES);
+	calldata_set_int(cd, "mov_fragment_duration_us", (long long)MP4_MOV_FRAGMENT_DURATION_US);
 	calldata_set_int(cd, "retained_total_bytes", (long long)retained_bytes);
 	calldata_set_int(cd, "retained_total_limit_bytes", (long long)MP4_RECORD_RETAINED_MAX_BYTES);
 	calldata_set_int(cd, "retained_total_peak_bytes", (long long)retained_peak_bytes);
 	calldata_set_bool(cd, "worker_queue_accepting", queue_accepting);
 	calldata_set_bool(cd, "worker_queue_limit_reached", queue_limit_reached);
-	calldata_set_bool(cd, "fragment_limit_reached", fragment_limit_reached);
 	calldata_set_bool(cd, "retained_limit_reached", retained_limit_reached);
 	calldata_set_bool(cd, "writer_available", writer_available);
 	calldata_set_int(cd, "writer_buffer_capacity_bytes", (long long)writer.buffer_capacity_bytes);
@@ -860,11 +840,10 @@ static void *mp4_output_create_internal(obs_data_t *settings, obs_output_t *outp
 			 "out int worker_queue_packets, out int worker_queue_limit_packets, "
 			 "out int worker_queue_peak_bytes, out int worker_queue_peak_packets, "
 			 "out int worker_in_flight_bytes, out int worker_in_flight_packets, "
-			 "out int muxer_pending_bytes, out int muxer_pending_limit_bytes, "
-			 "out int muxer_pending_packets, out int muxer_pending_peak_bytes, out int muxer_pending_peak_packets, "
+			 "out int mov_fragment_max_bytes, out int mov_fragment_duration_us, "
 			 "out int retained_total_bytes, out int retained_total_limit_bytes, out int retained_total_peak_bytes, "
 			 "out bool worker_queue_accepting, out bool worker_queue_limit_reached, "
-			 "out bool fragment_limit_reached, out bool retained_limit_reached, out bool writer_available, "
+			 "out bool retained_limit_reached, out bool writer_available, "
 			 "out int writer_buffer_capacity_bytes, out int writer_allocated_bytes, "
 			 "out int writer_queued_bytes, out int writer_in_flight_bytes, "
 			 "out int writer_peak_pending_bytes, out int writer_bytes_written, "
@@ -1078,10 +1057,6 @@ static bool mp4_output_start(void *data)
 	out->record_queue_in_flight_bytes = 0;
 	out->record_queue_peak_count = 0;
 	out->record_queue_peak_bytes = 0;
-	out->record_mux_pending_count = 0;
-	out->record_mux_pending_bytes = 0;
-	out->record_mux_pending_peak_count = 0;
-	out->record_mux_pending_peak_bytes = 0;
 	out->record_retained_peak_bytes = 0;
 	out->audio_queue_packets = 0;
 	out->audio_queue_bytes = 0;
@@ -1096,7 +1071,6 @@ static bool mp4_output_start(void *data)
 	out->audio_packets_rejected = 0;
 	out->audio_bytes_rejected = 0;
 	out->record_queue_limit_reached = false;
-	out->record_fragment_limit_reached = false;
 	out->record_retained_limit_reached = false;
 	out->record_queue_accepting = true;
 	out->record_shutdown_pending = false;
@@ -1253,10 +1227,6 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 	mp4_mux_destroy(out->muxer);
 	out->muxer = NULL;
 
-	pthread_mutex_lock(&out->record_queue_mutex);
-	out->record_mux_pending_count = 0;
-	out->record_mux_pending_bytes = 0;
-	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	/* Keep chapter requests at/after the new segment boundary. */
 	if (start_item->has_chapter_tick)
@@ -1283,10 +1253,6 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 		return false;
 	}
 
-	pthread_mutex_lock(&out->record_queue_mutex);
-	out->record_mux_pending_count = 0;
-	out->record_mux_pending_bytes = 0;
-	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	calldata_t cd = {0};
 	signal_handler_t *sh = obs_output_get_signal_handler(out->output);
@@ -1312,34 +1278,7 @@ static void push_back_packet(struct mp4_output *out, struct mp4_record_item *ite
 static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
 	struct encoder_packet *pkt = &item->packet;
-	enum mp4_mux_submit_result result = mp4_mux_submit_packet(out->muxer, pkt);
-	if (result == MP4_MUX_SUBMIT_FRAGMENT_LIMIT) {
-		size_t muxer_bytes = mp4_mux_get_pending_packet_bytes(out->muxer);
-		size_t muxer_packets = mp4_mux_get_pending_packet_count(out->muxer);
-		size_t packet_bytes = pkt->size > SIZE_MAX - sizeof(*pkt) ? SIZE_MAX : pkt->size + sizeof(*pkt);
-		size_t queue_bytes, queue_packets, in_flight_bytes, in_flight_packets, retained_bytes;
-		bool first_limit_report = false;
-		pthread_mutex_lock(&out->record_queue_mutex);
-		first_limit_report = !out->record_fragment_limit_reached;
-		out->record_fragment_limit_reached = true;
-		queue_bytes = out->record_queue_bytes;
-		queue_packets = out->record_queue_count;
-		in_flight_bytes = out->record_queue_in_flight_bytes;
-		in_flight_packets = out->record_queue_in_flight_count;
-		retained_bytes = mp4_record_total_retained_bytes_locked(out);
-		pthread_mutex_unlock(&out->record_queue_mutex);
-		if (first_limit_report) {
-			warn("MP4 fragment retained-packet budget reached: muxer %zu bytes/%zu packets; "
-			     "next packet %zu bytes. Fragment limit %zu bytes. "
-			     "Worker queue %zu bytes/%zu packets; worker-owned %zu bytes/%zu packets; "
-			     "total retained %zu/%zu bytes.",
-			     muxer_bytes, muxer_packets, packet_bytes, (size_t)MP4_RECORD_FRAGMENT_MAX_BYTES,
-			     queue_bytes, queue_packets, in_flight_bytes, in_flight_packets,
-			     retained_bytes, (size_t)MP4_RECORD_RETAINED_MAX_BYTES);
-		}
-		return false;
-	}
-	if (result != MP4_MUX_SUBMIT_SUCCESS)
+	if (mp4_mux_submit_packet(out->muxer, pkt) != MP4_MUX_SUBMIT_SUCCESS)
 		return false;
 
 	pthread_mutex_lock(&out->mutex);
@@ -1347,8 +1286,6 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 	pthread_mutex_unlock(&out->mutex);
 	out->cur_size += pkt->size;
 
-	size_t pending_bytes = mp4_mux_get_pending_packet_bytes(out->muxer);
-	size_t pending_count = mp4_mux_get_pending_packet_count(out->muxer);
 	pthread_mutex_lock(&out->record_queue_mutex);
 	if (pkt->type == OBS_ENCODER_AUDIO) {
 		item->packet_muxed = true;
@@ -1360,13 +1297,7 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 		out->video_bytes_submitted_to_muxer += pkt->size;
 	}
 	mp4_record_queue_complete_locked(out, item);
-	out->record_mux_pending_bytes = pending_bytes;
-	out->record_mux_pending_count = pending_count;
-	if (pending_bytes > out->record_mux_pending_peak_bytes)
-		out->record_mux_pending_peak_bytes = pending_bytes;
-	if (pending_count > out->record_mux_pending_peak_count)
-		out->record_mux_pending_peak_count = pending_count;
-	size_t retained_bytes = mp4_record_total_retained_bytes_locked(out);
+	const size_t retained_bytes = mp4_record_total_retained_bytes_locked(out);
 	if (retained_bytes > out->record_retained_peak_bytes)
 		out->record_retained_peak_bytes = retained_bytes;
 	pthread_mutex_unlock(&out->record_queue_mutex);
@@ -1587,9 +1518,7 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		out->muxer = NULL;
 
 		pthread_mutex_lock(&out->record_queue_mutex);
-		out->record_mux_pending_count = 0;
-		out->record_mux_pending_bytes = 0;
-		pthread_mutex_unlock(&out->record_queue_mutex);
+				pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 
 	/* deactivate is emitted after all encoder packet callbacks have drained. */
