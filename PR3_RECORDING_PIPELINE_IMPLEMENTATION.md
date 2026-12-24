@@ -44,7 +44,7 @@ The ownership sequence is:
 
 Keyed-mutex timeout is distinguished from abandonment and device-loss errors. Timeout receives bounded retries on the isolated lane worker. Abandoned mutex and device removal/reset/hang are terminal and include HRESULT/removed-reason diagnostics.
 
-Shutdown has a pre-join drain callback. libobs closes lane admission and waits for callbacks already admitted to reach their submission boundary. It then asks NVENC to submit EOS and wait for outstanding submissions/completions. External leases must be returned or explicitly retired before the lane worker is joined. If the backend cannot prove that a resource is no longer in use, cleanup retains the lane/encoder resource rather than freeing it under a live NVENC registration.
+Shutdown has a pre-join drain callback. libobs closes lane admission and waits for callbacks already admitted to reach their submission boundary, then invokes the encoder drain hook before joining the lane worker. On a normal stop, NVENC submits EOS and waits for outstanding submissions/completions. On a terminal failure, the drain hook stops and joins the NVENC submission worker first, then the completion worker, and only then retires remaining core texture leases as non-reusable. The normal destroy path uses the same post-join retirement boundary. This avoids racing a completion callback while releasing a registered input lease. If either worker cannot be proven exited, cleanup retains the lane/encoder resource rather than freeing it under a live NVENC registration.
 
 ## Recording output and fragmented MP4
 
@@ -85,14 +85,14 @@ This reduces preview work, but does not prove that every possible graphics-drive
 
 Committed deterministic logic checks include:
 
-- keyed-mutex result classification and bounded-timeout retry checks in `obs-nvenc-test`;
+- keyed-mutex result classification, bounded-timeout retry, and encoder-busy no-progress policy checks in `obs-nvenc-test`;
 - GPU memory-budget selection and rotating lane-credit fairness tests in `test_gpu_encode_budget`;
 - per-track decode-timestamp ordering, inactive-track handling and bounded interleaver-retention tests in `test_output_interleaver`;
 - recording packet-admission budget tests in `test_mp4_record_budget`;
 - buffered-file writer partial-block flush/readback and failed-serializer propagation coverage in `test_serializer`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
-The GPU budget selection helper and output-interleaver helper logic were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka targets.
+The GPU budget selection helper, output-interleaver helper, and NVENC busy-timeout policy were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka or NVENC plugin targets.
 
 Not verified in this environment:
 
