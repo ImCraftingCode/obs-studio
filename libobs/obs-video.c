@@ -499,7 +499,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		const int duplicate_count = vframe_info->count - 1;
 		if (queued->count > INT_MAX - duplicate_count ||
 		    video->gpu_encoder_next_sequence > UINT64_MAX - (uint64_t)duplicate_count) {
-			mark_gpu_encoder_overflow(video, vframe_info->count);
+			mark_gpu_encoder_overflow(video, duplicate_count);
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			return false;
 		}
