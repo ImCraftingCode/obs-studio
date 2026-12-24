@@ -312,6 +312,9 @@ EXPORT void video_output_disconnect(video_t *video, void (*callback)(void *param
 				    void *param);
 EXPORT bool video_output_disconnect2(video_t *video, void (*callback)(void *param, struct video_data *frame),
 				     void *param);
+EXPORT bool video_output_disconnect3(video_t *video,
+				     void (*callback)(void *param, struct video_data *frame), void *param,
+				     bool drain_accepted_frames);
 
 EXPORT bool video_output_active(const video_t *video);
 

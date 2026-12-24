@@ -38,6 +38,7 @@ extern profiler_name_store_t *obs_get_profiler_name_store(void);
 
 struct cached_frame_info {
 	struct video_data frame;
+	uint64_t sequence;
 	int skipped;
 	int count;
 };
@@ -57,6 +58,8 @@ struct video_input {
 	// the total frame count at the time the encoder was started
 	uint32_t frame_rate_divisor;
 	uint32_t frame_rate_divisor_counter;
+	bool disconnect_pending;
+	uint64_t disconnect_sequence;
 
 	void (*callback)(void *param, struct video_data *frame);
 	video_output_failure_callback_t failure_callback;
@@ -83,7 +86,10 @@ struct video_output {
 	volatile long total_frames;
 
 	pthread_mutex_t input_mutex;
+	pthread_cond_t input_cond;
 	DARRAY(struct video_input) inputs;
+	uint64_t next_sequence;
+	uint64_t processed_sequence;
 
 	size_t available_frames;
 	size_t first_added;
@@ -128,31 +134,57 @@ static inline bool scale_video_output(struct video_input *input, struct video_da
 	return success;
 }
 
+static void video_output_remove_input_locked(struct video_output *video, size_t index);
+
 static inline bool video_output_cur_frame(struct video_output *video)
 {
 	struct cached_frame_info *frame_info;
+	uint64_t current_sequence;
 	bool complete;
 	bool skipped;
 	bool notify_overflow = false;
 
 	pthread_mutex_lock(&video->data_mutex);
 	frame_info = &video->cache[video->first_added];
+	current_sequence = frame_info->sequence;
 	pthread_mutex_unlock(&video->data_mutex);
 
 	pthread_mutex_lock(&video->input_mutex);
-	for (size_t i = 0; i < video->inputs.num; i++) {
-		struct video_input *input = video->inputs.array + i;
+	for (size_t i = 0; i < video->inputs.num;) {
+		struct video_input *input = &video->inputs.array[i];
+		if (input->disconnect_pending && current_sequence > input->disconnect_sequence) {
+			video_output_remove_input_locked(video, i);
+			continue;
+		}
+
 		struct video_data frame = frame_info->frame;
+		void (*callback)(void *, struct video_data *) = input->callback;
+		void *const callback_param = input->param;
 
 		uint32_t skip = input->frame_rate_divisor_counter++;
 		if (input->frame_rate_divisor_counter == input->frame_rate_divisor)
 			input->frame_rate_divisor_counter = 0;
 
-		if (skip)
+		if (!skip && scale_video_output(input, &frame))
+			callback(callback_param, &frame);
+
+		/* Callbacks may disconnect themselves or reallocate the input array. */
+		if (i >= video->inputs.num || video->inputs.array[i].callback != callback ||
+		    video->inputs.array[i].param != callback_param)
 			continue;
-		if (scale_video_output(input, &frame))
-			input->callback(input->param, &frame);
+
+		input = &video->inputs.array[i];
+		if (input->disconnect_pending && current_sequence >= input->disconnect_sequence) {
+			video_output_remove_input_locked(video, i);
+			continue;
+		}
+		i++;
 	}
+
+	/* Stop waiters observe completed callback delivery for this interval. */
+	if (current_sequence > video->processed_sequence)
+		video->processed_sequence = current_sequence;
+	pthread_cond_broadcast(&video->input_cond);
 	pthread_mutex_unlock(&video->input_mutex);
 
 	pthread_mutex_lock(&video->data_mutex);
@@ -165,9 +197,12 @@ static inline bool video_output_cur_frame(struct video_output *video)
 			video->first_added = 0;
 		if (++video->available_frames == video->info.cache_size)
 			video->last_added = video->first_added;
-	} else if (skipped) {
-		--frame_info->skipped;
-		os_atomic_inc_long(&video->skipped_frames);
+	} else {
+		frame_info->sequence++;
+		if (skipped) {
+			--frame_info->skipped;
+			os_atomic_inc_long(&video->skipped_frames);
+		}
 	}
 
 	if (complete && video->overflow_pending && video->available_frames == video->info.cache_size)
@@ -178,7 +213,7 @@ static inline bool video_output_cur_frame(struct video_output *video)
 		size_t notified_encoders = 0;
 		pthread_mutex_lock(&video->input_mutex);
 		for (size_t i = 0; i < video->inputs.num; i++) {
-			struct video_input *input = video->inputs.array + i;
+			struct video_input *input = &video->inputs.array[i];
 			if (!input->failure_callback)
 				continue;
 			input->failure_callback(input->param);
@@ -289,18 +324,22 @@ int video_output_open(video_t **video, struct video_output_info *info)
 		goto fail0;
 	if (pthread_mutex_init_recursive(&out->input_mutex) != 0)
 		goto fail1;
-	if (os_sem_init(&out->update_semaphore, 0) != 0)
+	if (pthread_cond_init(&out->input_cond, NULL) != 0)
 		goto fail2;
-	if (pthread_create(&out->thread, NULL, video_thread, out) != 0)
+	if (os_sem_init(&out->update_semaphore, 0) != 0)
 		goto fail3;
+	if (pthread_create(&out->thread, NULL, video_thread, out) != 0)
+		goto fail4;
 
 	init_cache(out);
 
 	*video = out;
 	return VIDEO_OUTPUT_SUCCESS;
 
-fail3:
+fail4:
 	os_sem_destroy(out->update_semaphore);
+fail3:
+	pthread_cond_destroy(&out->input_cond);
 fail2:
 	pthread_mutex_destroy(&out->input_mutex);
 fail1:
@@ -328,6 +367,7 @@ void video_output_close(video_t *video)
 
 	pthread_mutex_unlock(&video->input_mutex);
 	os_sem_destroy(video->update_semaphore);
+	pthread_cond_destroy(&video->input_cond);
 	pthread_mutex_destroy(&video->data_mutex);
 	pthread_mutex_destroy(&video->input_mutex);
 
@@ -500,31 +540,58 @@ void video_output_disconnect(video_t *video, void (*callback)(void *param, struc
 	video_output_disconnect2(video, callback, param);
 }
 
+static void video_output_remove_input_locked(struct video_output *video, size_t index)
+{
+	video_input_free(&video->inputs.array[index]);
+	da_erase(video->inputs, index);
+	pthread_cond_broadcast(&video->input_cond);
+
+	if (video->inputs.num == 0) {
+		os_atomic_set_bool(&video->raw_active, false);
+		if (!os_atomic_load_long(&video->gpu_refs))
+			log_skipped(video);
+	}
+}
+
 bool video_output_disconnect2(video_t *video, void (*callback)(void *param, struct video_data *frame), void *param)
+{
+	return video_output_disconnect3(video, callback, param, false);
+}
+
+bool video_output_disconnect3(video_t *video, void (*callback)(void *param, struct video_data *frame), void *param,
+			      bool drain_accepted_frames)
 {
 	if (!video || !callback)
 		return false;
 
 	video = get_root(video);
-
 	pthread_mutex_lock(&video->input_mutex);
 
 	size_t idx = video_get_input_idx(video, callback, param);
-	if (idx != DARRAY_INVALID) {
-		video_input_free(video->inputs.array + idx);
-		da_erase(video->inputs, idx);
+	const bool found = idx != DARRAY_INVALID;
+	if (found && drain_accepted_frames && !video->stop && !pthread_equal(pthread_self(), video->thread)) {
+		pthread_mutex_lock(&video->data_mutex);
+		const bool queue_empty = video->available_frames == video->info.cache_size;
+		const uint64_t drain_sequence = video->next_sequence;
+		pthread_mutex_unlock(&video->data_mutex);
 
-		if (video->inputs.num == 0) {
-			os_atomic_set_bool(&video->raw_active, false);
-			if (!os_atomic_load_long(&video->gpu_refs)) {
-				log_skipped(video);
-			}
+		if (!queue_empty && video->processed_sequence < drain_sequence) {
+			struct video_input *input = &video->inputs.array[idx];
+			input->disconnect_pending = true;
+			input->disconnect_sequence = drain_sequence;
+
+			while (!video->stop && video->processed_sequence < drain_sequence &&
+			       video_get_input_idx(video, callback, param) != DARRAY_INVALID)
+				pthread_cond_wait(&video->input_cond, &video->input_mutex);
 		}
 	}
 
-	pthread_mutex_unlock(&video->input_mutex);
+	idx = video_get_input_idx(video, callback, param);
+	if (idx != DARRAY_INVALID)
+		video_output_remove_input_locked(video, idx);
 
-	return idx != DARRAY_INVALID;
+	pthread_mutex_unlock(&video->input_mutex);
+	return found;
 }
 
 bool video_output_active(const video_t *video)
@@ -544,7 +611,7 @@ bool video_output_lock_frame(video_t *video, struct video_frame *frame, int coun
 	struct cached_frame_info *cfi;
 	bool locked;
 
-	if (!video)
+	if (!video || count <= 0)
 		return false;
 
 	video = get_root(video);
@@ -570,6 +637,8 @@ bool video_output_lock_frame(video_t *video, struct video_frame *frame, int coun
 
 		cfi = &video->cache[video->last_added];
 		cfi->frame.timestamp = timestamp;
+		cfi->sequence = video->next_sequence + 1;
+		video->next_sequence += (uint64_t)count;
 		cfi->count = count;
 		cfi->skipped = 0;
 
@@ -613,7 +682,10 @@ void video_output_stop(video_t *video)
 	video = get_root(video);
 
 	if (!video->stop) {
+		pthread_mutex_lock(&video->input_mutex);
 		video->stop = true;
+		pthread_cond_broadcast(&video->input_cond);
+		pthread_mutex_unlock(&video->input_mutex);
 		os_sem_post(video->update_semaphore);
 		pthread_join(video->thread, &thread_ret);
 	}

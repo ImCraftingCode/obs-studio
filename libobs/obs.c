@@ -3199,7 +3199,7 @@ void stop_raw_video(video_t *v, void (*callback)(void *param, struct video_data 
 	// TODO: Make affected outputs use views/canvasses, and revert this later.
 	// https://github.com/obsproject/obs-studio/pull/12379
 	// https://github.com/obsproject/obs-studio/issues/12366
-	if (video_output_disconnect2(v, callback, param) && video)
+	if (video_output_disconnect3(v, callback, param, true) && video)
 		os_atomic_dec_long(&video->raw_active);
 }
 
