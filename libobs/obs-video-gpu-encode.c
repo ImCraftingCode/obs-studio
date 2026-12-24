@@ -572,9 +572,9 @@ static void *gpu_encoder_lane_thread(void *data)
 			lane->worker_service_time_samples++;
 			if (worker_service_ns > lane->worker_service_time_ns_max)
 				lane->worker_service_time_ns_max = worker_service_ns;
-			if (!success || !ownership_returned)
+			if (!success || (!ownership_returned && !async_lease_pending))
 				lane->callback_failures++;
-			if (ownership_returned && !async_lease_handled) {
+			if (!async_lease_handled && !async_lease_pending && ownership_returned) {
 				/* A failed encode can still return the keyed-mutex ownership.
 				 * Preserve that surface for the shared pool after this lane stops. */
 				frame.lock_key = next_key;
@@ -592,7 +592,7 @@ static void *gpu_encoder_lane_thread(void *data)
 				}
 #endif
 				deque_push_back(&lane->available, &frame, sizeof(frame));
-			} else if (!async_lease_handled) {
+			} else if (!async_lease_handled && !async_lease_pending) {
 				deque_push_back(&lane->retired, &frame, sizeof(frame));
 			}
 			if (!success || (!ownership_returned && !async_lease_pending)) {
@@ -965,6 +965,7 @@ obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct
 	deque_free(&lane->available);
 	deque_free(&lane->retired);
 	deque_free(&lane->queue);
+	deque_free(&lane->inflight);
 	if (lane->cond_initialized)
 		pthread_cond_destroy(&lane->cond);
 	if (lane->mutex_initialized)
