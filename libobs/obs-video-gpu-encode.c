@@ -31,6 +31,7 @@ void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT 2
 #define GPU_ENCODE_LANE_MIN_TEXTURES 2
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
+#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES 8
 #define NBSP "\xC2\xA0"
 
 #ifdef _WIN32
@@ -486,6 +487,45 @@ static bool create_gpu_lane_frame(struct obs_core_video_mix *video, struct obs_t
 }
 #endif
 
+#ifdef _WIN32
+static bool reserve_preallocated_lane_surfaces(struct obs_core_video_mix *video,
+					       struct obs_gpu_encoder_lane *lane)
+{
+	bool success = false;
+	struct obs_tex_frame frame;
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	const size_t available = video->gpu_encoder_lane_avail_queue.size / sizeof(frame);
+	const size_t capacity = available < GPU_ENCODE_LANE_MAX_TEXTURES
+				? available
+					: GPU_ENCODE_LANE_MAX_TEXTURES;
+	if (capacity >= GPU_ENCODE_LANE_MIN_TEXTURES) {
+		for (size_t i = 0; i < capacity; i++) {
+			deque_pop_front(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+			deque_push_back(&lane->available, &frame, sizeof(frame));
+		}
+		lane->surface_capacity = (uint32_t)capacity;
+		lane->native_pool = true;
+		success = true;
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return success;
+}
+#endif
+
+static bool return_preallocated_lane_surfaces(struct obs_core_video_mix *video,
+					      struct obs_gpu_encoder_lane *lane)
+{
+	struct obs_tex_frame frame;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	while (lane->available.size >= sizeof(frame)) {
+		deque_pop_front(&lane->available, &frame, sizeof(frame));
+		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return true;
+}
+
 static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t *count)
 {
 	bool success = false;
@@ -525,32 +565,37 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 	lane->cond_initialized = true;
 
 	size_t surface_count = 0;
-	if (!reserve_lane_surface_budget(video, &surface_count)) {
-		obs_encoder_set_last_error(encoder,
-					   "The shared GPU retention budget cannot reserve two isolated input surfaces for this encoder.");
-		goto fail;
-	}
-	lane->surface_capacity = (uint32_t)surface_count;
+	deque_reserve(&lane->available, GPU_ENCODE_LANE_MAX_TEXTURES);
+	deque_reserve(&lane->queue, GPU_ENCODE_LANE_MAX_TEXTURES);
+	deque_reserve(&lane->retired, GPU_ENCODE_LANE_MAX_TEXTURES);
 
-	deque_reserve(&lane->available, surface_count);
-	deque_reserve(&lane->queue, surface_count);
-	deque_reserve(&lane->retired, surface_count);
-
-	for (size_t i = 0; i < surface_count; i++) {
-		struct obs_tex_frame frame = {0};
-		bool created = false;
 #ifdef _WIN32
-		if (encoder->info.texture_handle_only)
-			created = create_gpu_lane_frame(video, &frame);
-		else
-#endif
-			created = create_gpu_frame(video, &frame);
-		if (!created) {
-			blog(LOG_ERROR, "Failed to allocate isolated GPU input surface %zu for encoder '%s'.", i,
-			     encoder->context.name);
-			goto fail_budget;
+	if (encoder->info.texture_handle_only) {
+		if (!reserve_preallocated_lane_surfaces(video, lane)) {
+			obs_encoder_set_last_error(
+				encoder,
+				"The preallocated D3D11 lane pool cannot reserve at least two independent input surfaces for this encoder.");
+			goto fail;
 		}
-		deque_push_back(&lane->available, &frame, sizeof(frame));
+	} else
+#endif
+	{
+		if (!reserve_lane_surface_budget(video, &surface_count)) {
+			obs_encoder_set_last_error(
+				encoder, "The shared GPU retention budget cannot reserve two isolated input surfaces for this encoder.");
+			goto fail;
+		}
+		lane->surface_capacity = (uint32_t)surface_count;
+
+		for (size_t i = 0; i < surface_count; i++) {
+			struct obs_tex_frame frame = {0};
+			if (!create_gpu_frame(video, &frame)) {
+				blog(LOG_ERROR, "Failed to allocate isolated GPU input surface %zu for encoder '%s'.", i,
+				     encoder->context.name);
+				goto fail_budget;
+			}
+			deque_push_back(&lane->available, &frame, sizeof(frame));
+		}
 	}
 
 	if (pthread_create(&lane->thread, NULL, gpu_encoder_lane_thread, lane) != 0) {
@@ -575,6 +620,10 @@ fail_budget:
 		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 fail:
+#ifdef _WIN32
+	if (lane->native_pool)
+		return_preallocated_lane_surfaces(video, lane);
+#endif
 	if (lane->cond_initialized)
 		pthread_cond_destroy(&lane->cond);
 	if (lane->mutex_initialized)
@@ -658,25 +707,38 @@ void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_e
 	}
 
 	struct obs_tex_frame frame;
-	while (lane->available.size >= sizeof(frame)) {
-		deque_pop_front(&lane->available, &frame, sizeof(frame));
-		destroy_gpu_frame(&frame);
+	size_t destroyed_surfaces = 0;
+#ifdef _WIN32
+	if (lane->native_pool)
+		return_preallocated_lane_surfaces(video, lane);
+	else
+#endif
+	{
+		while (lane->available.size >= sizeof(frame)) {
+			deque_pop_front(&lane->available, &frame, sizeof(frame));
+			destroy_gpu_frame(&frame);
+			destroyed_surfaces++;
+		}
 	}
 	while (lane->retired.size >= sizeof(frame)) {
 		deque_pop_front(&lane->retired, &frame, sizeof(frame));
 		destroy_gpu_frame(&frame);
+		destroyed_surfaces++;
 	}
 	while (lane->queue.size >= sizeof(frame)) {
 		deque_pop_front(&lane->queue, &frame, sizeof(frame));
 		destroy_gpu_frame(&frame);
+		destroyed_surfaces++;
 	}
 
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	if (video->gpu_encoder_surface_count >= lane->surface_capacity)
-		video->gpu_encoder_surface_count -= lane->surface_capacity;
-	else
-		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	if (destroyed_surfaces) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (video->gpu_encoder_surface_count >= destroyed_surfaces)
+			video->gpu_encoder_surface_count -= destroyed_surfaces;
+		else
+			video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
 
 	deque_free(&lane->available);
 	deque_free(&lane->retired);
