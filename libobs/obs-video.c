@@ -546,26 +546,30 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 #ifdef _WIN32
-		if (tf.released) {
-			const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
-			if (sync_result != 0) {
-				pthread_mutex_lock(&video->gpu_encoder_mutex);
-				if (sync_result == ETIMEDOUT) {
-					if (!tf.sync_error_logged) {
-						blog(LOG_WARNING,
-						     "Shared encoder texture is still owned by the encode worker; trying another retained surface.");
-						tf.sync_error_logged = true;
-					}
-					deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
-				} else {
-					blog(LOG_ERROR,
-					     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
-					     sync_result);
-					deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+		/*
+		 * Acquire key zero on first use as well as the returned key on reuse.
+		 * A newly created keyed-mutex texture is not implicitly owned by the
+		 * producer. The dispatcher also tracks this exact resource through its
+		 * opened D3D11 interface, so do not publish a different swapped texture.
+		 */
+		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
+		if (sync_result != 0) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			if (sync_result == ETIMEDOUT) {
+				if (!tf.sync_error_logged) {
+					blog(LOG_WARNING,
+					     "Shared encoder texture is still owned by the fan-out dispatcher; trying another retained surface.");
+					tf.sync_error_logged = true;
 				}
-				pthread_mutex_unlock(&video->gpu_encoder_mutex);
-				continue;
+				deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			} else {
+				blog(LOG_ERROR,
+				     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
+				     sync_result);
+				deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
 			}
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			continue;
 		}
 #endif
 		tf.released = false;
@@ -583,12 +587,18 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 	}
 
 	/* The source composition is consumed here, but no queue mutex is held. */
+#ifdef _WIN32
+	/*
+	 * Keep the source GS wrappers, shared handle and dispatcher-opened COM
+	 * resource bound to the same texture for the entire queued-frame lifetime.
+	 * Swapping only the GS pointers leaves the dispatcher reading the former
+	 * render target and acquiring a keyed-mutex key belonging to another object.
+	 */
+	gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
+#else
 	if (raw_active || vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
-#ifndef _WIN32
-		/* Y and UV textures are separate resources outside D3D. */
 		gs_copy_texture(tf.tex_uv, video->convert_textures_encode[1]);
-#endif
 	} else {
 		gs_texture_t *tex = video->convert_textures_encode[0];
 		gs_texture_t *tex_uv = video->convert_textures_encode[1];
@@ -597,6 +607,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		tf.tex = tex;
 		tf.tex_uv = tex_uv;
 	}
+#endif
 
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
