@@ -36,10 +36,10 @@ bool obs_is_gpu_encoder_lane_thread(void)
 	return is_gpu_encoder_lane_worker;
 }
 
-void obs_gpu_encoder_lane_mark_failure(void)
+void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 {
 	struct obs_gpu_encoder_lane *lane = current_gpu_encoder_lane;
-	if (!lane)
+	if (!lane || lane->encoder != encoder)
 		return;
 
 	pthread_mutex_lock(&lane->mutex);
