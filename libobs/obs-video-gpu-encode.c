@@ -779,6 +779,23 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 static void report_shared_source_overflow(struct obs_core_video_mix *video)
 {
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
+
+	/*
+	 * queue_frame() may have reserved a source surface before overflow was
+	 * detected. Do not freeze the mix-wide drain boundary until every such
+	 * producer has either published its accepted descriptor or retired it.
+	 */
+	while (os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
+	       !video->gpu_encoder_failure_reported && video->gpu_encoder_producers)
+		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
+
+	/* A producer may have published while the dispatcher was waiting. Let
+	 * the normal FIFO path drain those accepted descriptors before stopping. */
+	if (video->gpu_encoder_queue.size >= sizeof(struct obs_tex_frame)) {
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return;
+	}
+
 	if (os_atomic_load_bool(&video->gpu_encoder_overflowed) && !video->gpu_encoder_failure_reported) {
 		video->gpu_encoder_failure_reported = true;
 		for (size_t i = 0; i < video->gpu_encoder_lanes.num; i++) {
