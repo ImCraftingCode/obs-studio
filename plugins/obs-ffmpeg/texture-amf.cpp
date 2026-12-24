@@ -810,8 +810,6 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 	uint64_t ts_start = os_gettime_ns();
 	AMF_RESULT res;
 
-	/* This runs on the encoder's dedicated lane, not the UI/control thread. */
-	amf_apply_pending_update(enc);
 	*received_packet = false;
 
 	/* -------------------------------------- */
@@ -891,6 +889,13 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 		*received_packet = true;
 		convert_to_encoder_packet(enc, amf_out, packet);
 	}
+
+	/*
+	 * Finish accepting and extracting the current frame before changing AMF
+	 * component state. A deferred Flush/ReInit failure must not prevent this
+	 * frame from being submitted under the previous valid configuration.
+	 */
+	amf_apply_pending_update(enc);
 }
 
 static bool amf_encode_tex(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
