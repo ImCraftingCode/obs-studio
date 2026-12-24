@@ -367,6 +367,12 @@ struct obs_gpu_encoder_lane {
 	uint64_t stop_sequence;
 	uint64_t dispatched_sequence;
 	uint64_t completed_sequence;
+	uint64_t callback_time_ns_total;
+	uint64_t callback_time_ns_max;
+	uint64_t callback_time_samples;
+	uint64_t dispatch_failures;
+	uint64_t queue_saturations;
+	uint64_t callback_failures;
 	size_t dispatch_references;
 	uint32_t surface_capacity;
 	uint32_t queue_peak;
@@ -428,6 +434,10 @@ struct obs_core_video_mix {
 	size_t gpu_encoder_surface_budget;
 	size_t gpu_encoder_surface_count;
 	size_t gpu_encoder_source_capacity;
+	uint64_t gpu_encoder_fanout_time_ns_total;
+	uint64_t gpu_encoder_fanout_time_ns_max;
+	uint64_t gpu_encoder_fanout_samples;
+	uint64_t gpu_encoder_fanout_failures;
 	bool gpu_encoder_teardown;
 	bool gpu_encoder_preinitialized;
 #ifdef _WIN32
