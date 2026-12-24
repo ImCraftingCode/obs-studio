@@ -3302,7 +3302,7 @@ extern struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_vide
 extern void gpu_encoder_lane_activate(struct obs_gpu_encoder_lane *lane);
 extern void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane);
 extern bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane);
-extern void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane);
+extern obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane);
 
 static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane *lane)
 {
@@ -3417,6 +3417,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	obs_encoder_t *lane_encoder_ref = NULL;
 
 	if (encoder->gpu_texture_cleanup_failed) {
 		struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
@@ -3443,7 +3444,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			da_erase_item(video->gpu_encoder_retired_lanes, &lane);
 			encoder->gpu_lane = NULL;
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
-			destroy_gpu_encoder_lane(video, lane);
+			lane_encoder_ref = destroy_gpu_encoder_lane(video, lane);
 		}
 
 		encoder->gpu_texture_cleanup_failed = false;
@@ -3469,6 +3470,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	}
 
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	if (lane_encoder_ref)
+		obs_encoder_release(lane_encoder_ref);
 }
 
 void activate_gpu_encode(obs_encoder_t *encoder)
@@ -3591,6 +3594,7 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	bool final_lane = false;
 	bool teardown_dispatcher = false;
 	obs_encoder_t *lane_encoder_ref = NULL;
+	obs_encoder_t *destroyed_lane_encoder_ref = NULL;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
@@ -3642,14 +3646,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
 		if (graphics_cleanup)
 			obs_enter_graphics();
-		destroy_gpu_encoder_lane(video, lane);
+		destroyed_lane_encoder_ref = destroy_gpu_encoder_lane(video, lane);
 		if (graphics_cleanup)
 			obs_leave_graphics();
 	}
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-
-	if (lane_encoder_ref)
-		obs_encoder_release(lane_encoder_ref);
 
 	if (!cleanup_success && !worker_joined) {
 		/* Joining failed: the worker may still reference the lane and encoder.
@@ -3669,6 +3670,10 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 			obs_encoder_set_last_error(
 				encoder, "The GPU fan-out dispatcher did not stop cleanly; its resources have been retained.");
+			if (lane_encoder_ref)
+				obs_encoder_release(lane_encoder_ref);
+			if (destroyed_lane_encoder_ref)
+				obs_encoder_release(destroyed_lane_encoder_ref);
 			return;
 		}
 
@@ -3684,6 +3689,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 		video->gpu_encoder_teardown = false;
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	}
+
+	if (lane_encoder_ref)
+		obs_encoder_release(lane_encoder_ref);
+	if (destroyed_lane_encoder_ref)
+		obs_encoder_release(destroyed_lane_encoder_ref);
 }
 
 bool obs_video_active(void)
