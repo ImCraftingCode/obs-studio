@@ -86,11 +86,12 @@ This reduces preview work, but does not prove that every possible graphics-drive
 Committed deterministic logic checks include:
 
 - keyed-mutex result classification and bounded-timeout retry checks in `obs-nvenc-test`;
-- GPU memory-budget selection tests in `test_gpu_encode_budget`;
+- GPU memory-budget selection and rotating lane-credit fairness tests in `test_gpu_encode_budget`;
+- per-track decode-timestamp ordering, inactive-track handling and bounded interleaver-retention tests in `test_output_interleaver`;
 - recording packet-admission budget tests in `test_mp4_record_budget`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
-The GPU budget selection helper was separately compiled with the available C compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; seven boundary assertions passed. This exercised a standalone check of the helper logic. It did not build or run the repository's CMocka target.
+The GPU budget selection helper and output-interleaver helper logic were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka targets.
 
 Not verified in this environment:
 
