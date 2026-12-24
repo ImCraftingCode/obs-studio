@@ -1027,6 +1027,55 @@ void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, vo
 
 static void flush_encoder(struct obs_encoder *encoder);
 
+struct encoder_stop_task {
+	obs_encoder_t *encoder;
+	encoded_callback_t callback;
+	void *param;
+};
+
+static void encoder_stop_task(void *data)
+{
+	struct encoder_stop_task *task = data;
+	obs_encoder_stop(task->encoder, task->callback, task->param);
+	obs_encoder_release(task->encoder);
+	bfree(task);
+}
+
+static bool encoder_stop_called_from_gpu_lane(obs_encoder_t *encoder)
+{
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (!lane)
+		return false;
+
+	pthread_mutex_lock(&lane->mutex);
+	const bool same_thread = lane->thread_started && pthread_equal(pthread_self(), lane->thread);
+	pthread_mutex_unlock(&lane->mutex);
+	return same_thread;
+}
+
+static void defer_encoder_stop_from_gpu_lane(obs_encoder_t *encoder, encoded_callback_t callback, void *param)
+{
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	if (!ref) {
+		blog(LOG_ERROR, "Unable to retain encoder '%s' for deferred lane-thread stop.",
+		     encoder->context.name);
+		return;
+	}
+
+	struct encoder_stop_task *task = bzalloc(sizeof(*task));
+	if (!task) {
+		obs_encoder_release(ref);
+		blog(LOG_ERROR, "Unable to allocate deferred stop state for encoder '%s'.",
+		     encoder->context.name);
+		return;
+	}
+
+	task->encoder = ref;
+	task->callback = callback;
+	task->param = param;
+	obs_queue_task(OBS_TASK_DESTROY, encoder_stop_task, task, false);
+}
+
 void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param)
 {
 	bool last = false;
@@ -1036,6 +1085,16 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 		return;
 	if (!obs_ptr_valid(new_packet, "obs_encoder_stop"))
 		return;
+
+	/*
+	 * A packet callback can call back into libobs. Never join the lane worker
+	 * from that same worker: queue a control-thread stop and let this callback
+	 * return before the stop path drains and destroys the encoder context.
+	 */
+	if (encoder_stop_called_from_gpu_lane(encoder)) {
+		defer_encoder_stop_from_gpu_lane(encoder, new_packet, param);
+		return;
+	}
 
 	pthread_mutex_lock(&encoder->init_mutex);
 	pthread_mutex_lock(&encoder->callbacks_mutex);
