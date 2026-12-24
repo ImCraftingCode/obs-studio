@@ -491,10 +491,8 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 	mux->header_written = true;
 	/*
 	 * Enqueue the initial empty_moov header without waiting for storage here:
-	 * mp4_output_start() runs on the output-start caller, before the dedicated
-	 * recording worker is created. The first packet's barrier below commits
-	 * the header together with its first fragment; a clean zero-packet stop
-	 * commits it in mp4_mux_finalise().
+	 * mp4_output_start() runs on the output-start caller. The dedicated
+	 * recording worker commits it before consuming queued media packets.
 	 */
 	avio_flush(mux->avio);
 	if (mux->avio->error < 0 || mux->io_failed) {
@@ -686,6 +684,17 @@ bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name
 	if (mux->format->nb_chapters > 1) {
 		AVChapter *previous = mux->format->chapters[mux->format->nb_chapters - 2];
 		previous->end = dts_usec;
+	}
+	return true;
+}
+
+bool mp4_mux_commit_header(struct mp4_mux *mux)
+{
+	if (!mux || mux->finalised || !mux->header_written)
+		return false;
+	if (!mp4_mux_flush_io(mux, "committing the initial recoverable MP4/MOV header")) {
+		mux->mux_failed = true;
+		return false;
 	}
 	return true;
 }

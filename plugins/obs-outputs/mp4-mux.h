@@ -50,4 +50,6 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 void mp4_mux_destroy(struct mp4_mux *mux);
 enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *pkt);
 bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name);
+/* Commit the initial empty_moov header on the recording worker. */
+bool mp4_mux_commit_header(struct mp4_mux *mux);
 bool mp4_mux_finalise(struct mp4_mux *mux);

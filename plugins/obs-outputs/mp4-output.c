@@ -127,6 +127,7 @@ struct mp4_output {
 	bool capture_shutdown_started;
 	bool record_worker_done;
 	bool record_worker_started;
+	bool record_startup_complete;
 	bool destroying;
 	bool start_failed;
 	bool stop_signal_sent;
@@ -1083,6 +1084,7 @@ static bool mp4_output_start(void *data)
 	out->record_capture_drained = false;
 	out->capture_shutdown_started = false;
 	out->record_worker_done = false;
+	out->record_startup_complete = false;
 	out->start_failed = false;
 	out->stop_signal_sent = false;
 	out->record_stop_code = 0;
@@ -1129,6 +1131,11 @@ static bool mp4_output_start(void *data)
 		warn("OBS refused to begin data capture for the Hybrid MP4/MOV output.");
 		return false;
 	}
+
+	pthread_mutex_lock(&out->record_queue_mutex);
+	out->record_startup_complete = true;
+	os_event_signal(out->record_queue_event);
+	pthread_mutex_unlock(&out->record_queue_mutex);
 
 	info("Writing Hybrid MP4/MOV file '%s'...", out->path.array);
 	return true;
@@ -1563,6 +1570,29 @@ static void *mp4_record_worker_thread(void *data)
 {
 	struct mp4_output *out = data;
 	os_set_thread_name("Hybrid MP4/MOV recording worker");
+
+	/*
+	 * Commit empty_moov from the recording worker, not mp4_output_start().
+	 * The header is already enqueued by muxer creation; this barrier ensures
+	 * it reaches the OS file cache before the worker starts consuming media.
+	 */
+	if (!mp4_mux_commit_header(out->muxer)) {
+		warn("Unable to commit the initial MP4/MOV recovery header.");
+		pthread_mutex_lock(&out->record_queue_mutex);
+		out->record_queue_accepting = false;
+		out->record_discard_pending = true;
+		out->record_stop_code = OBS_OUTPUT_ERROR;
+		while (!out->record_startup_complete && !out->start_failed && !out->destroying) {
+			os_event_reset(out->record_queue_event);
+			pthread_mutex_unlock(&out->record_queue_mutex);
+			os_event_wait(out->record_queue_event);
+			pthread_mutex_lock(&out->record_queue_mutex);
+		}
+		const bool capture_started = out->record_startup_complete && !out->start_failed && !out->destroying;
+		pthread_mutex_unlock(&out->record_queue_mutex);
+		if (capture_started)
+			mp4_record_begin_shutdown(out, OBS_OUTPUT_ERROR, true);
+	}
 
 	for (;;) {
 		struct mp4_record_item item = {0};
