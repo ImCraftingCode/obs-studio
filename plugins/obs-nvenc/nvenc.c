@@ -2829,6 +2829,13 @@ bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface
 			pthread_mutex_unlock(&enc->output_mutex);
 			return true;
 		}
+		/* A latched retention failure closes the lane to new inputs. Its
+		 * accepted requests may continue waiting for a surface during the
+		 * drain window, but must not hold encoder teardown past that boundary. */
+		if (enc->retention_failed && enc->retention_drain_timed_out) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			return false;
+		}
 		enc->pipeline_stats.input_slots_unavailable++;
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 	}
