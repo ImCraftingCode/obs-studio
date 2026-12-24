@@ -476,11 +476,18 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 	}
 	mux->header_written = true;
 	/*
-	 * Commit the empty_moov header through the asynchronous writer before
-	 * accepting recording packets. A process crash can then recover from the
-	 * initial file header even if no media fragment is ever completed.
+	 * Enqueue the initial empty_moov header without waiting for storage here:
+	 * mp4_output_start() runs on the output-start caller, before the dedicated
+	 * recording worker is created. The first packet's barrier below commits
+	 * the header together with its first fragment; a clean zero-packet stop
+	 * commits it in mp4_mux_finalise().
 	 */
-	return mp4_mux_flush_io(mux, "writing the initial fragmented MP4/MOV header");
+	avio_flush(mux->avio);
+	if (mux->avio->error < 0 || mux->io_failed) {
+		mp4_mux_log_av_error("enqueueing the initial fragmented MP4/MOV header", mux->avio->error);
+		return false;
+	}
+	return true;
 }
 
 struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializer, enum mp4_mux_flags flags,
