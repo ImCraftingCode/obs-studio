@@ -2676,7 +2676,8 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 	return found;
 }
 
-/* Only the submission worker waits here; producer and render threads enqueue retained work. */
+#ifdef _WIN32
+/* Only the D3D11 submission worker waits here; producer and render threads enqueue retained work. */
 static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
 {
 	if (!enc || !input_surface_index)
@@ -2696,6 +2697,7 @@ static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 	}
 }
+#endif
 
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index)
 {
