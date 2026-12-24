@@ -732,6 +732,7 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 	}
 	return true;
 }
+
 void mp4_mux_destroy(struct mp4_mux *mux)
 {
 	if (!mux)
