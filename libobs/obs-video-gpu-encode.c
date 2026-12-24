@@ -33,9 +33,6 @@ void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 #define GPU_ENCODE_LANE_MAX_TEXTURES 4
 #define NBSP "\xC2\xA0"
 
-static const char *gpu_encode_dispatch_name = "gpu_encode_dispatch";
-static const char *gpu_encode_lane_name = "gpu_encode_lane";
-
 #ifdef _WIN32
 static void gpu_dispatch_release_texture(struct obs_tex_frame *frame)
 {
