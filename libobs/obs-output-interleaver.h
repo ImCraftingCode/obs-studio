@@ -44,3 +44,22 @@ static inline bool obs_output_interleaver_can_emit(const int64_t *video_highest,
 
 	return true;
 }
+
+/*
+ * Cap the shared encoded-output interleaver. If one active track stops
+ * advancing, the output is stopped rather than allowing retained packet
+ * references to grow without bound. Already retained packets remain queued
+ * for the terminal drain; subsequent packets are explicitly rejected/countable.
+ */
+#define OBS_OUTPUT_INTERLEAVER_MAX_PACKETS 16384U
+#define OBS_OUTPUT_INTERLEAVER_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
+
+static inline bool obs_output_interleaver_can_retain(size_t pending_packets, size_t pending_bytes,
+					     size_t next_packet_bytes)
+{
+	if (pending_packets >= OBS_OUTPUT_INTERLEAVER_MAX_PACKETS ||
+	    next_packet_bytes > OBS_OUTPUT_INTERLEAVER_MAX_BYTES)
+		return false;
+
+	return pending_bytes <= OBS_OUTPUT_INTERLEAVER_MAX_BYTES - next_packet_bytes;
+}

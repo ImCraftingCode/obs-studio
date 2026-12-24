@@ -53,12 +53,25 @@ static void inactive_tracks_and_candidate_track_are_excluded(void **state)
 						     audio_highest, audio_active, 2, false, 3, 100));
 }
 
+
+static void bounded_retention_enforces_byte_and_packet_limits(void **state)
+{
+	(void)state;
+	assert_true(obs_output_interleaver_can_retain(0, 0, 1));
+	assert_true(obs_output_interleaver_can_retain(4, OBS_OUTPUT_INTERLEAVER_MAX_BYTES - 1, 1));
+	assert_false(obs_output_interleaver_can_retain(4, OBS_OUTPUT_INTERLEAVER_MAX_BYTES, 1));
+	assert_false(obs_output_interleaver_can_retain(4, 0, (size_t)OBS_OUTPUT_INTERLEAVER_MAX_BYTES + 1));
+	assert_false(obs_output_interleaver_can_retain(OBS_OUTPUT_INTERLEAVER_MAX_PACKETS, 0, 0));
+	assert_false(obs_output_interleaver_can_retain(1, (size_t)OBS_OUTPUT_INTERLEAVER_MAX_BYTES + 1, 0));
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(video_waits_for_every_active_audio_track),
 		cmocka_unit_test(audio_waits_for_every_other_audio_and_video_track),
 		cmocka_unit_test(inactive_tracks_and_candidate_track_are_excluded),
+		cmocka_unit_test(bounded_retention_enforces_byte_and_packet_limits),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }

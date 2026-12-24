@@ -267,6 +267,7 @@ static inline void free_packets(struct obs_output *output)
 	for (size_t i = 0; i < output->interleaved_packets.num; i++)
 		obs_encoder_packet_release(output->interleaved_packets.array + i);
 	da_free(output->interleaved_packets);
+	output->interleaved_packet_bytes = 0;
 }
 
 static inline void clear_raw_audio_buffers(obs_output_t *output)
@@ -1722,6 +1723,10 @@ static inline void send_interleaved(struct obs_output *output)
 	struct encoder_packet_time ept_local = {0};
 	bool found_ept = false;
 
+	if (out.size <= output->interleaved_packet_bytes)
+		output->interleaved_packet_bytes -= out.size;
+	else
+		output->interleaved_packet_bytes = 0;
 	da_erase(output->interleaved_packets, 0);
 
 	if (out.type == OBS_ENCODER_VIDEO) {
@@ -1920,6 +1925,10 @@ static void discard_to_idx(struct obs_output *output, size_t idx)
 		if (packet->type == OBS_ENCODER_VIDEO) {
 			da_pop_front(output->encoder_packet_times[packet->track_idx]);
 		}
+		if (packet->size <= output->interleaved_packet_bytes)
+			output->interleaved_packet_bytes -= packet->size;
+		else
+			output->interleaved_packet_bytes = 0;
 		obs_encoder_packet_release(packet);
 	}
 
@@ -2262,6 +2271,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 
 	packet->track_idx = get_encoder_index(output, packet);
 
+	bool signal_interleaver_overflow = false;
 	pthread_mutex_lock(&output->interleaved_mutex);
 
 	/* if first video frame is not a keyframe, discard until received */
@@ -2278,6 +2288,31 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		if (output->video_encoders[i])
 			received_video = received_video && output->received_video[i];
+	}
+
+	if (output->interleaver_overflowed ||
+	    !obs_output_interleaver_can_retain(output->interleaved_packets.num, output->interleaved_packet_bytes,
+					       packet->size)) {
+		if (!output->interleaver_overflowed) {
+			output->interleaver_overflowed = true;
+			signal_interleaver_overflow = true;
+		}
+		output->interleaver_rejected_packets++;
+		output->interleaver_rejected_bytes += packet->size;
+		pthread_mutex_unlock(&output->interleaved_mutex);
+
+		/* Delayed capture transfers packet ownership to this callback. */
+		if (output->active_delay_ns)
+			obs_encoder_packet_release(packet);
+		if (signal_interleaver_overflow) {
+			blog(LOG_ERROR,
+			     "Output '%s': encoded interleaver reached its bounded retention limit "
+			     "(%u packets / %llu bytes); stopping this output and draining retained packets.",
+			     output->context.name, OBS_OUTPUT_INTERLEAVER_MAX_PACKETS,
+			     (unsigned long long)OBS_OUTPUT_INTERLEAVER_MAX_BYTES);
+			obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		}
+		return;
 	}
 
 	check_encoder_group_keyframe_alignment(output, packet);
@@ -2300,6 +2335,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		check_received(output, packet);
 
 	insert_interleaved_packet(output, &out);
+	output->interleaved_packet_bytes += out.size;
 
 	received_video = true;
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
@@ -2536,6 +2572,10 @@ static inline void start_raw_audio(obs_output_t *output)
 static void reset_packet_data(obs_output_t *output)
 {
 	output->received_audio = false;
+	output->interleaved_packet_bytes = 0;
+	output->interleaver_rejected_packets = 0;
+	output->interleaver_rejected_bytes = 0;
+	output->interleaver_overflowed = false;
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
 		output->highest_audio_ts[i] = INT64_MIN;
 
@@ -2933,6 +2973,13 @@ static void end_data_capture_work(obs_output_t *output, bool task_queue)
 			stop_audio_encoders(output, encoded_callback);
 		if (has_video && has_audio && !output->active_delay_ns)
 			flush_interleaved_packets(output);
+		if (output->interleaver_overflowed) {
+			blog(LOG_ERROR,
+			     "Output '%s': interleaver retention limit stopped capture; %llu packets (%llu bytes) "
+			     "could not be retained. Previously retained packets were drained.",
+			     output->context.name, (unsigned long long)output->interleaver_rejected_packets,
+			     (unsigned long long)output->interleaver_rejected_bytes);
+		}
 		/* Drain complete; now stop delivering packets. */
 		os_atomic_set_bool(&output->data_active, false);
 		os_atomic_set_bool(&output->draining, false);
