@@ -1049,7 +1049,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.deferredProgress = new QProgressBar(row.container.data());
 			row.submissionProgress = new QProgressBar(row.container.data());
 			row.inFlightProgress = new QProgressBar(row.container.data());
-						row.sharedGpuProgress = new QProgressBar(row.container.data());
+			row.sharedGpuProgress = new QProgressBar(row.container.data());
 			row.laneProgress = new QProgressBar(row.container.data());
 
 			row.inputProgress->setRange(0, 100);
