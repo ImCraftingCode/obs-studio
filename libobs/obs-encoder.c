@@ -1043,13 +1043,28 @@ static void encoder_stop_task(void *data)
 
 static bool encoder_stop_called_from_gpu_lane(obs_encoder_t *encoder)
 {
-	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
-	if (!lane)
+	if (!encoder->media)
 		return false;
 
-	pthread_mutex_lock(&lane->mutex);
-	const bool same_thread = lane->thread_started && pthread_equal(pthread_self(), lane->thread);
-	pthread_mutex_unlock(&lane->mutex);
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+	if (!video || !video->gpu_encoder_mutex_initialized)
+		return false;
+
+	/*
+	 * gpu_lane is published and cleared under the owning mix mutex. Take a
+	 * lane-state snapshot before the stop path can unlink and free that lane;
+	 * reading the pointer first and only then locking lane->mutex can race with
+	 * a concurrent external stop.
+	 */
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	bool same_thread = false;
+	if (lane) {
+		pthread_mutex_lock(&lane->mutex);
+		same_thread = lane->thread_started && pthread_equal(pthread_self(), lane->thread);
+		pthread_mutex_unlock(&lane->mutex);
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	return same_thread;
 }
 
