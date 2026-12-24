@@ -593,22 +593,17 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	for (size_t i = 0; i < leases.num; i++) {
-		const size_t index = leases.array[i].index;
-		const uint64_t lease_id = leases.array[i].lease_id;
-		if (obs_encoder_release_gpu_texture(enc->encoder, lease_id, 0, false)) {
-			pthread_mutex_lock(&enc->output_mutex);
-			if (index < enc->input_textures.num && enc->input_textures.array[index].lease_id == lease_id)
-				enc->input_textures.array[index].lease_id = 0;
-			pthread_mutex_unlock(&enc->output_mutex);
-		} else {
-			/* A concurrent failure path may already have retired this lease. */
-			pthread_mutex_lock(&enc->output_mutex);
-			const bool still_owned = index < enc->input_textures.num &&
-						 enc->input_textures.array[index].lease_id == lease_id;
-			pthread_mutex_unlock(&enc->output_mutex);
-			if (still_owned)
-				error("Could not retire failed NVENC input texture lease %llu.", (unsigned long long)lease_id);
-		}
+		/*
+		 * Both NVENC workers have exited before this function is called. Reuse
+		 * the ordinary cancellation path with reusable=false so it attempts to
+		 * unmap the input and release the keyed mutex before retiring the core
+		 * lease. If either ownership operation fails, the backend slot remains
+		 * marked busy and the texture is not returned to the reusable pool.
+		 *
+		 * The helper's false return is expected here: retirement is deliberately
+		 * non-reusable even when ownership was returned successfully.
+		 */
+		(void)d3d11_cancel_external_input(enc, leases.array[i].index, false);
 	}
 	da_free(leases);
 }
