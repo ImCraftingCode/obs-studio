@@ -2179,8 +2179,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	async_enabled = enc->async_enabled;
 	pthread_mutex_unlock(&enc->output_mutex);
 
-	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu input_slots_unavailable=%llu "
-	     "deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
+	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu retention_waits=%llu retention_wait_timeouts=%llu "
+	     "input_slots_unavailable=%llu deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu "
+	     "keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
 	     "requests_queued=%llu submission_requests_started=%llu encode_picture_attempts=%llu "
 	     "submissions_accepted=%llu need_more_input=%llu submission_busy=%llu submission_errors=%llu "
 	     "input_pipeline_errors=%llu completion_waits=%llu completion_signalled=%llu completion_timeouts=%llu "
@@ -2191,10 +2192,12 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
 	     "submit_to_completion=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
-	     "output_processing=%llu/%llu(%llu)",
+	     "output_processing=%llu/%llu(%llu) retention_wait=%llu/%llu(%llu)",
 	     async_enabled ? "true" : "false",
 	     (unsigned long long)stats.input_callbacks,
 	     (unsigned long long)stats.texture_callback_failures,
+	     (unsigned long long)stats.retention_wait_samples,
+	     (unsigned long long)stats.retention_wait_timeouts,
 	     (unsigned long long)stats.input_slots_unavailable,
 	     (unsigned long long)stats.deferred_frames_queued,
 	     (unsigned long long)stats.deferred_frames_promoted,
@@ -2264,7 +2267,11 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_timing_average_us(stats.output_processing_ns_total,
 							 stats.output_processing_samples),
 	     (unsigned long long)(stats.output_processing_ns_max / 1000),
-	     (unsigned long long)stats.output_processing_samples);
+	     (unsigned long long)stats.output_processing_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.retention_wait_ns_total,
+							 stats.retention_wait_samples),
+	     (unsigned long long)(stats.retention_wait_ns_max / 1000),
+	     (unsigned long long)stats.retention_wait_samples);
 }
 
 static void nvenc_destroy(void *data)
