@@ -2452,7 +2452,13 @@ static void nvenc_destroy(void *data)
 	}
 
 #ifdef _WIN32
-	d3d11_free_textures(enc);
+	if (!d3d11_free_textures(enc)) {
+		/*
+		 * Some resources may still be registered/mapped by the live NVENC
+		 * session. Keep their COM references and retry after DestroyEncoder.
+		 */
+		warn("D3D11 input texture cleanup is incomplete before NVENC session teardown; retrying after session destruction.");
+	}
 #endif
 	for (size_t i = 0; i < enc->iterative_frames.num; i++) {
 		struct nvenc_iterative_frame *frame = enc->iterative_frames.array[i];
@@ -2485,6 +2491,18 @@ static void nvenc_destroy(void *data)
 		}
 		enc->session = NULL;
 	}
+
+#ifdef _WIN32
+	/*
+	 * Retry private D3D11 input and deferred texture cleanup after the session
+	 * has released registrations that the pre-session unregister attempt could
+	 * not remove. A failed retry must retain the backend context and COM refs.
+	 */
+	if (!d3d11_free_textures(enc)) {
+		error("D3D11 private input textures remain registered or owned after NVENC session teardown; retaining encoder resources.");
+		return;
+	}
+#endif
 
 	/* Retry CUDA surfaces and pinned staging after NVENC has dropped every
 	 * remaining registration. This is needed on Windows soft-encoder fallback as
