@@ -339,6 +339,26 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 	parameters->codec_tag = 0;
 	parameters->sample_rate = sample_rate;
 	av_channel_layout_default(&parameters->ch_layout, channels);
+	/*
+	 * Match the channel ordering used when OBS's FFmpeg audio encoders are
+	 * configured. In particular, libavutil's default five-channel layout is
+	 * 5.0, while OBS's five-channel layout is 4.1; 2.1 is represented as
+	 * 3.0 for the FFmpeg codecs that use that convention.
+	 */
+	switch (info->speakers) {
+	case SPEAKERS_2POINT1:
+		parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_SURROUND;
+		break;
+	case SPEAKERS_4POINT1:
+		parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_4POINT1;
+		break;
+	case SPEAKERS_7POINT1:
+		if (strcmp(codec, "alac") == 0)
+			parameters->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1_WIDE_BACK;
+		break;
+	default:
+		break;
+	}
 	parameters->initial_padding = (int)obs_encoder_get_priming_samples(encoder);
 
 	uint8_t *extra = NULL;
@@ -351,13 +371,18 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 	if (codec_id == AV_CODEC_ID_PCM_S16LE) {
 		parameters->format = AV_SAMPLE_FMT_S16;
 		parameters->bits_per_coded_sample = 16;
+		parameters->block_align = channels * 2;
 	} else if (codec_id == AV_CODEC_ID_PCM_S24LE) {
 		parameters->format = AV_SAMPLE_FMT_S32;
 		parameters->bits_per_coded_sample = 24;
+		parameters->block_align = channels * 3;
 	} else if (codec_id == AV_CODEC_ID_PCM_F32LE) {
 		parameters->format = AV_SAMPLE_FMT_FLT;
 		parameters->bits_per_coded_sample = 32;
+		parameters->block_align = channels * 4;
 	}
+	if (parameters->block_align > 0)
+		parameters->bit_rate = (int64_t)sample_rate * parameters->block_align * 8;
 	stream->time_base = (AVRational){1, sample_rate};
 	stream->id = (int)mux->track_count + 1;
 

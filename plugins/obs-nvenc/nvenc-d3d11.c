@@ -446,7 +446,13 @@ bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_textu
 
 	D3D11_TEXTURE2D_DESC desc = {0};
 	input->tex->lpVtbl->GetDesc(input->tex, &desc);
-	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+	video_t *video = obs_encoder_video(enc->encoder);
+	const struct video_output_info *video_info = video ? video_output_get_info(video) : NULL;
+	if (!video_info)
+		return false;
+	const bool p010 = video_info->format == VIDEO_FORMAT_P010;
+	if (video_info->format != VIDEO_FORMAT_NV12 && !p010)
+		return false;
 	const DXGI_FORMAT expected_format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
 	if (desc.Width != enc->cx || desc.Height != enc->cy || desc.Format != expected_format ||
 	    desc.SampleDesc.Count != 1) {
