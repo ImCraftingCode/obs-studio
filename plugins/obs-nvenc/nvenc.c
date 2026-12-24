@@ -49,6 +49,8 @@ static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 	}
 
 	bs->ptr = buf.bitstreamBuffer;
+	bs->input_surface_index = SIZE_MAX;
+	bs->external_texture_index = SIZE_MAX;
 	return true;
 }
 
@@ -2627,7 +2629,10 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 	struct nv_bitstream *bs = &enc->bitstreams.array[cur_bs_idx];
 	const size_t input_surface_index = bs->input_surface_index;
 #ifdef _WIN32
-	struct nv_texture *nvtex = enc->non_texture ? NULL : &enc->textures.array[input_surface_index];
+	const size_t external_texture_index = bs->external_texture_index;
+	struct nv_texture *nvtex = (enc->non_texture || external_texture_index != SIZE_MAX)
+				      ? NULL
+				      : &enc->textures.array[input_surface_index];
 	struct nv_cuda_surface *surf = enc->non_texture ? &enc->surfaces.array[input_surface_index] : NULL;
 #else
 	struct nv_cuda_surface *surf = &enc->surfaces.array[input_surface_index];
@@ -2700,7 +2705,13 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		 * ownership has not been returned successfully.
 		 */
 #ifdef _WIN32
-		if (nvtex && nvtex->mapped_res) {
+		if (external_texture_index != SIZE_MAX) {
+			if (!d3d11_complete_external_input(enc, external_texture_index)) {
+				bfree(output.data);
+				return false;
+			}
+			bs->external_texture_index = SIZE_MAX;
+		} else if (nvtex && nvtex->mapped_res) {
 			NVENCSTATUS err = nv.nvEncUnmapInputResource(s, nvtex->mapped_res);
 			if (nv_failed(enc->encoder, err, __FUNCTION__, "unmap")) {
 				bfree(output.data);
@@ -3670,12 +3681,22 @@ static void *nvenc_submission_thread(void *data)
 
 		uint64_t surface_wait_call_ns = 0;
 		uint64_t input_map_call_ns = 0;
-		if (success) {
+		const bool external_input = request.external_texture_index != SIZE_MAX;
+		if (success && external_input) {
+			success = d3d11_map_external_input(enc, request.external_texture_index);
+			if (success) {
+				/* The output ring slot is owned by this request until its
+				 * completion event releases the shared texture lease. */
+				enc->bitstreams.array[output_index].input_surface_index = SIZE_MAX;
+				enc->bitstreams.array[output_index].external_texture_index =
+					request.external_texture_index;
+			}
+		} else if (success) {
 			const uint64_t wait_start_ns = os_gettime_ns();
 			success = cuda_wait_for_surface(enc, request.input_surface_index);
 			surface_wait_call_ns = os_gettime_ns() - wait_start_ns;
 		}
-		if (success) {
+		if (success && !external_input) {
 			const uint64_t map_start_ns = os_gettime_ns();
 			success = nvenc_map_input_surface(enc, request.input_surface_index);
 			input_map_call_ns = os_gettime_ns() - map_start_ns;
@@ -3713,15 +3734,17 @@ static void *nvenc_submission_thread(void *data)
 		} else if (success) {
 			void *mapped = NULL;
 #ifdef _WIN32
-			if (!enc->non_texture)
+			if (external_input)
+				mapped = enc->input_textures.array[request.external_texture_index].mapped_res;
+			else if (!enc->non_texture)
 				mapped = enc->textures.array[request.input_surface_index].mapped_res;
 			else
 #endif
 				mapped = enc->surfaces.array[request.input_surface_index].mapped_res;
 
 			success = nvenc_encode_base(enc, &enc->bitstreams.array[output_index], mapped, request.pts,
-						    NULL, request.input_surface_index, &request_packet,
-						    &received_packet, &submitted, false);
+						    NULL, external_input ? SIZE_MAX : request.input_surface_index,
+						    &request_packet, &received_packet, &submitted, false);
 		}
 
 		if (!success) {
@@ -3729,6 +3752,12 @@ static void *nvenc_submission_thread(void *data)
 			 * its retained D3D11 copy to a registered NVENC input surface. */
 			if (!enc->iterative_enabled && request.input_surface_index != SIZE_MAX)
 				nvenc_unmap_input_surface(enc, request.input_surface_index);
+#ifdef _WIN32
+			if (request.external_texture_index != SIZE_MAX) {
+				if (!d3d11_cancel_external_input(enc, request.external_texture_index, true))
+					d3d11_retire_external_inputs(enc);
+			}
+#endif
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->pipeline_stats.input_pipeline_errors++;
 			enc->submit_processing = false;
@@ -3785,6 +3814,9 @@ static void *nvenc_submission_thread(void *data)
 			enc->output_failed = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+			d3d11_retire_external_inputs(enc);
+#endif
 			error("NVENC remained busy while submitting an input frame after 100 worker retries.");
 			obs_encoder_signal_failure(enc->encoder);
 			break;
@@ -3843,6 +3875,9 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	/* Failed submissions may leave requests staged but never accepted by NVENC.
 	 * Release producer-owned pinned staging and input surfaces only after the
 	 * worker has stopped, so no queued copy can still be reading either slot. */
+#ifdef _WIN32
+	d3d11_retire_external_inputs(enc);
+#endif
 	for (size_t i = 0; i < enc->submit_queue.num; i++) {
 		struct nvenc_input_request *request = &enc->submit_queue.array[i];
 		if (request->staging_surface_index != SIZE_MAX)
@@ -3958,6 +3993,7 @@ static void *nvenc_output_thread(void *data)
 				enc->output_stop = true;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
+				d3d11_retire_external_inputs(enc);
 				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
@@ -3995,6 +4031,7 @@ static void *nvenc_output_thread(void *data)
 			enc->output_stop = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
+			d3d11_retire_external_inputs(enc);
 			obs_encoder_signal_failure(enc->encoder);
 			break;
 		}
