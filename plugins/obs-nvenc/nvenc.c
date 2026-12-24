@@ -3587,9 +3587,15 @@ static void *nvenc_submission_thread(void *data)
 			}
 			if (nvenc_busy_no_progress_timed_out(eos_busy_timer_started, eos_busy_since_ns, busy_now_ns)) {
 				enc->output_failed = true;
+				enc->output_stop = true;
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
+#ifdef _WIN32
+				if (enc->output_stop_event)
+					SetEvent(enc->output_stop_event);
+#endif
 				error("NVENC made no output progress for 20 seconds while submitting EOS.");
+				obs_encoder_signal_failure(enc->encoder);
 				break;
 			}
 			if (queued_before > 0) {
@@ -3835,9 +3841,12 @@ static void *nvenc_submission_thread(void *data)
 		}
 		if (nvenc_busy_no_progress_timed_out(busy_timer_started, busy_since_ns, busy_now_ns)) {
 			enc->output_failed = true;
+			enc->output_stop = true;
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
+			if (enc->output_stop_event)
+				SetEvent(enc->output_stop_event);
 			d3d11_retire_external_inputs(enc);
 #endif
 			error("NVENC made no output progress for 20 seconds while submitting an input frame.");
