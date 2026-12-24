@@ -5605,7 +5605,7 @@ static bool nvenc_stop_texture_encode(void *data)
 	if (!enc)
 		return false;
 #ifdef _WIN32
-	return true;
+	return d3d11_release_input_textures(enc);
 #else
 	if (enc->non_texture)
 		return true;
