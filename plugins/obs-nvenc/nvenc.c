@@ -3240,7 +3240,9 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		if (!success) {
-			if (!enc->iterative_enabled)
+			/* A deferred request can fail before it has been promoted from
+			 * its retained D3D11 copy to a registered NVENC input surface. */
+			if (!enc->iterative_enabled && request.input_surface_index != SIZE_MAX)
 				nvenc_unmap_input_surface(enc, request.input_surface_index);
 			pthread_mutex_lock(&enc->output_mutex);
 			enc->pipeline_stats.input_pipeline_errors++;
