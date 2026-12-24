@@ -57,3 +57,9 @@ target_link_libraries(
     FFmpeg::avutil
 )
 add_test(test_mp4_empty_finalisation ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_empty_finalisation)
+
+# Multi-track decode-timestamp interleaving readiness tests
+add_executable(test_output_interleaver test_output_interleaver.c)
+target_include_directories(test_output_interleaver PRIVATE ${CMAKE_SOURCE_DIR}/libobs)
+target_link_libraries(test_output_interleaver PRIVATE ${CMOCKA_LIBRARIES})
+add_test(test_output_interleaver ${CMAKE_CURRENT_BINARY_DIR}/test_output_interleaver)

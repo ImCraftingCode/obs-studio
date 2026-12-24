@@ -23,6 +23,7 @@
 #include "graphics/math-extra.h"
 #include "obs.h"
 #include "obs-internal.h"
+#include "obs-output-interleaver.h"
 #include "obs-av1.h"
 
 #include <caption/caption.h>
@@ -1466,16 +1467,18 @@ static inline void apply_interleaved_packet_offset(struct obs_output *output, st
 
 static inline bool has_higher_opposing_ts(struct obs_output *output, struct encoder_packet *packet)
 {
-	bool has_higher = true;
+	bool active_video[MAX_OUTPUT_VIDEO_ENCODERS] = {0};
+	bool active_audio[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
 
-	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
-		if (!output->video_encoders[i] || (packet->type == OBS_ENCODER_VIDEO && i == packet->track_idx))
-			continue;
-		has_higher = has_higher && output->highest_video_ts[i] > packet->dts_usec;
-	}
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++)
+		active_video[i] = output->video_encoders[i] != NULL;
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
+		active_audio[i] = output->audio_encoders[i] != NULL;
 
-	return packet->type == OBS_ENCODER_AUDIO ? has_higher
-						 : (has_higher && output->highest_audio_ts > packet->dts_usec);
+	return obs_output_interleaver_can_emit(
+		output->highest_video_ts, active_video, MAX_OUTPUT_VIDEO_ENCODERS,
+		output->highest_audio_ts, active_audio, MAX_OUTPUT_AUDIO_ENCODERS,
+		packet->type == OBS_ENCODER_VIDEO, packet->track_idx, packet->dts_usec);
 }
 
 static size_t extract_buffer_from_sei(sei_t *sei, uint8_t **data_out)
@@ -1771,9 +1774,8 @@ static inline void set_higher_ts(struct obs_output *output, struct encoder_packe
 	if (packet->type == OBS_ENCODER_VIDEO) {
 		if (output->highest_video_ts[packet->track_idx] < packet->dts_usec)
 			output->highest_video_ts[packet->track_idx] = packet->dts_usec;
-	} else {
-		if (output->highest_audio_ts < packet->dts_usec)
-			output->highest_audio_ts = packet->dts_usec;
+	} else if (output->highest_audio_ts[packet->track_idx] < packet->dts_usec) {
+		output->highest_audio_ts[packet->track_idx] = packet->dts_usec;
 	}
 }
 
@@ -2067,8 +2069,11 @@ static bool initialize_interleaved_packets(struct obs_output *output)
 	     output->context.name, v, a, diff / 1000LL);
 #endif
 
-	/* subtract offsets from highest TS offset variables */
-	output->highest_audio_ts -= audio[first_audio_idx]->dts_usec;
+	/*
+	 * resort_interleaved_packets() runs immediately after this function and
+	 * rebuilds every per-track high-water mark from packets after their
+	 * individual timestamp offsets have been applied.
+	 */
 
 	/* apply new offsets to all existing packet DTS/PTS values */
 	for (size_t i = 0; i < output->interleaved_packets.num; i++) {
@@ -2515,7 +2520,8 @@ static inline void start_raw_audio(obs_output_t *output)
 static void reset_packet_data(obs_output_t *output)
 {
 	output->received_audio = false;
-	output->highest_audio_ts = 0;
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
+		output->highest_audio_ts[i] = INT64_MIN;
 
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		output->encoder_packet_times[i].num = 0;
