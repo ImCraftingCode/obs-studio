@@ -1265,6 +1265,12 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 		return false;
 	}
 
+	/* This runs on the recording worker, so the next file's empty_moov
+	 * header can be committed before any split-buffer packet is submitted. */
+	if (!mp4_mux_commit_header(out->muxer)) {
+		warn("Unable to commit the initial recovery header for the next MP4/MOV segment.");
+		return false;
+	}
 
 	calldata_t cd = {0};
 	signal_handler_t *sh = obs_output_get_signal_handler(out->output);
