@@ -978,7 +978,13 @@ static inline bool obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);
 
-	first = (encoder->callbacks.num == 0);
+	/*
+	 * A GPU-lane callback may have removed the final output callback and
+	 * queued its stop on the destroy worker. If that worker has not drained
+	 * the still-active connection yet, a new output can attach to that live
+	 * lane; it must not create a second lane for the same encoder.
+	 */
+	first = encoder->callbacks.num == 0 && !encoder_active(encoder);
 
 	size_t idx = get_callback_idx(encoder, new_packet, param);
 	if (idx == DARRAY_INVALID)
