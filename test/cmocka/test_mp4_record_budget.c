@@ -5,7 +5,7 @@
 
 #include "mp4-record-budget.h"
 
-static void worker_queue_and_muxer_budget_are_independent(void **state)
+static void worker_queue_and_retained_budget_are_independent(void **state)
 {
 	(void)state;
 	const size_t MiB = 1024U * 1024U;
@@ -42,13 +42,11 @@ static void total_retained_budget_includes_all_stages(void **state)
 			 MP4_RECORD_ADMISSION_RETAINED_BYTES_LIMIT);
 }
 
-static void fragment_budget_accepts_gop_headroom(void **state)
+static void mov_fragment_policy_is_bounded(void **state)
 {
 	(void)state;
-	const size_t MiB = 1024U * 1024U;
-	assert_true(mp4_record_fragment_can_accept(135 * MiB, MiB));
-	assert_false(mp4_record_fragment_can_accept(191 * MiB, 2 * MiB));
-	assert_false(mp4_record_fragment_can_accept(MP4_RECORD_FRAGMENT_MAX_BYTES, 1));
+	assert_int_equal(MP4_MOV_FRAGMENT_MAX_BYTES, 128U * 1024U * 1024U);
+	assert_int_equal(MP4_MOV_FRAGMENT_DURATION_US, UINT64_C(2000000));
 }
 
 static void budget_arithmetic_rejects_over_limit_inputs(void **state)
@@ -58,7 +56,6 @@ static void budget_arithmetic_rejects_over_limit_inputs(void **state)
 			 MP4_RECORD_ADMISSION_QUEUE_BYTES_LIMIT);
 	assert_int_equal(mp4_record_check_admission(0, 0, SIZE_MAX, 1),
 			 MP4_RECORD_ADMISSION_RETAINED_BYTES_LIMIT);
-	assert_false(mp4_record_fragment_can_accept(SIZE_MAX, 1));
 }
 
 int main(void)
@@ -68,7 +65,7 @@ int main(void)
 		cmocka_unit_test(worker_queue_byte_limit_is_enforced),
 		cmocka_unit_test(worker_queue_packet_count_limit_is_enforced),
 		cmocka_unit_test(total_retained_budget_includes_all_stages),
-		cmocka_unit_test(fragment_budget_accepts_gop_headroom),
+		cmocka_unit_test(mov_fragment_policy_is_bounded),
 		cmocka_unit_test(budget_arithmetic_rejects_over_limit_inputs),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);

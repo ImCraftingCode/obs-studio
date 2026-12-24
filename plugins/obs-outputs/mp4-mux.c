@@ -13,6 +13,7 @@
 ******************************************************************************/
 
 #include "mp4-mux.h"
+#include "mp4-record-budget.h"
 
 #include <obs-avc.h>
 #include <obs-hevc.h>
@@ -45,9 +46,6 @@
 
 #define MP4_MUX_IO_BUFFER_SIZE (64 * 1024)
 #define MP4_MUX_MAX_TRACKS 16
-#define MP4_MUX_FRAGMENT_DURATION_US INT64_C(2000000)
-/* Bound movenc's in-memory sample cluster if a keyframe is delayed. */
-#define MP4_MUX_FRAGMENT_MAX_BYTES (128 * 1024 * 1024)
 
 struct mp4_mux_track {
 	obs_encoder_t *encoder;
@@ -440,8 +438,8 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 	if (mux->flags & MP4_USE_MDTA_KEY_VALUE)
 		dstr_cat(&movflags, "+use_metadata_tags");
 	av_dict_set(&options, "movflags", movflags.array, 0);
-	av_dict_set_int(&options, "frag_duration", MP4_MUX_FRAGMENT_DURATION_US, 0);
-	av_dict_set_int(&options, "frag_size", MP4_MUX_FRAGMENT_MAX_BYTES, 0);
+	av_dict_set_int(&options, "frag_duration", (int64_t)MP4_MOV_FRAGMENT_DURATION_US, 0);
+	av_dict_set_int(&options, "frag_size", (int64_t)MP4_MOV_FRAGMENT_MAX_BYTES, 0);
 	dstr_free(&movflags);
 
 	if (mux->flags & MP4_WRITE_ENCODER_INFO) {
@@ -513,9 +511,10 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 		return NULL;
 	}
 
-	info("Created FFmpeg %s muxer with hybrid fragmented output, an initial empty moov header, "
-	     "2-second duration and %u MiB fragment bounds.",
-	     format_name, (unsigned)(MP4_MUX_FRAGMENT_MAX_BYTES / (1024 * 1024)));
+	info("Created FFmpeg %s muxer with hybrid fragmented output and an initial empty moov header; "
+	     "fragment flush trigger is %llu ms or %zu MiB.",
+	     format_name, (unsigned long long)(MP4_MOV_FRAGMENT_DURATION_US / 1000),
+	     MP4_MOV_FRAGMENT_MAX_BYTES / (1024 * 1024));
 	return mux;
 }
 
@@ -647,21 +646,6 @@ bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name
 		previous->end = dts_usec;
 	}
 	return true;
-}
-
-size_t mp4_mux_get_pending_packet_bytes(const struct mp4_mux *mux)
-{
-	/* av_write_frame consumes the caller's packet synchronously. Fragment
-	 * payloads have been transferred to the asynchronous serializer, not kept
-	 * as encoder_packet references in this muxer. */
-	UNUSED_PARAMETER(mux);
-	return 0;
-}
-
-size_t mp4_mux_get_pending_packet_count(const struct mp4_mux *mux)
-{
-	UNUSED_PARAMETER(mux);
-	return 0;
 }
 
 bool mp4_mux_finalise(struct mp4_mux *mux)

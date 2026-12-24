@@ -2,11 +2,15 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define MP4_RECORD_QUEUE_CAPACITY 8192U
 #define MP4_RECORD_QUEUE_MAX_BYTES ((size_t)32 * 1024U * 1024U)
-#define MP4_RECORD_FRAGMENT_MAX_BYTES ((size_t)192 * 1024U * 1024U)
 #define MP4_RECORD_RETAINED_MAX_BYTES ((size_t)256 * 1024U * 1024U)
+
+/* FFmpeg movenc fragment flush policy, not a live packet-reference queue. */
+#define MP4_MOV_FRAGMENT_MAX_BYTES ((size_t)128 * 1024U * 1024U)
+#define MP4_MOV_FRAGMENT_DURATION_US UINT64_C(2000000)
 
 enum mp4_record_admission_result {
 	MP4_RECORD_ADMISSION_ACCEPTED,
@@ -29,8 +33,3 @@ mp4_record_check_admission(size_t queue_count, size_t queue_bytes, size_t retain
 	return MP4_RECORD_ADMISSION_ACCEPTED;
 }
 
-static inline bool mp4_record_fragment_can_accept(size_t pending_bytes, size_t item_bytes)
-{
-	return pending_bytes <= MP4_RECORD_FRAGMENT_MAX_BYTES &&
-	       item_bytes <= MP4_RECORD_FRAGMENT_MAX_BYTES - pending_bytes;
-}

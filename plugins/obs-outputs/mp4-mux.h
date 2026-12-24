@@ -25,7 +25,6 @@ struct mp4_mux;
 enum mp4_mux_submit_result {
 	MP4_MUX_SUBMIT_SUCCESS,
 	MP4_MUX_SUBMIT_ERROR,
-	MP4_MUX_SUBMIT_FRAGMENT_LIMIT,
 };
 
 /* Flavor for target compatibility */
@@ -51,6 +50,4 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 void mp4_mux_destroy(struct mp4_mux *mux);
 enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct encoder_packet *pkt);
 bool mp4_mux_add_chapter(struct mp4_mux *mux, int64_t dts_usec, const char *name);
-size_t mp4_mux_get_pending_packet_bytes(const struct mp4_mux *mux);
-size_t mp4_mux_get_pending_packet_count(const struct mp4_mux *mux);
 bool mp4_mux_finalise(struct mp4_mux *mux);
