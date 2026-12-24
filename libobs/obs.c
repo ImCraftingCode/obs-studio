@@ -3568,7 +3568,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	obs_encoder_t *lane_encoder_ref = NULL;
 
-\tbool stop_pending = false;
+	bool stop_pending = false;
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	stop_pending = encoder->gpu_encode_stop_pending;
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
@@ -3617,7 +3617,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			blog(LOG_ERROR, "GPU texture cleanup failure accounting underflow for encoder '%s'.",
 			     encoder->context.name);
 		}
-		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0 ||\n\t\t\t\t\t\t video->gpu_encoder_dispatcher_cleanup_failed;
+		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0 ||
+						 video->gpu_encoder_dispatcher_cleanup_failed;
 
 		/* The source pool and dispatcher device back every retired lane. Release
 		 * them only after every backend has confirmed that its registrations are gone. */
