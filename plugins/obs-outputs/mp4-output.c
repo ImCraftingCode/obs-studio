@@ -660,7 +660,11 @@ static void mp4_get_storage_stats(void *data, calldata_t *cd)
 	uint64_t audio_packets_queued, audio_bytes_queued, audio_packets_submitted_to_muxer, audio_bytes_submitted_to_muxer;
 	uint64_t audio_packets_discarded, audio_bytes_discarded, audio_packets_rejected, audio_bytes_rejected;
 
-	pthread_mutex_lock(&out->record_queue_mutex);
+	if (pthread_mutex_trylock(&out->record_queue_mutex) != 0) {
+		calldata_set_bool(cd, "snapshot_valid", false);
+		return;
+	}
+	calldata_set_bool(cd, "snapshot_valid", true);
 	queue_bytes = out->record_queue_bytes;
 	queue_packets = out->record_queue_count;
 	in_flight_bytes = out->record_queue_in_flight_bytes;

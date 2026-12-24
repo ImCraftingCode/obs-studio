@@ -618,6 +618,12 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		return;
 	}
 
+	const bool snapshotValid = calldata_bool(&cd, "snapshot_valid");
+	if (!snapshotValid) {
+		calldata_free(&cd);
+		return;
+	}
+
 	const bool active = calldata_bool(&cd, "active");
 	const int profile = (int)calldata_int(&cd, "profile");
 	const uint64_t queueBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "worker_queue_bytes"));
