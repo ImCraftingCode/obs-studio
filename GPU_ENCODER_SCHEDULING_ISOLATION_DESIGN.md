@@ -125,26 +125,21 @@ The exact source-pool count, minimum lane depth, maximum lane depth, and aggrega
 
 ### 6. Backpressure and failure semantics
 
-There are two distinct exhaustion cases.
+There are three distinct cases.
 
-**Shared source-pool exhaustion**
+**Source-pool admission pressure**
 
-A source frame could not be retained for any encoder. This is a mix-wide failure. Drain the source queue and report a terminal recording failure to every lane that was active for the affected sequence range. No frame may be silently replaced.
+When no source surface is available, the producer rejects the new interval before it enters the shared queue. It increments the shared-source admission-drop counter and normal skipped-frame accounting, with periodic diagnostics. The dispatcher and existing accepted source descriptors continue running. This is an explicit loss of an unaccepted interval, not silent loss of an accepted frame and not, by itself, a terminal mix failure.
 
-**One lane's pool or queue exhaustion**
+**Lane-pool admission pressure**
 
-That encoder could not retain another frame, while other lanes can still proceed. Transition only that lane to a draining-failure state:
+When a lane has no available surface credit, the dispatcher rejects that frame for that lane before publishing it to the lane queue. It increments that lane's backpressure-drop counter and records the source sequence. Other lanes continue, and the lane resumes as soon as a completion returns a surface. No accepted lane descriptor is evicted.
 
-1. Stop dispatching newer frames to that lane.
-2. Drain every frame already accepted into its queue in order.
-3. Retire surfaces whose ownership is uncertain.
-4. Signal an encoder failure with a precise reason.
-5. Let the normal deferred failure-stop path disconnect and flush that encoder.
-6. Keep dispatching and processing every unaffected lane.
+**Terminal resource or backend failure**
 
-If the backend itself has failed and cannot process queued frames, report that terminal failure explicitly. Do not claim those frames were encoded or silently classify them as successfully drained.
+A non-timeout keyed-mutex failure, abandoned mutex, device removal/reset/hang, failed dispatcher copy, or failed encoder callback is a terminal ownership/backend failure. The affected lane (or the shared scheduler, if the source resource itself is damaged) closes to new input, drains accepted work it can still process, retires resources whose ownership cannot be proven, and reports a precise failure. Unrelated lanes remain active unless the shared source/device path itself is no longer usable.
 
-A lane failure must not set the mix-wide source overflow flag.
+The general invariant is: admission pressure may reject new work, but accepted work is not silently discarded. Any accepted frame that cannot be encoded is accounted as a terminal failure, and its resource is retired rather than reused speculatively.
 
 ### 7. Start, stop, and teardown
 
@@ -223,7 +218,8 @@ All stats reads from UI code must remain non-blocking snapshots.
 - The render and UI threads never wait for lane availability, lane completion, or lane worker joins.
 - Each lane preserves frame order and never reuses a surface before ownership is returned.
 - A lane-local overflow stops only that lane after draining its accepted frames.
-- Shared source retention failure is reported as mix-wide and never silently drops a retained frame.
+- A frame rejected before a source/lane credit is reserved is counted as an admission drop; an accepted frame is never silently discarded.
+- A terminal shared-resource/device failure is reported as mix-wide; a lane-local backend failure is isolated to that lane.
 - Stopping one encoder does not wait for another encoder's callback or worker.
 - Total GPU retention stays within the documented per-mix budget.
 - No backend is moved to a worker context that it cannot safely use.
@@ -244,12 +240,14 @@ The current source tree implements the design as follows:
 - The NVENC lane stop hook releases cached shared-handle COM references before returning the lane's surfaces to the mix-wide pool. Internal NVENC input/bitstream resources are flushed and destroyed later through the encoder's normal teardown sequence.
 - QSV has a per-instance encode mutex. Its update callback only publishes the latest bitrate snapshot under a separate short mutex; the lane worker applies it after the current frame's packet extraction using that session's `MFXVideoENCODE::Reset`. The process-wide lock is limited to oneVPL session open/close and shared allocator reference accounting. The common D3D11 context enables multithread protection, and the keyed-mutex copy handoff returns texture ownership before oneVPL submission.
 - AMF update callbacks only publish the latest pending bitrate/quality snapshot under a short mutex. The encoder's own lane worker applies AMF component property changes and any required Flush/ReInit after the current input has been submitted and the current packet extracted. A settings update therefore does not wait behind AMF's bounded SubmitInput retry loop on the control/UI thread; a failed deferred update signals lane failure without suppressing the already-produced packet.
-- Lane saturation is isolated to that lane. Shared source-pool exhaustion is mix-wide. A new recording can clear the source-overflow state only after all accepted sequences and all source surfaces have reached a verified drained boundary; otherwise startup fails rather than silently resuming with reduced capacity.
+- Source and lane credit exhaustion are non-terminal admission-pressure events: the unaccepted interval is counted, and existing accepted work continues. A terminal keyed-mutex/device/resource failure uses an explicit error path. Shared source-resource failure is mix-wide; lane-local encoder failure remains isolated.
+- The Windows scheduler samples the OBS adapter's DXGI local-memory budget at mix initialization, subtracts current process usage and a 64 MiB reserve, and applies the result to the existing 256 MiB/64-surface hard cap. If DXGI budget querying is unavailable, it logs the fallback and retains the configured cap. The budget is sampled at initialization; it is not yet monitored continuously for mid-session budget changes.
+- NVENC's compatible NV12/P010 lane surfaces are registered once as external D3D11 inputs. The lane texture lease remains held across NVENC mapping/submission and is returned only after the completion worker unlocks the output bitstream and successfully unmaps the input. Iterative encoding keeps the private retained-input path because one source frame can be evaluated across multiple candidates.
 - The normal output shutdown route drains on OBS's detached end-of-data-capture worker. The lane worker never joins itself. A stop requested from any GPU lane packet callback is deferred through OBS's task queue, including a request to stop a different encoder's lane. A new callback can reattach to a still-active lane while that deferred stop is pending; it cannot create a second lane for the same active encoder. UI/render-thread stop affinity still requires verification for non-standard direct API callers.
 
 ## Verification status and remaining work
 
-The architecture and lifecycle changes are committed to the branch, and source-level call-path reviews have been performed. No Windows build, unit test, or GPU hardware run has been performed in this environment.
+The architecture and lifecycle changes are committed to the branch. Source-level call-path reviews have been performed, and the GPU budget-selection helper was separately compiled and exercised with strict compiler warnings. The repository CMocka target, Windows build, and GPU hardware tests have not been run in this environment.
 
 Before treating the implementation as complete, verify:
 1. Windows PowerShell build with the branch's configured CMake preset.
@@ -259,3 +257,8 @@ Before treating the implementation as complete, verify:
 5. That the OBS render and Qt UI threads never wait for lane availability, lane completion, or lane worker joins.
 6. That aggregate GPU retention remains within the documented mix-wide cap and that stop/restart returns every safe preallocated surface to the shared lane reserve.
 7. OpenGL/CUDA and other third-party GPU texture encoders on their supported platforms; the D3D11 NVENC path is the only path with a separate fan-out D3D11 context in the current implementation. Non-Windows lane allocation and fan-out still use the shared OBS graphics context and can serialize with rendering; they are not yet equivalent to the isolated Windows path.
+
+
+## Related recording-output implementation
+
+The in-process FFmpeg MOV/MP4 muxer, asynchronous recording packet worker, custom AVIO writer integration, empty-recording finalisation workaround, fragmentation bounds and dependency limitation are documented in [PR3_RECORDING_PIPELINE_IMPLEMENTATION.md](PR3_RECORDING_PIPELINE_IMPLEMENTATION.md).
