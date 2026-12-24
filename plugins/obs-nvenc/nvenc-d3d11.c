@@ -273,7 +273,9 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 	 * promoted them into a registered input texture.
 	 */
 	if (!enc->iterative_enabled) {
-		const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+		video_t *video = obs_encoder_video(enc->encoder);
+	const struct video_output_info *video_info = video ? video_output_get_info(video) : NULL;
+	const bool p010 = video_info && video_info->format == VIDEO_FORMAT_P010;
 		const uint64_t pixels = (uint64_t)enc->cx * (uint64_t)enc->cy;
 		const uint64_t bytes_per_pixel_x2 = p010 ? 6ULL : 3ULL;
 		if (pixels > UINT64_MAX / bytes_per_pixel_x2)
