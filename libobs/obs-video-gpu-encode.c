@@ -964,8 +964,17 @@ static void *gpu_encode_thread(void *data)
 	profile_register_root(profile_name, interval);
 
 	for (;;) {
-		if (!os_atomic_load_bool(&video->gpu_encode_stop) && os_sem_wait(video->gpu_encode_semaphore) != 0)
-			break;
+		if (!os_atomic_load_bool(&video->gpu_encode_stop) && os_sem_wait(video->gpu_encode_semaphore) != 0) {
+			/*
+			 * A permanent semaphore failure must not abandon descriptors that
+			 * producers already accepted. Close the producer, mark the shared
+			 * scheduler failed, and enter the normal FIFO drain path; once the
+			 * queue is empty report_shared_source_overflow() stops every lane.
+			 */
+			blog(LOG_ERROR, "GPU fan-out dispatcher semaphore wait failed; draining accepted source descriptors before stopping.");
+			os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+			os_atomic_set_bool(&video->gpu_encode_stop, true);
+		}
 
 		for (;;) {
 			struct obs_tex_frame frame = {0};
