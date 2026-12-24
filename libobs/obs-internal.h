@@ -385,6 +385,10 @@ struct obs_gpu_encoder_lane {
 	/* Input frames not admitted because this lane had no free texture credit. */
 	uint64_t backpressure_drops;
 	uint64_t last_backpressure_drop_sequence;
+	/* Frames accepted into the lane queue but never submitted after dispatcher failure. */
+	uint64_t accepted_frames_abandoned;
+	uint64_t first_abandoned_sequence;
+	uint64_t last_abandoned_sequence;
 	size_t dispatch_references;
 	uint32_t surface_capacity;
 	uint32_t surface_dispatching;

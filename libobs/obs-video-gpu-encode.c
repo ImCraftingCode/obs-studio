@@ -368,6 +368,10 @@ static void lane_return_queued_frames(struct obs_gpu_encoder_lane *lane)
 	 */
 	while (lane->queue.size >= sizeof(frame)) {
 		deque_pop_front(&lane->queue, &frame, sizeof(frame));
+		if (!lane->accepted_frames_abandoned)
+			lane->first_abandoned_sequence = frame.sequence;
+		lane->accepted_frames_abandoned++;
+		lane->last_abandoned_sequence = frame.sequence;
 		deque_push_back(&lane->available, &frame, sizeof(frame));
 		lane->completed_sequence = frame.sequence;
 	}
@@ -1145,7 +1149,7 @@ static void mark_lane_backpressure_drop(struct obs_gpu_encoder_lane *lane, uint6
 #ifdef _WIN32
 /*
  * Acquire an already leased lane surface first. If the lane is temporarily
- * using every surface in its initial four-texture allotment, grow it from the
+ * using every surface in its initial two-texture allotment, grow it from the
  * mix-wide preallocated reserve. This is descriptor movement only: no GPU
  * resource creation, queue allocation, waiting, or graphics-context entry.
  *

@@ -3801,6 +3801,20 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	if (worker_joined && encoder->info.stop_texture_encode && encoder->context.data)
 		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data) && cleanup_success;
 
+	pthread_mutex_lock(&lane->mutex);
+	const uint64_t abandoned_frames = lane->accepted_frames_abandoned;
+	const uint64_t first_abandoned_sequence = lane->first_abandoned_sequence;
+	const uint64_t last_abandoned_sequence = lane->last_abandoned_sequence;
+	pthread_mutex_unlock(&lane->mutex);
+	if (abandoned_frames) {
+		blog(LOG_ERROR,
+		     "GPU encoder lane '%s' abandoned %llu already-accepted frame(s) after the shared dispatcher failed "
+		     "(source sequences %llu..%llu). These are separate from unaccepted backpressure drops.",
+		     encoder->context.name, (unsigned long long)abandoned_frames,
+		     (unsigned long long)first_abandoned_sequence,
+		     (unsigned long long)last_abandoned_sequence);
+	}
+
 	bool final_lane = false;
 	bool teardown_dispatcher = false;
 	obs_encoder_t *destroyed_lane_encoder_ref = NULL;
