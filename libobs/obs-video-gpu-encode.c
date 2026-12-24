@@ -680,9 +680,25 @@ obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct
 	struct obs_tex_frame frame;
 	size_t destroyed_surfaces = 0;
 #ifdef _WIN32
-	if (lane->preallocated_pool)
+	if (lane->preallocated_pool) {
+		/*
+		 * Safe surfaces return to the preallocated mix pool. A surface whose
+		 * keyed-mutex ownership was lost is retained separately and destroyed
+		 * only after the video mix has stopped rendering. Output stop therefore
+		 * never enters the shared OBS graphics context for D3D11 lane cleanup.
+		 */
+		while (lane->queue.size >= sizeof(frame)) {
+			deque_pop_front(&lane->queue, &frame, sizeof(frame));
+			deque_push_back(&lane->available, &frame, sizeof(frame));
+		}
 		return_preallocated_lane_surfaces(video, lane);
-	else
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		while (lane->retired.size >= sizeof(frame)) {
+			deque_pop_front(&lane->retired, &frame, sizeof(frame));
+			deque_push_back(&video->gpu_encoder_lane_retired_queue, &frame, sizeof(frame));
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	} else
 #endif
 	{
 		while (lane->available.size >= sizeof(frame)) {
@@ -690,16 +706,16 @@ obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct
 			destroy_gpu_frame(&frame);
 			destroyed_surfaces++;
 		}
-	}
-	while (lane->retired.size >= sizeof(frame)) {
-		deque_pop_front(&lane->retired, &frame, sizeof(frame));
-		destroy_gpu_frame(&frame);
-		destroyed_surfaces++;
-	}
-	while (lane->queue.size >= sizeof(frame)) {
-		deque_pop_front(&lane->queue, &frame, sizeof(frame));
-		destroy_gpu_frame(&frame);
-		destroyed_surfaces++;
+		while (lane->retired.size >= sizeof(frame)) {
+			deque_pop_front(&lane->retired, &frame, sizeof(frame));
+			destroy_gpu_frame(&frame);
+			destroyed_surfaces++;
+		}
+		while (lane->queue.size >= sizeof(frame)) {
+			deque_pop_front(&lane->queue, &frame, sizeof(frame));
+			destroy_gpu_frame(&frame);
+			destroyed_surfaces++;
+		}
 	}
 
 	if (destroyed_surfaces) {
@@ -1192,6 +1208,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 	}
 	deque_reserve(&video->gpu_encoder_lane_avail_queue, preallocated_lane_count);
+	deque_reserve(&video->gpu_encoder_lane_retired_queue, preallocated_lane_count);
 	size_t lane_surfaces_created = 0;
 	for (; lane_surfaces_created < preallocated_lane_count; lane_surfaces_created++) {
 		struct obs_tex_frame frame = {0};
@@ -1324,6 +1341,7 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	free_deque(video->gpu_encoder_avail_queue);
 	free_deque(video->gpu_encoder_retired_queue);
 	free_deque(video->gpu_encoder_lane_avail_queue);
+	free_deque(video->gpu_encoder_lane_retired_queue);
 #undef free_deque
 
 #ifdef _WIN32
