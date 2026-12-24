@@ -211,6 +211,7 @@ static inline bool video_output_cur_frame(struct video_output *video)
 
 	if (notify_overflow) {
 		size_t notified_encoders = 0;
+		uint64_t processed_sequence = 0;
 		pthread_mutex_lock(&video->input_mutex);
 		for (size_t i = 0; i < video->inputs.num; i++) {
 			struct video_input *input = &video->inputs.array[i];
@@ -219,10 +220,13 @@ static inline bool video_output_cur_frame(struct video_output *video)
 			input->failure_callback(input->param);
 			notified_encoders++;
 		}
+		processed_sequence = video->processed_sequence;
 		pthread_mutex_unlock(&video->input_mutex);
 
 		pthread_mutex_lock(&video->data_mutex);
 		const uint64_t overflowed_frames = video->overflowed_frames;
+		const uint64_t accepted_sequence = video->next_sequence;
+		const size_t cache_capacity = video->info.cache_size;
 		video->overflow_pending = false;
 		video->overflowed_frames = 0;
 		pthread_mutex_unlock(&video->data_mutex);
@@ -230,13 +234,17 @@ static inline bool video_output_cur_frame(struct video_output *video)
 		if (notified_encoders) {
 			blog(LOG_ERROR,
 			     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
-			     "Previously accepted frames were drained; %zu raw encoder(s) were notified.",
-			     (unsigned long long)overflowed_frames, notified_encoders);
+			     "Previously accepted frames were drained (accepted_sequence=%llu processed_sequence=%llu "
+			     "cache_capacity=%zu); %zu raw encoder(s) were notified.",
+			     (unsigned long long)overflowed_frames, (unsigned long long)accepted_sequence,
+			     (unsigned long long)processed_sequence, cache_capacity, notified_encoders);
 		} else {
 			blog(LOG_ERROR,
 			     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
-			     "Previously accepted frames were drained; no registered failure callbacks were present.",
-			     (unsigned long long)overflowed_frames);
+			     "Previously accepted frames were drained (accepted_sequence=%llu processed_sequence=%llu "
+			     "cache_capacity=%zu); no registered failure callbacks were present.",
+			     (unsigned long long)overflowed_frames, (unsigned long long)accepted_sequence,
+			     (unsigned long long)processed_sequence, cache_capacity);
 		}
 	}
 	return complete;
