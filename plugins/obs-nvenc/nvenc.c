@@ -2989,18 +2989,42 @@ static void *nvenc_submission_thread(void *data)
 					continue;
 				}
 
-				if (enc->submit_queue.num) {
-					request = enc->submit_queue.array[0];
-					request.worker_start_ns = os_gettime_ns();
-					output_index = enc->next_bitstream;
-					enc->submit_processing = true;
-					enc->iterative_progress_requested = false;
-					break;
-				}
-
+				/* Progress completed measurements and output before taking another
+				 * retained input. This is also what releases iterative input surfaces
+				 * when the bounded surface pool is full. */
 				if (enc->iterative_progress_requested || enc->iterative_ready_outputs) {
 					iterative_progress = true;
 					enc->iterative_progress_requested = false;
+					enc->submit_processing = true;
+					break;
+				}
+
+				if (enc->submit_queue.num) {
+					request = enc->submit_queue.array[0];
+					if (!request.worker_start_ns) {
+						request.worker_start_ns = os_gettime_ns();
+						enc->submit_queue.array[0].worker_start_ns = request.worker_start_ns;
+						enc->pipeline_stats.submission_requests_started++;
+					}
+
+					/* CPU-input frames can be retained in staging while every
+					 * iterative surface is still owned by a prior frame. Do not
+					 * block this worker: sleep on the condition and service
+					 * iterative progress as soon as measurements become ready. */
+					if (request.input_surface_index == SIZE_MAX &&
+					    request.staging_surface_index != SIZE_MAX) {
+						size_t input_surface_index = SIZE_MAX;
+						if (!nvenc_find_free_input_slot_locked(enc, &input_surface_index)) {
+							enc->pipeline_stats.input_slots_unavailable++;
+							pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+							continue;
+						}
+						enc->submit_queue.array[0].input_surface_index = input_surface_index;
+						request.input_surface_index = input_surface_index;
+						enc->pipeline_stats.deferred_frames_promoted++;
+					}
+
+					output_index = enc->next_bitstream;
 					enc->submit_processing = true;
 					break;
 				}
@@ -3037,7 +3061,11 @@ static void *nvenc_submission_thread(void *data)
 			enc->submit_processing = true;
 			if (!send_eos) {
 				request = enc->submit_queue.array[0];
-				request.worker_start_ns = os_gettime_ns();
+				if (!request.worker_start_ns) {
+					request.worker_start_ns = os_gettime_ns();
+					enc->submit_queue.array[0].worker_start_ns = request.worker_start_ns;
+					enc->pipeline_stats.submission_requests_started++;
+				}
 			}
 			break;
 		}
@@ -3161,6 +3189,7 @@ static void *nvenc_submission_thread(void *data)
 					if (copy_ns > enc->pipeline_stats.d3d11_copy_call_ns_max)
 						enc->pipeline_stats.d3d11_copy_call_ns_max = copy_ns;
 					enc->pipeline_stats.d3d11_copy_call_samples++;
+					enc->pipeline_stats.deferred_frames_promoted++;
 				}
 				pthread_mutex_unlock(&enc->output_mutex);
 
@@ -3188,8 +3217,10 @@ static void *nvenc_submission_thread(void *data)
 					enc->submit_queue.array[0].queued_ns == request.queued_ns &&
 					enc->submit_queue.array[0].staging_surface_index == request.staging_surface_index &&
 					enc->submit_queue.array[0].input_surface_index == SIZE_MAX;
-				if (queue_head_matches)
+				if (queue_head_matches) {
 					enc->submit_queue.array[0].input_surface_index = input_surface_index;
+					enc->pipeline_stats.deferred_frames_promoted++;
+				}
 				pthread_mutex_unlock(&enc->output_mutex);
 
 				if (queue_head_matches) {
@@ -5307,6 +5338,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * iterative state machine. nvenc_output_thread owns completion waits and
 	 * bitstream locks. All input backends share this common entry point.
 	 */
+	nvenc_stat_increment(enc, &enc->pipeline_stats.encode_picture_attempts);
 	const uint64_t encode_picture_start_ns = os_gettime_ns();
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)
