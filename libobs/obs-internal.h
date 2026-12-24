@@ -353,6 +353,7 @@ struct obs_gpu_encoder_lane {
 	bool mutex_initialized;
 	bool cond_initialized;
 	bool thread_started;
+	bool worker_exited;
 	bool active;
 	bool stop_pending;
 	bool stop_requested;
@@ -436,6 +437,7 @@ struct obs_core_video_mix {
 	os_event_t *gpu_encode_inactive;
 	pthread_t gpu_encode_thread;
 	bool gpu_encode_thread_initialized;
+	bool gpu_encode_thread_exited;
 	bool gpu_encoder_cleanup_failed;
 	uint32_t gpu_encoder_cleanup_failures;
 	volatile bool gpu_encode_stop;
