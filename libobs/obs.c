@@ -3976,16 +3976,29 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, uint64_t next_key,
 					    bool reusable)
 {
-	if (!encoder || !lease_id || !encoder->info.async_texture_release || !encoder->media)
+	if (!encoder || !lease_id || !encoder->info.async_texture_release)
 		return false;
 
-	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
-	if (!video || !video->gpu_encoder_lifecycle_mutex_initialized)
-		return false;
+	/*
+	 * A stopping encoder can already be detached from encoder->media while its
+	 * retained lane still owns outstanding texture leases. The lane is the
+	 * authoritative owner for those leases; use it before the mutable media
+	 * association.
+	 */
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	struct obs_core_video_mix *video =
+		lane ? lane->video : (encoder->media ? get_mix_for_video(encoder->media) : NULL);
+	if (!video)
+		return lane == NULL;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
-	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
-	if (!lane || lane->video != video) {
+	lane = encoder->gpu_lane;
+	if (!lane) {
+		/* The lane has already been destroyed, so its leases are no longer owned. */
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return true;
+	}
+	if (lane->video != video) {
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 		return false;
 	}
@@ -4000,10 +4013,16 @@ bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, 
 		}
 	}
 
+	/*
+	 * Release is idempotent. A duplicate completion can race terminal
+	 * retirement, and an already-removed lease is no longer owned by libobs.
+	 * Treat both cases as completed rather than asking the backend to retain
+	 * a stale lease ID forever.
+	 */
 	if (!lease || lease->lease_released) {
 		pthread_mutex_unlock(&lane->mutex);
 		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
-		return false;
+		return true;
 	}
 
 	lease->lease_released = true;
