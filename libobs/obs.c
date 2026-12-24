@@ -3303,6 +3303,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
 	bool success = true;
 	bool initialized_here = false;
+	bool graphics_entered = false;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	if (video->gpu_encoder_teardown) {
@@ -3314,15 +3315,44 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 					   "The previous GPU encoder could not release its shared texture resources safely.");
 		blog(LOG_ERROR, "Refusing GPU texture encoder restart because prior shared texture cleanup failed.");
 		success = false;
-	} else {
-		obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
+	}
 
+#ifdef _WIN32
+	/*
+	 * The D3D11 source pool and dispatcher are initialized with the video mix,
+	 * before the UI can start an output. Do not fall back to creating them on
+	 * the synchronous output-start path if initialization failed.
+	 */
+	if (success && !video->gpu_encode_thread_initialized) {
+		obs_encoder_set_last_error(
+			encoder, "The D3D11 GPU dispatcher could not be initialized during video-mix setup.");
+		success = false;
+	}
+#else
+	if (success) {
+		obs_enter_graphics();
+		graphics_entered = true;
+	}
+#endif
+
+	/*
+	 * Handle-only D3D11 callbacks use native shared textures allocated on the
+	 * dispatcher device. Other plugins still receive GS texture wrappers and
+	 * therefore require the OBS graphics context during lane creation.
+	 */
+	if (success && !encoder->info.texture_handle_only && !graphics_entered) {
+		obs_enter_graphics();
+		graphics_entered = true;
+	}
+
+	if (success) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+#ifndef _WIN32
 		if (!video->gpu_encode_thread_initialized) {
 			success = init_gpu_encoding(video);
 			initialized_here = success;
 		}
-
+#endif
 		struct obs_gpu_encoder_lane *lane = success ? create_gpu_encoder_lane(video, encoder) : NULL;
 		if (lane) {
 			encoder->gpu_lane = lane;
@@ -3333,31 +3363,33 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 		} else {
 			success = false;
 		}
-
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
+
+	if (graphics_entered)
 		obs_leave_graphics();
 
-		/* A failed first-lane allocation must not leave an idle dispatcher or
-		 * its source surfaces resident. Stop it outside gpu_encoder_mutex. */
-		if (!success && initialized_here) {
-			if (stop_gpu_encoding_thread(video)) {
-				obs_enter_graphics();
-				pthread_mutex_lock(&video->gpu_encoder_mutex);
-				free_gpu_encoding(video);
-				pthread_mutex_unlock(&video->gpu_encoder_mutex);
-				obs_leave_graphics();
-			} else {
-				/* Keep the mix alive: the dispatcher may still reference its source
-				 * textures, queues and synchronization primitives. */
-				video->gpu_encoder_cleanup_failed = true;
-				video->gpu_encoder_teardown = true;
-			}
+	/* A failed first-lane allocation on non-Windows must not leave an idle
+	 * dispatcher or source pool resident. The Windows dispatcher is mix-owned
+	 * and intentionally remains initialized after one lane allocation fails. */
+#ifndef _WIN32
+	if (!success && initialized_here) {
+		if (stop_gpu_encoding_thread(video)) {
+			obs_enter_graphics();
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			free_gpu_encoding(video);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
+		} else {
+			video->gpu_encoder_cleanup_failed = true;
+			video->gpu_encoder_teardown = true;
 		}
 	}
+#endif
+
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	return success;
 }
-
 void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 {
 	if (!obs_encoder_valid(encoder, "obs_encoder_clear_gpu_texture_cleanup_failure") ||
