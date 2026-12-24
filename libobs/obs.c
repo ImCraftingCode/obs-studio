@@ -858,7 +858,7 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 	gs_leave_context();
 }
 
-void obs_free_video_mix(struct obs_core_video_mix *video)
+bool obs_free_video_mix(struct obs_core_video_mix *video)
 {
 	/*
 	 * A live lane can still be present in a dispatcher snapshot, so retain the
@@ -878,7 +878,7 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		}
 		blog(LOG_ERROR,
 		     "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
-		return;
+		return false;
 	}
 
 	/* A D3D11 dispatcher is prepared at mix initialization. It must be stopped
@@ -886,7 +886,7 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 	if (video->gpu_encode_thread_initialized) {
 		if (!stop_gpu_encoding_thread(video)) {
 			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
-			return;
+			return false;
 		}
 		obs_enter_graphics();
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
@@ -929,22 +929,31 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 	video->gpu_encoder_active = 0;
 	video->cur_texture = 0;
 	bfree(video);
+	return true;
 }
 
-static void obs_free_video(void)
+static bool obs_free_video(void)
 {
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	size_t num_views = 0;
+	size_t retained_mixes = 0;
 	for (size_t i = 0; i < obs->video.mixes.num; i++) {
 		struct obs_core_video_mix *video = obs->video.mixes.array[i];
 		if (video && video->view)
 			num_views++;
-		obs_free_video_mix(video);
-		obs->video.mixes.array[i] = NULL;
+		if (video && !obs_free_video_mix(video))
+			obs->video.mixes.array[retained_mixes++] = video;
 	}
-	da_free(obs->video.mixes);
+	obs->video.mixes.num = retained_mixes;
 	if (num_views > 0)
 		blog(LOG_WARNING, "Number of remaining views: %ld", num_views);
+	if (retained_mixes) {
+		blog(LOG_ERROR, "Retaining %zu video mix(es); GPU resources have not reached a safe destruction boundary.",
+		     retained_mixes);
+		pthread_mutex_unlock(&obs->video.mixes_mutex);
+		return false;
+	}
+	da_free(obs->video.mixes);
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 
 	pthread_mutex_destroy(&obs->video.mixes_mutex);
@@ -961,6 +970,7 @@ static void obs_free_video(void)
 	pthread_mutex_destroy(&obs->video.task_mutex);
 	pthread_mutex_init_value(&obs->video.task_mutex);
 	deque_free(&obs->video.tasks);
+	return true;
 }
 
 static void obs_free_graphics(void)
@@ -1550,7 +1560,11 @@ void obs_shutdown(void)
 
 	obs_free_data();
 	obs_free_audio();
-	obs_free_video();
+	if (!obs_free_video()) {
+		blog(LOG_ERROR,
+		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
+		return;
+	}
 	os_task_queue_destroy(obs->destruction_task_thread);
 	obs_free_hotkeys();
 	obs_free_graphics();
@@ -1648,7 +1662,10 @@ int obs_reset_video(struct obs_video_info *ovi)
 
 	stop_video();
 	obs_free_canvas_mixes();
-	obs_free_video();
+	if (!obs_free_video()) {
+		blog(LOG_ERROR, "Video reset aborted because a GPU encoder mix still owns resources that cannot be released safely.");
+		return OBS_VIDEO_FAIL;
+	}
 
 	/* align to multiple-of-two and SSE alignment sizes */
 	ovi->output_width &= 0xFFFFFFFC;
