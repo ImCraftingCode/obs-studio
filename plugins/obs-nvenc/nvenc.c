@@ -2061,7 +2061,8 @@ static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_
 		return false;
 
 	memset(stats, 0, sizeof(*stats));
-	pthread_mutex_lock(&enc->output_mutex);
+	if (pthread_mutex_trylock(&enc->output_mutex) != 0)
+		return false;
 
 	for (size_t i = 0; i < enc->input_surface_count; i++) {
 		bool busy = false;

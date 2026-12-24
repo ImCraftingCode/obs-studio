@@ -1379,7 +1379,8 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 		return false;
 
 	memset(stats, 0, sizeof(*stats));
-	pthread_mutex_lock((pthread_mutex_t *)&encoder->video_stats_mutex);
+	if (pthread_mutex_trylock((pthread_mutex_t *)&encoder->video_stats_mutex) != 0)
+		return false;
 	const bool available = encoder->video_stats_data && encoder->info.get_video_pipeline_stats;
 	const bool success =
 		available && encoder->info.get_video_pipeline_stats(encoder->video_stats_data, stats);
@@ -1387,14 +1388,21 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 	/* The shared texture pool belongs to the encoder's video mix, not to an
 	 * individual backend. Hold mixes_mutex while locating the mix so teardown
 	 * cannot free it, then snapshot only fields protected by gpu_encoder_mutex. */
+	stats->shared_gpu_snapshot_valid = !encoder->media;
 	if (success && obs && encoder->media) {
-		pthread_mutex_lock(&obs->video.mixes_mutex);
-		for (size_t i = 0; i < obs->video.mixes.num; i++) {
-			struct obs_core_video_mix *mix = obs->video.mixes.array[i];
-			if (mix->video != encoder->media || !mix->gpu_encoder_mutex_initialized)
-				continue;
+		if (pthread_mutex_trylock(&obs->video.mixes_mutex) == 0) {
+			stats->shared_gpu_snapshot_valid = true;
+			for (size_t i = 0; i < obs->video.mixes.num; i++) {
+				struct obs_core_video_mix *mix = obs->video.mixes.array[i];
+				if (mix->video != encoder->media)
+					continue;
+				if (!mix->gpu_encoder_mutex_initialized)
+					break;
 
-			pthread_mutex_lock(&mix->gpu_encoder_mutex);
+				if (pthread_mutex_trylock(&mix->gpu_encoder_mutex) != 0) {
+					stats->shared_gpu_snapshot_valid = false;
+					break;
+				}
 			const size_t queued = mix->gpu_encoder_queue.size / sizeof(struct obs_tex_frame);
 			const size_t available_surfaces =
 				mix->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame);
@@ -1428,10 +1436,11 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 					stats->bottleneck = OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP;
 				}
 			}
-			pthread_mutex_unlock(&mix->gpu_encoder_mutex);
-			break;
+				pthread_mutex_unlock(&mix->gpu_encoder_mutex);
+				break;
+			}
+			pthread_mutex_unlock(&obs->video.mixes_mutex);
 		}
-		pthread_mutex_unlock(&obs->video.mixes_mutex);
 	}
 
 	pthread_mutex_unlock((pthread_mutex_t *)&encoder->video_stats_mutex);

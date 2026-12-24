@@ -92,6 +92,7 @@ struct obs_encoder_video_pipeline_stats {
 	enum obs_encoder_video_pipeline_bottleneck bottleneck;
 
 	/* Mix-wide shared texture pool; repeated on each encoder using this mix. */
+	bool shared_gpu_snapshot_valid;
 	bool shared_gpu_pool_present;
 	bool shared_gpu_overflowed;
 	bool shared_gpu_active_sequence;
