@@ -1597,7 +1597,7 @@ extern bool start_gpu_encode(obs_encoder_t *encoder);
 extern void activate_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
 extern bool obs_is_gpu_encoder_lane_thread(void);
-extern void obs_gpu_encoder_lane_mark_failure(void);
+extern void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder);
 
 extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
