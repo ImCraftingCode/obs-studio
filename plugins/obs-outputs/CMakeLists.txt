@@ -44,7 +44,6 @@ target_sources(
     librtmp/rtmp.c
     librtmp/rtmp.h
     librtmp/rtmp_sys.h
-    mp4-mux-internal.h
     mp4-mux.c
     mp4-mux.h
     mp4-record-budget.h
