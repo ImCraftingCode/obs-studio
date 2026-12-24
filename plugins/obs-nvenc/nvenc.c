@@ -2900,21 +2900,22 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
 #define NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS 5000U
 
 bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
-				     size_t *pending_texture_index)
+				     size_t *pending_texture_index, bool *retention_failed)
 {
-	if (!enc || !input_surface_index || !pending_texture_index || enc->non_texture ||
-	    enc->iterative_enabled || !enc->output_sync_initialized)
+	if (!enc || !input_surface_index || !pending_texture_index || !retention_failed ||
+	    enc->non_texture || enc->iterative_enabled || !enc->output_sync_initialized)
 		return false;
 
 	*input_surface_index = SIZE_MAX;
 	*pending_texture_index = SIZE_MAX;
+	*retention_failed = false;
 
 	struct timespec deadline = {0};
 	if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
 		error("Unable to establish a deadline for NVENC input-retention backpressure.");
 		obs_encoder_set_last_error(enc->encoder,
 					   "NVENC could not establish a bounded input-retention wait. Recording was stopped.");
-		obs_encoder_signal_failure(enc->encoder);
+		*retention_failed = true;
 		return false;
 	}
 	deadline.tv_sec += NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS / 1000U;
@@ -3028,7 +3029,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 	obs_encoder_set_last_error(
 		enc->encoder,
 		"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording was stopped; see the NVENC retention diagnostic in the log.");
-	obs_encoder_signal_failure(enc->encoder);
+	*retention_failed = true;
 	return false;
 }
 #endif
