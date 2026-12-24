@@ -379,6 +379,7 @@ struct obs_task_info {
 
 struct obs_core_video_mix {
 	struct obs_view *view;
+	struct obs_canvas *canvas;
 
 	gs_stagesurf_t *active_copy_surfaces[NUM_TEXTURES][NUM_CHANNELS];
 	gs_stagesurf_t *copy_surfaces[NUM_TEXTURES][NUM_CHANNELS];
@@ -703,6 +704,7 @@ struct obs_weak_ref {
 struct obs_weak_object {
 	struct obs_weak_ref ref;
 	struct obs_context_data *object;
+	bool destroy_deferred;
 };
 
 typedef void (*obs_destroy_cb)(void *obj);
@@ -801,6 +803,7 @@ static inline bool obs_weak_ref_expired(struct obs_weak_ref *ref)
 struct obs_weak_canvas {
 	struct obs_weak_ref ref;
 	struct obs_canvas *canvas;
+	bool destroy_deferred;
 };
 
 struct obs_canvas {
@@ -819,12 +822,13 @@ struct obs_canvas {
 	 * though this may change in the future. */
 	struct obs_view view;
 	struct obs_core_video_mix *mix;
+	bool destroy_pending;
 };
 
 extern obs_canvas_t *obs_create_main_canvas(void);
 extern void obs_canvas_destroy(obs_canvas_t *canvas);
-extern void obs_canvas_clear_mix(obs_canvas_t *canvas);
-extern void obs_free_canvas_mixes(void);
+extern bool obs_canvas_clear_mix(obs_canvas_t *canvas);
+extern bool obs_free_canvas_mixes(void);
 extern bool obs_canvas_has_valid_video_info(obs_canvas_t *canvas);
 extern bool obs_canvas_reset_video_internal(obs_canvas_t *canvas, struct obs_video_info *ovi);
 extern void obs_canvas_insert_source(obs_canvas_t *canvas, obs_source_t *source);
