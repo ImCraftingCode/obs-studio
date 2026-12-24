@@ -849,6 +849,10 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 
 	const HRESULT acquire_hr = keyed_mutex->lpVtbl->AcquireSync(keyed_mutex, surface.lock_key, 0);
 	if (acquire_hr != S_OK) {
+		blog(LOG_ERROR,
+		     "GPU encoder lane '%s' could not acquire input texture key %llu for sequence %llu (HRESULT 0x%08lX).",
+		     lane->encoder->context.name, (unsigned long long)surface.lock_key,
+		     (unsigned long long)source->sequence, (unsigned long)acquire_hr);
 		pthread_mutex_lock(&lane->mutex);
 		deque_push_back(&lane->retired, &surface, sizeof(surface));
 		pthread_mutex_unlock(&lane->mutex);
