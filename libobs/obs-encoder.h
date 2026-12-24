@@ -102,6 +102,8 @@ struct obs_encoder_video_pipeline_stats {
 	uint32_t shared_gpu_surfaces_in_use, shared_gpu_surfaces_available;
 	uint32_t shared_gpu_surfaces_retired, shared_gpu_producers, shared_gpu_active_encoders;
 	uint64_t shared_gpu_sequence_backlog;
+	uint64_t shared_gpu_fanout_avg_us, shared_gpu_fanout_max_us;
+	uint64_t shared_gpu_fanout_failures;
 
 	/* Per-encoder isolation lane; the shared source pool is reported separately. */
 	bool lane_snapshot_valid;
@@ -115,6 +117,8 @@ struct obs_encoder_video_pipeline_stats {
 	uint32_t lane_surfaces_available, lane_surfaces_retired;
 	uint32_t lane_dispatch_references;
 	uint64_t lane_dispatched_sequence, lane_completed_sequence;
+	uint64_t lane_callback_avg_us, lane_callback_max_us;
+	uint64_t lane_dispatch_failures, lane_queue_saturations, lane_callback_failures;
 
 	/* Core packet handoff, after NVENC has produced the packet. */
 	bool core_video_snapshot_valid;
