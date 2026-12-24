@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <cmocka.h>
 
 #include <util/array-serializer.h>
@@ -129,13 +130,14 @@ static void buffered_file_serializer_flush_test(void **state)
 	assert_int_equal(stats.flush_count, 1);
 	assert_false(stats.output_error);
 
+	assert_true(buffered_file_serializer_finish(&s));
+
+	/* Read after close to avoid platform-specific sharing-mode assumptions. */
 	FILE *file = os_fopen(path, "rb");
 	assert_non_null(file);
 	assert_int_equal(fread(actual, 1, sizeof(actual), file), sizeof(actual));
 	assert_memory_equal(actual, expected, sizeof(expected));
 	fclose(file);
-
-	assert_true(buffered_file_serializer_finish(&s));
 	os_unlink(path);
 }
 
