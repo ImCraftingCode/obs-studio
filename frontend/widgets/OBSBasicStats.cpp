@@ -263,6 +263,9 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageAudioPipeline = new QLabel(storageGroup);
 	storageAudioPipeline->setWordWrap(true);
 	addStorageLabel("Basic.Stats.Storage.AudioPipeline", storageAudioPipeline);
+	storageVideoPipeline = new QLabel(storageGroup);
+	storageVideoPipeline->setWordWrap(true);
+	addStorageLabel("Basic.Stats.Storage.VideoPipeline", storageVideoPipeline);
 
 	videoEncoderGroup = new QGroupBox(QTStr("Basic.Stats.NVENC.Title"), this);
 	videoEncoderLayout = new QVBoxLayout(videoEncoderGroup);
@@ -598,6 +601,7 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 		storageWriterLatency->setText(QStringLiteral("—"));
 		storageProducerWait->setText(QStringLiteral("—"));
 		storageAudioPipeline->setText(QStringLiteral("—"));
+		storageVideoPipeline->setText(QStringLiteral("—"));
 		setClasses(storageStatus, "");
 		storageSampleValid = false;
 		storageOutputName.clear();
@@ -674,6 +678,18 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 	const uint64_t audioDiscardedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_discarded"));
 	const uint64_t audioRejected = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_packets_rejected"));
 	const uint64_t audioRejectedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "audio_bytes_rejected"));
+	const uint64_t videoQueuePackets = (uint64_t)qMax(0LL, calldata_int(&cd, "video_queue_packets"));
+	const uint64_t videoQueueBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_queue_bytes"));
+	const uint64_t videoInFlightPackets = (uint64_t)qMax(0LL, calldata_int(&cd, "video_in_flight_packets"));
+	const uint64_t videoInFlightBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_in_flight_bytes"));
+	const uint64_t videoQueued = (uint64_t)qMax(0LL, calldata_int(&cd, "video_packets_queued"));
+	const uint64_t videoQueuedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_bytes_queued"));
+	const uint64_t videoMuxed = (uint64_t)qMax(0LL, calldata_int(&cd, "video_packets_submitted_to_muxer"));
+	const uint64_t videoMuxedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_bytes_submitted_to_muxer"));
+	const uint64_t videoDiscarded = (uint64_t)qMax(0LL, calldata_int(&cd, "video_packets_discarded"));
+	const uint64_t videoDiscardedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_bytes_discarded"));
+	const uint64_t videoRejected = (uint64_t)qMax(0LL, calldata_int(&cd, "video_packets_rejected"));
+	const uint64_t videoRejectedBytes = (uint64_t)qMax(0LL, calldata_int(&cd, "video_bytes_rejected"));
 	calldata_free(&cd);
 
 	if (!active) {
@@ -700,6 +716,14 @@ void OBSBasicStats::UpdateStorageStats(obs_output_t *output)
 			.arg((qulonglong)audioDiscardedBytes)
 			.arg((qulonglong)audioRejected)
 			.arg((qulonglong)audioRejectedBytes));
+	storageVideoPipeline->setText(
+		QTStr("Basic.Stats.Storage.VideoPipelineValue")
+			.arg((qulonglong)videoQueued).arg((qulonglong)videoQueuedBytes)
+			.arg((qulonglong)videoMuxed).arg((qulonglong)videoMuxedBytes)
+			.arg((qulonglong)(videoQueuePackets + videoInFlightPackets))
+			.arg((qulonglong)(videoQueueBytes + videoInFlightBytes))
+			.arg((qulonglong)videoDiscarded).arg((qulonglong)videoDiscardedBytes)
+			.arg((qulonglong)videoRejected).arg((qulonglong)videoRejectedBytes));
 
 	const uint64_t writerPending = writerQueued + writerInFlight;
 	storageWorkerQueueProgress->setValue(StorageUsagePercent(queueBytes, queueLimit));
@@ -1049,6 +1073,15 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			.arg((qulonglong)stats.packets_produced).arg(FormatStorageBytes(stats.bytes_produced))
 			.arg((qulonglong)stats.callback_failures).arg((qulonglong)stats.submission_errors)
 			.arg((qulonglong)stats.completion_timeouts);
+		const QString coreDelivery = stats.core_video_snapshot_valid
+			? QTStr("Basic.Stats.NVENC.CoreDelivery")
+				  .arg((qulonglong)stats.core_video_packets_received)
+				  .arg(FormatStorageBytes(stats.core_video_bytes_received))
+				  .arg((qulonglong)stats.core_video_packet_dispatches)
+				  .arg((qulonglong)stats.core_video_callback_invocations)
+				  .arg((qulonglong)stats.core_video_dispatch_avg_us)
+				  .arg((qulonglong)stats.core_video_dispatch_max_us)
+			: QTStr("Basic.Stats.NVENC.CoreDeliveryDeferred");
 		const QString timing = QTStr("Basic.Stats.NVENC.Timing")
 			.arg((qulonglong)stats.queue_dispatch_avg_us).arg((qulonglong)stats.queue_dispatch_max_us)
 			.arg((qulonglong)stats.encode_call_avg_us).arg((qulonglong)stats.encode_call_max_us)
@@ -1088,7 +1121,8 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 		const QString pressure = QTStr("Basic.Stats.NVENC.Bottleneck").arg(QTStr(bottleneckKey));
 		row.label->setText(heading + QLatin1Char('\n') + mode + QLatin1Char('\n') +
 				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') +
-				   flow + QLatin1Char('\n') + timing + QLatin1Char('\n') + pressure);
+				   flow + QLatin1Char('\n') + coreDelivery + QLatin1Char('\n') +
+				   timing + QLatin1Char('\n') + pressure);
 
 		row.inputProgress->setValue(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity));
 		row.deferredProgress->setValue(

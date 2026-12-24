@@ -40,6 +40,7 @@ class OBSBasicStats : public QFrame {
 	QLabel *storageWriterLatency = nullptr;
 	QLabel *storageProducerWait = nullptr;
 	QLabel *storageAudioPipeline = nullptr;
+	QLabel *storageVideoPipeline = nullptr;
 	QGroupBox *videoEncoderGroup = nullptr;
 	QLabel *videoEncoderStatus = nullptr;
 	QVBoxLayout *videoEncoderLayout = nullptr;
