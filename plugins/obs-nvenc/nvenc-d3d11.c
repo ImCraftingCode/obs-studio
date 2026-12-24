@@ -3,6 +3,7 @@
 #include "nvenc-d3d11-ownership.h"
 
 #include <util/platform.h>
+#include <media-io/video-io.h>
 
 #include <stdio.h>
 
@@ -212,7 +213,9 @@ bool d3d11_free(struct nvenc_data *enc)
 
 static bool d3d11_texture_init(struct nvenc_data *enc, struct nv_texture *nvtex)
 {
-	const bool p010 = obs_encoder_video_tex_active(enc->encoder, VIDEO_FORMAT_P010);
+	video_t *video = obs_encoder_video(enc->encoder);
+	const struct video_output_info *video_info = video ? video_output_get_info(video) : NULL;
+	const bool p010 = video_info && video_info->format == VIDEO_FORMAT_P010;
 
 	D3D11_TEXTURE2D_DESC desc = {0};
 	desc.Width = enc->cx;
