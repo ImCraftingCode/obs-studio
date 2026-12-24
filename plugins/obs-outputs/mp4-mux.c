@@ -23,7 +23,9 @@
 #include <util/dstr.h>
 
 #include "rtmp-av1.h"
+#ifdef ENABLE_HEVC
 #include "rtmp-hevc.h"
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/packet.h>
@@ -193,7 +195,11 @@ static bool mp4_mux_set_video_extradata(AVCodecParameters *parameters, obs_encod
 		parsed_size = obs_parse_avc_header(&parsed, source, source_size);
 		break;
 	case AV_CODEC_ID_HEVC:
+#ifdef ENABLE_HEVC
 		parsed_size = obs_parse_hevc_header(&parsed, source, source_size);
+#else
+		return false;
+#endif
 		break;
 	case AV_CODEC_ID_AV1:
 		parsed_size = obs_parse_av1_header(&parsed, source, source_size);
@@ -457,9 +463,15 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 		return NULL;
 	}
 
-	mux->avio = avio_alloc_context(av_malloc(MP4_MUX_IO_BUFFER_SIZE), MP4_MUX_IO_BUFFER_SIZE, 1, mux, NULL,
-				       mp4_mux_avio_write, mp4_mux_avio_seek);
+	uint8_t *io_buffer = av_malloc(MP4_MUX_IO_BUFFER_SIZE);
+	if (!io_buffer) {
+		mp4_mux_destroy(mux);
+		return NULL;
+	}
+	mux->avio = avio_alloc_context(io_buffer, MP4_MUX_IO_BUFFER_SIZE, 1, mux, NULL, mp4_mux_avio_write,
+				       mp4_mux_avio_seek);
 	if (!mux->avio) {
+		av_free(io_buffer);
 		mp4_mux_destroy(mux);
 		return NULL;
 	}
@@ -497,7 +509,11 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 		obs_parse_avc_packet(&converted, packet);
 		break;
 	case AV_CODEC_ID_HEVC:
+#ifdef ENABLE_HEVC
 		obs_parse_hevc_packet(&converted, packet);
+#else
+		return MP4_MUX_SUBMIT_ERROR;
+#endif
 		break;
 	case AV_CODEC_ID_AV1:
 		obs_parse_av1_packet(&converted, packet);
@@ -527,18 +543,26 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 	av_packet->stream_index = track->stream->index;
 	av_packet->pts = packet->pts;
 	av_packet->dts = packet->dts;
-	av_packet->duration = track->type == OBS_ENCODER_VIDEO ? 1 : track->audio_frame_size;
-	if (track->type == OBS_ENCODER_AUDIO && track->audio_bytes_per_sample && track->audio_channels) {
-		const int frame_bytes = track->audio_bytes_per_sample * track->audio_channels;
-		if (frame_bytes > 0 && packet->size % (size_t)frame_bytes == 0)
-			av_packet->duration = (int64_t)(packet->size / (size_t)frame_bytes);
-	}
+	av_packet->duration = 0;
 	av_packet->pos = -1;
 	av_packet->time_base = (AVRational){(int)packet->timebase_num, (int)packet->timebase_den};
 	if (converted.keyframe || packet->keyframe)
 		av_packet->flags |= AV_PKT_FLAG_KEY;
 	av_packet_rescale_ts(av_packet, av_packet->time_base, track->stream->time_base);
 	av_packet->time_base = track->stream->time_base;
+
+	/* Durations are in the muxer's stream time base. Video uses one frame
+	 * tick; audio uses samples (the audio stream time base is 1/sample_rate). */
+	if (track->type == OBS_ENCODER_VIDEO) {
+		av_packet->duration = 1;
+	} else {
+		av_packet->duration = track->audio_frame_size;
+		if (track->audio_bytes_per_sample && track->audio_channels) {
+			const int frame_bytes = track->audio_bytes_per_sample * track->audio_channels;
+			if (frame_bytes > 0 && converted.size % (size_t)frame_bytes == 0)
+				av_packet->duration = (int64_t)(converted.size / (size_t)frame_bytes);
+		}
+	}
 
 	/*
 	 * mp4-output's single recording worker is already the packet interleaver.
