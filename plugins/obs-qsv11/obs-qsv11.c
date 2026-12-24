@@ -89,6 +89,11 @@ struct obs_qsv {
 	qsv_param_t params;
 	qsv_t *context;
 
+	/* QSV session state is per encoder. Independent lanes must not share a
+	 * process-wide lock around steady-state encode operations. */
+	pthread_mutex_t encode_mutex;
+	bool encode_mutex_initialized;
+
 	DARRAY(uint8_t) packet_data;
 
 	uint8_t *extra_data;
@@ -134,18 +139,25 @@ static const char *obs_qsv_getname_hevc(void *type_data)
 
 static void clear_data(struct obs_qsv *obsqsv)
 {
+	if (!obsqsv || !obsqsv->encode_mutex_initialized)
+		return;
+
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 	if (obsqsv->context) {
+		/* Only the QSV runtime's shared device/allocator accounting remains
+		 * globally serialized; other sessions keep encoding independently. */
 		pthread_mutex_lock(&g_QsvLock);
 		qsv_encoder_close(obsqsv->context);
 		obsqsv->context = NULL;
 		pthread_mutex_unlock(&g_QsvLock);
 
-		// bfree(obsqsv->sei);
 		bfree(obsqsv->extra_data);
-
-		// obsqsv->sei = NULL;
 		obsqsv->extra_data = NULL;
+		obsqsv->extra_data_size = 0;
+		obsqsv->sei = NULL;
+		obsqsv->sei_size = 0;
 	}
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
 }
 
 static void obs_qsv_destroy(void *data)
@@ -156,8 +168,23 @@ static void obs_qsv_destroy(void *data)
 		os_end_high_performance(obsqsv->performance_token);
 		clear_data(obsqsv);
 		da_free(obsqsv->packet_data);
+		if (obsqsv->encode_mutex_initialized) {
+			pthread_mutex_destroy(&obsqsv->encode_mutex);
+			obsqsv->encode_mutex_initialized = false;
+		}
 		bfree(obsqsv);
 	}
+}
+
+static void obs_qsv_destroy_uninitialized(struct obs_qsv *obsqsv)
+{
+	if (!obsqsv)
+		return;
+	if (obsqsv->encode_mutex_initialized) {
+		pthread_mutex_destroy(&obsqsv->encode_mutex);
+		obsqsv->encode_mutex_initialized = false;
+	}
+	bfree(obsqsv);
 }
 
 static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
@@ -756,22 +783,36 @@ static void load_headers(struct obs_qsv *obsqsv)
 static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
-	obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
-	obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
-	if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
-		obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
+	bool success = false;
 
-	if (!qsv_encoder_reconfig(obsqsv->context, &obsqsv->params)) {
-		warn("Failed to reconfigure");
+	if (!obsqsv || !obsqsv->encode_mutex_initialized)
 		return false;
-	}
 
-	return true;
+	pthread_mutex_lock(&obsqsv->encode_mutex);
+	if (obsqsv->context) {
+		obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+		obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+		if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
+			obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
+		success = qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
+	}
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
+
+	if (!success)
+		warn("Failed to reconfigure");
+	return success;
 }
 
 static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_encoder_t *encoder, bool useTexAlloc)
 {
 	struct obs_qsv *obsqsv = bzalloc(sizeof(struct obs_qsv));
+	if (!obsqsv)
+		return NULL;
+	if (pthread_mutex_init(&obsqsv->encode_mutex, NULL) != 0) {
+		obs_qsv_destroy_uninitialized(obsqsv);
+		return NULL;
+	}
+	obsqsv->encode_mutex_initialized = true;
 	obsqsv->encoder = encoder;
 	obsqsv->codec = codec;
 
@@ -784,7 +825,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 			const char *const text = obs_module_text("10bitUnsupportedAvc");
 			obs_encoder_set_last_error(encoder, text);
 			error("%s", text);
-			bfree(obsqsv);
+			obs_qsv_destroy_uninitialized(obsqsv);
 			return NULL;
 		}
 		obsqsv->params.video_fmt_10bit = true;
@@ -794,7 +835,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		const char *const text = obs_module_text("16bitUnsupported");
 		obs_encoder_set_last_error(encoder, text);
 		error("%s", text);
-		bfree(obsqsv);
+		obs_qsv_destroy_uninitialized(obsqsv);
 		return NULL;
 	}
 	default:
@@ -804,15 +845,18 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 			const char *const text = obs_module_text("8bitUnsupportedHdr");
 			obs_encoder_set_last_error(encoder, text);
 			error("%s", text);
-			bfree(obsqsv);
+			obs_qsv_destroy_uninitialized(obsqsv);
 			return NULL;
 		}
 		}
 	}
 
 	if (update_settings(obsqsv, settings)) {
+		/* oneVPL's shared D3D11 allocator and encoder reference count are
+		 * process-wide. Serialize construction only, not EncodeFrameAsync. */
 		pthread_mutex_lock(&g_QsvLock);
 		obsqsv->context = qsv_encoder_open(&obsqsv->params, codec, useTexAlloc);
+		qsv_encoder_version(&g_verMajor, &g_verMinor);
 		pthread_mutex_unlock(&g_QsvLock);
 
 		if (obsqsv->context == NULL)
@@ -825,7 +869,6 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		warn("bad settings specified");
 	}
 
-	qsv_encoder_version(&g_verMajor, &g_verMinor);
 
 	blog(LOG_INFO,
 	     "\tmajor:          %d\n"
@@ -833,7 +876,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 	     g_verMajor, g_verMinor);
 
 	if (!obsqsv->context) {
-		bfree(obsqsv);
+		obs_qsv_destroy_uninitialized(obsqsv);
 		return NULL;
 	}
 
@@ -1218,10 +1261,10 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 {
 	struct obs_qsv *obsqsv = data;
 
-	if (!frame || !packet || !received_packet)
+	if (!frame || !packet || !received_packet || !obsqsv->encode_mutex_initialized)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1245,7 +1288,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_mutex);
 		return false;
 	}
 
@@ -1256,7 +1299,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
 
 	return true;
 }
@@ -1279,10 +1322,10 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 		return false;
 	}
 
-	if (!packet || !received_packet)
+	if (!packet || !received_packet || !obsqsv->encode_mutex_initialized)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1301,7 +1344,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_mutex);
 		return false;
 	}
 
@@ -1312,7 +1355,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
 
 	return true;
 }
