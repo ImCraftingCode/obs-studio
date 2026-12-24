@@ -3170,22 +3170,24 @@ void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_i
 }
 
 static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surface_index,
-				       size_t staging_surface_index, size_t pending_texture_index, int64_t pts,
-				       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet,
-				       bool *received_packet)
+				       size_t staging_surface_index, size_t pending_texture_index,
+				       size_t external_texture_index, int64_t pts, uint64_t d3d11_copy_call_ns,
+				       struct encoder_packet *packet, bool *received_packet)
 {
 	const bool has_input_surface = input_surface_index != SIZE_MAX;
 	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
 	const bool has_staging_surface = staging_surface_index != SIZE_MAX;
-	if (!enc || !packet || !received_packet || (has_input_surface && has_pending_texture) ||
-	    (has_pending_texture && has_staging_surface) ||
-	    (!has_input_surface && !has_pending_texture && !has_staging_surface) ||
+	const bool has_external_texture = external_texture_index != SIZE_MAX;
+	const unsigned int input_kinds = (unsigned int)has_input_surface + (unsigned int)has_pending_texture +
+					 (unsigned int)has_staging_surface + (unsigned int)has_external_texture;
+	if (!enc || !packet || !received_packet || input_kinds != 1 ||
 	    (has_input_surface && input_surface_index >= enc->input_surface_count) ||
 	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num)
 #ifdef _WIN32
-	    || (has_pending_texture && pending_texture_index >= enc->pending_textures.num)
+	    || (has_pending_texture && pending_texture_index >= enc->pending_textures.num) ||
+	    (has_external_texture && external_texture_index >= enc->input_textures.num)
 #else
-	    || has_pending_texture
+	    || has_pending_texture || has_external_texture
 #endif
 	)
 		return false;
@@ -3194,6 +3196,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		.input_surface_index = input_surface_index,
 		.staging_surface_index = staging_surface_index,
 		.pending_texture_index = pending_texture_index,
+		.external_texture_index = external_texture_index,
 		.pts = pts,
 		.timebase_num = packet->timebase_num,
 		.timebase_den = packet->timebase_den,
@@ -3235,30 +3238,37 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
 		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, SIZE_MAX, pts,
+	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, SIZE_MAX, SIZE_MAX, pts,
 				  d3d11_copy_call_ns, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, pts,
-				  0, packet, received_packet);
+	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, SIZE_MAX,
+				  pts, 0, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
 				       struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, SIZE_MAX, staging_surface_index, SIZE_MAX, pts, 0, packet,
-				  received_packet);
+	return nvenc_queue_input_internal(enc, SIZE_MAX, staging_surface_index, SIZE_MAX, SIZE_MAX, pts,
+				  0, packet, received_packet);
 }
 
 #ifdef _WIN32
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
 				struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, pending_texture_index, pts, 0, packet,
-				  received_packet);
+	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, pending_texture_index, SIZE_MAX, pts, 0,
+				  packet, received_packet);
+}
+
+bool nvenc_queue_input_external(struct nvenc_data *enc, size_t external_texture_index, int64_t pts,
+				struct encoder_packet *packet, bool *received_packet)
+{
+	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, SIZE_MAX, external_texture_index, pts, 0,
+				  packet, received_packet);
 }
 #endif
 
@@ -5703,8 +5713,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 {
 	if (submitted)
 		*submitted = false;
+	const bool external_input = bs && bs->external_texture_index != SIZE_MAX;
 	if (!enc || !bs || !pic || !packet || !received_packet ||
-	    input_surface_index >= enc->input_surface_count ||
+	    (input_surface_index >= enc->input_surface_count && !(external_input && input_surface_index == SIZE_MAX)) ||
+	    (external_input && (enc->iterative_enabled || input_surface_index != SIZE_MAX)) ||
 	    (enc->iterative_enabled && (!iterative_seed || !iterative_seed->seed)) ||
 	    (!enc->iterative_enabled && iterative_seed))
 		return false;
@@ -5808,9 +5820,10 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY && !enc->iterative_enabled) {
 		/* The submission worker keeps this staged frame queued. NVENC did
-		 * not accept the picture, so release only its transient map and let
-		 * the worker retry after output progress. */
-		if (!nvenc_unmap_input_surface(enc, input_surface_index))
+		 * not accept the picture, so release only a private input map and let
+		 * the worker retry after output progress. A shared external input stays
+		 * mapped and keyed-locked until a later submission/completion boundary. */
+		if (!external_input && !nvenc_unmap_input_surface(enc, input_surface_index))
 			return false;
 		nvenc_mark_sync_outputs_ready(enc);
 		return true;

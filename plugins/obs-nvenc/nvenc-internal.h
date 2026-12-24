@@ -128,6 +128,7 @@ struct nvenc_input_request {
 	size_t input_surface_index; /* SIZE_MAX while a deferred D3D11 frame awaits a registered surface. */
 	size_t staging_surface_index; /* SIZE_MAX when input comes from a shared texture. */
 	size_t pending_texture_index; /* D3D11-only retained input; SIZE_MAX when not deferred. */
+	size_t external_texture_index; /* Registered shared D3D11 input; SIZE_MAX otherwise. */
 	int64_t pts;
 	int32_t timebase_num;
 	int32_t timebase_den;
@@ -360,6 +361,11 @@ struct handle_tex {
 	uint32_t handle;
 	ID3D11Texture2D *tex;
 	IDXGIKeyedMutex *km;
+	NV_ENC_REGISTERED_PTR res;
+	NV_ENC_INPUT_PTR mapped_res;
+	uint64_t lease_id;
+	uint64_t next_key;
+	bool busy;
 #else
 	GLuint tex_id;
 	/* CUDA mappings */
@@ -372,6 +378,7 @@ struct handle_tex {
 struct nv_bitstream {
 	void *ptr;
 	size_t input_surface_index;
+	size_t external_texture_index; /* SIZE_MAX unless an OBS shared D3D11 texture is retained. */
 	uint64_t submitted_ns;
 #ifdef _WIN32
 	HANDLE completion_event;
@@ -432,6 +439,13 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 				     size_t *pending_texture_index, bool *retention_failed);
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
 				struct encoder_packet *packet, bool *received_packet);
+bool nvenc_queue_input_external(struct nvenc_data *enc, size_t external_texture_index, int64_t pts,
+				struct encoder_packet *packet, bool *received_packet);
+bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_texture_index);
+bool d3d11_map_external_input(struct nvenc_data *enc, size_t external_texture_index);
+bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index);
+void d3d11_retire_external_inputs(struct nvenc_data *enc);
+bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable);
 #endif
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
 void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);
