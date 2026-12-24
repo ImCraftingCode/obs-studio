@@ -918,13 +918,15 @@ static void *gpu_encode_thread(void *data)
 	}
 
 exit:
+	/* Complete all uses of dispatcher-owned resources before publishing the
+	 * exit boundary observed by stop_gpu_encoding_thread(). */
+	os_event_signal(video->gpu_encode_inactive);
+	da_free(lanes);
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 	video->gpu_encoder_active_sequence = 0;
 	video->gpu_encode_thread_exited = true;
 	pthread_cond_broadcast(&video->gpu_encoder_cond);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	os_event_signal(video->gpu_encode_inactive);
-	da_free(lanes);
 	return NULL;
 }
 
