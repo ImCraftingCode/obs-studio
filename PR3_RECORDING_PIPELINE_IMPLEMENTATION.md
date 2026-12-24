@@ -1,0 +1,100 @@
+# PR3 recording pipeline implementation
+
+**Branch:** `work/nvenc-iterative-encoding`  
+**PR:** [#3](https://github.com/ImCraftingCode/obs-studio/pull/3)  
+**Implementation snapshot:** 24 December 2026  
+**Verification:** source changes are committed; Windows build and hardware tests remain outstanding.
+
+This note records the implementation currently on PR3 and explicitly separates source-level behavior from unverified runtime behavior.
+
+## GPU capture and scheduling
+
+The Windows capture and encoder path remains WGC/D3D11. The video mix owns a bounded shared source pool and independent per-encoder lane surfaces. A mix-wide dispatcher publishes source frames to serial lane workers; it does not call encoder plugin callbacks. Each lane owns its queue, surface credits, in-flight leases, worker and failure state.
+
+The aggregate texture pool is limited by frame dimensions/format, a maximum of 64 surfaces and the existing 256 MiB configured cap. On Windows, mix initialization queries `IDXGIAdapter3::QueryVideoMemoryInfo` on the adapter backing OBS's D3D11 device. The selected budget is:
+
+`usable = min(256 MiB, max(0, DXGI local budget - process local usage - 64 MiB reserve))`
+
+The number of surfaces is derived from `usable / frame_bytes`. The reserve protects the rest of OBS rendering and other local-memory allocations. If DXGI budget querying is unavailable, the scheduler logs a warning and falls back to the fixed cap. The query is currently sampled at mix initialization; there is no mid-session DXGI budget-change notification or dynamic pool trimming yet.
+
+### Admission and overload
+
+A frame is accepted into a stage only after that stage has reserved a backing surface.
+
+- If the shared source pool has no available credit, the new interval is rejected before publication, counted in `gpu_encoder_source_backpressure_drops`, and included in skipped-frame accounting. The dispatcher and already accepted descriptors continue running.
+- If an encoder lane has no available surface credit, that source interval is rejected for that lane before it enters the lane queue. The lane increments `backpressure_drops` and records the last affected sequence. Other lanes continue; the lane resumes as soon as a completion returns a surface.
+- A non-timeout keyed-mutex failure, abandoned mutex, D3D11 device removal/reset/hang, failed dispatcher resource handoff or fatal encoder callback uses a terminal failure path. The affected lane or shared scheduler stops admitting new work, drains work it can still process, retires resources with uncertain ownership and reports the failure.
+
+Admission drops are explicit and unaccepted. They are not represented as successfully encoded frames. A frame already in a queue or held by a completion-backed texture lease is accepted work and is not silently removed to make room for newer input.
+
+## NVENC D3D11 input ownership
+
+The Windows NVENC texture encoders opt into the appended `async_texture_release` capability. libobs assigns a lease ID and records it in the lane's in-flight registry before entering the plugin callback. Pre-registering the lease makes an immediate completion safe: completion cannot race ahead of core ownership bookkeeping.
+
+For compatible ordinary NVENC input, the existing lane D3D11 texture is registered directly with NVENC. The path requires matching encoder dimensions and native NV12 or P010 format. It removes the additional lane-to-private-input GPU copy. If the resource is incompatible, the previous copy/deferred-input path remains available. Iterative encoding deliberately retains its private input path because one source frame can be submitted repeatedly across candidate states.
+
+The ownership sequence is:
+
+1. The lane worker acquires the texture's keyed mutex and queues an input request to the NVENC submission worker.
+2. The submission worker maps the registered external D3D11 resource and submits it to NVENC.
+3. A transient `NV_ENC_ERR_ENCODER_BUSY` leaves the input mapped and leased while the submission worker retries after output progress. It is not treated as a successful submission.
+4. The completion worker waits for the output event, locks/copies/unlocks the bitstream, unmaps the external input, releases the keyed mutex and completes the libobs lease.
+5. Only after that completion does libobs make the lane texture reusable. Failed unmap or uncertain ownership retires the texture; it is not speculatively reused.
+
+Keyed-mutex timeout is distinguished from abandonment and device-loss errors. Timeout receives bounded retries on the isolated lane worker. Abandoned mutex and device removal/reset/hang are terminal and include HRESULT/removed-reason diagnostics.
+
+Shutdown has a pre-join drain callback. libobs closes lane admission and waits for callbacks already admitted to reach their submission boundary. It then asks NVENC to submit EOS and wait for outstanding submissions/completions. External leases must be returned or explicitly retired before the lane worker is joined. If the backend cannot prove that a resource is no longer in use, cleanup retains the lane/encoder resource rather than freeing it under a live NVENC registration.
+
+## Recording output and fragmented MP4
+
+The existing asynchronous output architecture remains around the muxer:
+
+- encoder callbacks take packet references and enqueue them into a bounded recording queue;
+- one recording worker owns muxing, split-file state and chapter handling;
+- the existing asynchronous buffered-file serializer owns sequential file writing;
+- the configured storage profile continues to select the writer's buffering behavior.
+
+The packet queue is bounded at 8,192 slots and 32 MiB. The total retained packet-reference budget remains 256 MiB. These limits apply to queued/worker-owned packet references; FFmpeg's current fragment sample cluster is separately bounded by MOV muxer options.
+
+The custom MP4 box writer has been replaced by an in-process FFmpeg `libavformat` MOV muxer. It does not use an FFmpeg subprocess or FIFO. A custom AVIO context maps FFmpeg writes and seeks onto the existing serializer.
+
+The muxer creates all configured video/audio streams, including sparse encoder slots. It sets codec IDs, video extradata/configuration records, dimensions, color range/primaries/transfer/matrix, audio sample rate/channel layout and priming samples. OBS H.264 AVCC, HEVC HVCC and AV1 configuration/packet representations are converted to the forms expected by MOV. Audio channel layouts preserve OBS-specific 2.1, 4.1 and ALAC 7.1 mappings.
+
+Packet PTS and DTS are passed independently and rescaled from each OBS packet time base to the stream time base, preserving B-frame decode order. The OBS output interleaver already delivers packet callbacks in interleaved decode-time order. The muxer therefore calls `av_write_frame` directly instead of `av_interleaved_write_frame`, which would add an internal per-stream queue outside OBS's byte-based admission accounting.
+
+The muxer writes with `hybrid_fragmented+empty_moov+frag_keyframe`, a two-second fragment-duration target and a 128 MiB fragment-size ceiling. AVIO output is routed to the bounded asynchronous serializer. A clean trailer converts the hybrid recording into a finalized MP4/MOV. If the process stops unexpectedly, the initial empty `moov` and complete `moof/mdat` fragments already written through the serializer remain available for recovery. A storage write failure is reported as an output failure; error cleanup does not try to invent a clean trailer.
+
+### Empty recording and FFmpeg dependency limitation
+
+The Windows dependency bundle currently referenced by the project is `obsproject/obs-deps` tag `2026-10-23`. Its FFmpeg build script pins FFmpeg 8.1.2 at commit `38b88335f99e76ed89ff3c93f877fdefce736c13`. That source has a zero-sample hybrid-trailer failure when no packet reached movenc.
+
+PR3's `mp4_mux_finalise` therefore skips `av_write_trailer` when `packets_written == 0`; the initial `empty_moov` header remains the empty recording. This is an application-side guard, not an update to the external FFmpeg build. The dependency bundle is maintained in a separate repository and has not been changed by this PR3 work. The FFmpeg dependency itself is therefore not yet upgraded to a release carrying the upstream zero-sample hybrid-trailer fix. Once the dependency bundle is advanced, this guard should be revalidated against that release and its regression tests.
+
+## Preview
+
+The preview display is capped at 60 FPS in normal operation. Recording-start changes the cap to 30 FPS; recording-stop restores 60 FPS. These changes are attached to the recording state transitions, not only to display creation.
+
+This reduces preview work, but does not prove that every possible graphics-driver or UI stall is isolated from composition. The D3D11 encoder fan-out and NVENC submission/completion callbacks do not run on the Qt preview draw callback; end-to-end graphics contention still requires hardware validation.
+
+## Tests and verification
+
+Committed deterministic logic checks include:
+
+- keyed-mutex result classification and bounded-timeout retry checks in `obs-nvenc-test`;
+- GPU memory-budget selection tests in `test_gpu_encode_budget`;
+- existing recording packet-admission budget tests in `test_mp4_record_budget`.
+
+The GPU budget selection helper was separately compiled with the available C compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; seven boundary assertions passed. This exercised a standalone check of the helper logic. It did not build or run the repository's CMocka target.
+
+Not verified in this environment:
+
+- the full Windows/MSVC build or Qt/UIC build;
+- the actual CMake/CMocka tests;
+- NVENC registration, completion, keyed-mutex and EOS behavior on D3D11 hardware;
+- WGC/game capture at 4K60, multi-encoder fairness or overload recovery;
+- MP4 playback, B-frame timing, chapters, clean finalisation, process-crash recovery, zero-packet output and storage-error injection;
+- runtime preview-stall isolation.
+
+This environment has no local OBS checkout, no CMocka package and no FFmpeg development headers. A shallow clone failed because GitHub DNS resolution was unavailable. No CI workflow run or combined commit status was reported for the checked PR head. Source review and the standalone helper check are not a successful application build or integration test.
+
+The buffered writer records bytes written and time spent in `fwrite`; that does not establish durable-media flush semantics. This implementation preserves complete fragments written through the writer but does not claim power-loss durability without an explicit durable-flush policy.
