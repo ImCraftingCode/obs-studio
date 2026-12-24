@@ -451,6 +451,17 @@ static inline void mark_gpu_encoder_overflow(struct obs_core_video_mix *video, i
 		video_output_inc_texture_skipped_frames(video->video);
 	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
 		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+		blog(LOG_ERROR,
+		     "GPU encoder texture retention exhausted; stopping encoders after draining accepted frames "
+		     "(new_intervals=%d next_sequence=%llu completed_sequence=%llu active_sequence=%llu "
+		     "queued_descriptors=%zu available_surfaces=%zu retired_surfaces=%zu producers_in_flight=%zu).",
+		     skipped_count, (unsigned long long)video->gpu_encoder_next_sequence,
+		     (unsigned long long)video->gpu_encoder_completed_sequence,
+		     (unsigned long long)video->gpu_encoder_active_sequence,
+		     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_producers);
 		os_sem_post(video->gpu_encode_semaphore);
 	}
 }
