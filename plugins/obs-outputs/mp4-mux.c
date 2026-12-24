@@ -54,6 +54,7 @@ struct mp4_mux_track {
 	AVStream *stream;
 	enum obs_encoder_type type;
 	int audio_frame_size;
+	uint32_t video_frame_duration;
 	int audio_channels;
 	int audio_bytes_per_sample;
 };
@@ -279,8 +280,13 @@ static bool mp4_mux_add_video_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 
 	video_t *video = obs_encoder_video(encoder);
 	const struct video_output_info *info = video ? video_output_get_info(video) : NULL;
-	if (!info || !info->fps_num || !info->fps_den) {
-		blog(LOG_ERROR, "MP4/MOV video encoder has no valid video timing information.");
+	int32_t average_rate_num = 0;
+	int32_t average_rate_den = 0;
+	uint32_t frame_duration = 0;
+	const uint32_t frame_rate_divisor = obs_encoder_get_frame_rate_divisor(encoder);
+	if (!info || !mp4_mux_video_timing(info->fps_num, info->fps_den, frame_rate_divisor,
+					  &average_rate_num, &average_rate_den, &frame_duration)) {
+		blog(LOG_ERROR, "MP4/MOV video encoder has invalid or unsupported frame timing information.");
 		return false;
 	}
 
@@ -303,13 +309,14 @@ static bool mp4_mux_add_video_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 	}
 
 	stream->time_base = (AVRational){(int)info->fps_den, (int)info->fps_num};
-	stream->avg_frame_rate = (AVRational){(int)info->fps_num, (int)info->fps_den};
+	stream->avg_frame_rate = (AVRational){average_rate_num, average_rate_den};
 	stream->id = (int)mux->track_count + 1;
 
 	struct mp4_mux_track *track = &mux->tracks[mux->track_count++];
 	track->encoder = encoder;
 	track->stream = stream;
 	track->type = OBS_ENCODER_VIDEO;
+	track->video_frame_duration = frame_duration;
 	return true;
 }
 
@@ -614,16 +621,24 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 	av_packet->dts = packet->dts;
 	av_packet->duration = 0;
 	av_packet->pos = -1;
-	av_packet->time_base = (AVRational){(int)packet->timebase_num, (int)packet->timebase_den};
+	const AVRational packet_time_base = {(int)packet->timebase_num, (int)packet->timebase_den};
+	av_packet->time_base = packet_time_base;
 	if (converted.keyframe || packet->keyframe)
 		av_packet->flags |= AV_PKT_FLAG_KEY;
-	av_packet_rescale_ts(av_packet, av_packet->time_base, track->stream->time_base);
+	av_packet_rescale_ts(av_packet, packet_time_base, track->stream->time_base);
 	av_packet->time_base = track->stream->time_base;
 
-	/* Durations are in the muxer's stream time base. Video uses one frame
-	 * tick; audio uses samples (the audio stream time base is 1/sample_rate). */
+	/* Durations are in the negotiated muxer stream time base. OBS video PTS
+	 * advances by frame_rate_divisor source ticks; audio duration is samples. */
 	if (track->type == OBS_ENCODER_VIDEO) {
-		av_packet->duration = 1;
+		av_packet->duration = av_rescale_q((int64_t)track->video_frame_duration, packet_time_base,
+					   track->stream->time_base);
+		if (av_packet->duration <= 0) {
+			blog(LOG_ERROR, "MP4/MOV video sample duration could not be represented in the stream time base.");
+			av_packet_free(&av_packet);
+			obs_encoder_packet_release(&converted);
+			return mp4_mux_submit_error(mux);
+		}
 	} else {
 		av_packet->duration = track->audio_frame_size;
 		if (track->audio_bytes_per_sample && track->audio_channels) {

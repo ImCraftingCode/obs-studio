@@ -6,6 +6,39 @@
 #include "mp4-record-budget.h"
 #include "mp4-mux-policy.h"
 
+static void mov_video_timing_respects_frame_rate_divisors(void **state)
+{
+	(void)state;
+	int32_t average_num = 0;
+	int32_t average_den = 0;
+	uint32_t duration = 0;
+
+	assert_true(mp4_mux_video_timing(60, 1, 1, &average_num, &average_den, &duration));
+	assert_int_equal(average_num, 60);
+	assert_int_equal(average_den, 1);
+	assert_int_equal(duration, 1);
+
+	assert_true(mp4_mux_video_timing(60, 1, 2, &average_num, &average_den, &duration));
+	assert_int_equal(average_num, 30);
+	assert_int_equal(average_den, 1);
+	assert_int_equal(duration, 2);
+
+	assert_true(mp4_mux_video_timing(30000, 1001, 2, &average_num, &average_den, &duration));
+	assert_int_equal(average_num, 15000);
+	assert_int_equal(average_den, 1001);
+	assert_int_equal(duration, 2);
+
+	assert_true(mp4_mux_video_timing(60000, 1001, 3, &average_num, &average_den, &duration));
+	assert_int_equal(average_num, 20000);
+	assert_int_equal(average_den, 1001);
+	assert_int_equal(duration, 3);
+
+	assert_false(mp4_mux_video_timing(0, 1001, 1, &average_num, &average_den, &duration));
+	assert_false(mp4_mux_video_timing(30000, 0, 1, &average_num, &average_den, &duration));
+	assert_false(mp4_mux_video_timing(30000, 1001, 0, &average_num, &average_den, &duration));
+	assert_false(mp4_mux_video_timing(1, INT32_MAX, 2, &average_num, &average_den, &duration));
+}
+
 static void worker_queue_and_retained_budget_are_independent(void **state)
 {
 	(void)state;
@@ -90,6 +123,7 @@ static void budget_arithmetic_rejects_over_limit_inputs(void **state)
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(mov_video_timing_respects_frame_rate_divisors),
 		cmocka_unit_test(worker_queue_and_retained_budget_are_independent),
 		cmocka_unit_test(worker_queue_byte_limit_is_enforced),
 		cmocka_unit_test(worker_queue_packet_count_limit_is_enforced),

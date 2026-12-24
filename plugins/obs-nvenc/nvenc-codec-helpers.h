@@ -1,6 +1,24 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+
+/* Convert OBS's source-frame time-base tick into the actual packet interval. */
+static inline bool nvenc_frame_duration_ticks(int32_t timebase_num, uint32_t frame_rate_divisor,
+					      uint64_t *duration)
+{
+	if (timebase_num <= 0 || !frame_rate_divisor || !duration)
+		return false;
+	const uint64_t base = (uint64_t)(uint32_t)timebase_num;
+	if (base > UINT64_MAX / frame_rate_divisor)
+		return false;
+	const uint64_t result = base * frame_rate_divisor;
+	if (!result || result > INT64_MAX)
+		return false;
+	*duration = result;
+	return true;
+}
 
 enum codec_type {
 	CODEC_H264,

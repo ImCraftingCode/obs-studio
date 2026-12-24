@@ -1438,6 +1438,26 @@ static bool iterative_selection_logic_tests()
 	return true;
 }
 
+static bool nvenc_video_frame_duration_logic_tests()
+{
+	uint64_t duration = 0;
+	if (!nvenc_frame_duration_ticks(1001, 1, &duration) || duration != 1001 ||
+	    !nvenc_frame_duration_ticks(1001, 2, &duration) || duration != 2002 ||
+	    !nvenc_frame_duration_ticks(1, 3, &duration) || duration != 3 ||
+	    nvenc_frame_duration_ticks(0, 2, &duration) ||
+	    nvenc_frame_duration_ticks(1001, 0, &duration) ||
+	    nvenc_frame_duration_ticks(1001, 2, nullptr))
+		return false;
+
+	/* The normal B-frame timestamp offset and iterative duration now use the
+	 * same complete frame interval rather than one base composition tick. */
+	int64_t dts = 0;
+	if (!nvenc_iterative_initial_decode_dts(0, false, 2, 2002, &dts) || dts != -4004 ||
+	    !nvenc_iterative_initial_decode_dts(0, true, 2, 2002, &dts) || dts != 0)
+		return false;
+	return true;
+}
+
 static bool nvenc_busy_policy_logic_tests()
 {
 	const uint64_t start = 1000000ULL;
@@ -1465,7 +1485,10 @@ int main(int argc, char **argv)
 	/* Run pure logic tests only when explicitly requested by CTest or a developer.
 	 * The production capability probe must run independently of these tests. */
 	if (argc == 2 && string_view(argv[1]) == "--logic-only")
-		return iterative_selection_logic_tests() && nvenc_busy_policy_logic_tests() ? 0 : 1;
+		return iterative_selection_logic_tests() && nvenc_video_frame_duration_logic_tests() &&
+			       nvenc_busy_policy_logic_tests()
+		       ? 0
+		       : 1;
 
 	future<int> f = async(launch::async, check_thread);
 	future_status status = f.wait_for(2.5s);

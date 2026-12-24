@@ -5898,6 +5898,14 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 	enc->packet_timebase_num = packet->timebase_num;
 	*received_packet = false;
 
+	uint64_t frame_duration = 0;
+	if (!nvenc_frame_duration_ticks(packet->timebase_num,
+					obs_encoder_get_frame_rate_divisor(enc->encoder), &frame_duration)) {
+		error("Invalid NVENC iterative frame duration or OBS frame-rate divisor.");
+		nvenc_unmap_iterative_input(enc, surface, "NVENC iterative invalid frame duration");
+		return false;
+	}
+
 	const size_t bytes_per_sample = enc->surface_format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT
 						? sizeof(uint16_t)
 						: sizeof(uint8_t);
@@ -5949,7 +5957,7 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 	queued->input_surface_idx = (size_t)surface_offset;
 	queued->pts = frame->pts;
-	queued->duration = enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1;
+	queued->duration = frame_duration;
 	queued->source_luma_pitch = (uint32_t)row_bytes;
 	queued->seed = !enc->encode_started && enc->iterative_frames.num == 0 &&
 		       enc->iterative_frame_idx == 0;
@@ -6027,14 +6035,27 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	enc->packet_timebase_num = packet->timebase_num;
 	*received_packet = false;
 
+	uint64_t frame_duration = 0;
+	if (!nvenc_frame_duration_ticks(packet->timebase_num,
+					obs_encoder_get_frame_rate_divisor(enc->encoder), &frame_duration)) {
+		error("Invalid NVENC frame duration or OBS frame-rate divisor.");
+		return false;
+	}
+
+	int64_t initial_dts = pts;
+	if (!enc->iterative_enabled &&
+	    !nvenc_iterative_initial_decode_dts(pts, enc->codec == CODEC_AV1, (uint32_t)enc->props.bf,
+						frame_duration, &initial_dts)) {
+		error("NVENC initial decode timestamp overflows for the configured frame-rate divisor.");
+		return false;
+	}
+
 	NV_ENC_PIC_PARAMS params = {0};
 	params.version = NV_ENC_PIC_PARAMS_VER;
 	params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 	params.inputBuffer = pic;
 	params.inputTimeStamp = (uint64_t)pts;
-	params.inputDuration = enc->iterative_enabled
-				? (enc->packet_timebase_num > 0 ? (uint64_t)enc->packet_timebase_num : 1)
-				: 0;
+	params.inputDuration = enc->iterative_enabled ? frame_duration : 0;
 	params.inputWidth = enc->cx;
 	params.inputHeight = enc->cy;
 	params.inputPitch = nvenc_input_pitch(enc);
@@ -6165,9 +6186,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			enc->iterative_ready_outputs++;
 	} else {
 		bs->input_surface_index = input_surface_index;
-		int64_t dts = pts;
-		if (enc->codec != CODEC_AV1)
-			dts -= enc->props.bf * packet->timebase_num;
+		const int64_t dts = initial_dts;
 
 		pthread_mutex_lock(&enc->output_mutex);
 		bs->submitted_ns = os_gettime_ns();
