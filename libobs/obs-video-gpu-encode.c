@@ -1327,6 +1327,7 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 {
 	bool source_acquired = false;
 	bool source_reusable = true;
+	bool fanout_attempted = false;
 
 #ifdef _WIN32
 	IDXGIKeyedMutex *source_mutex = (IDXGIKeyedMutex *)frame->dispatch_mutex;
@@ -1350,6 +1351,7 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 
 	if (source_reusable && lane_count) {
 		/* Rotate the first shared-pool credit opportunity across encoder lanes. */
+		fanout_attempted = true;
 		const size_t first_lane = gpu_encode_round_robin_start(lane_count, frame->sequence);
 		for (size_t i = 0; i < lane_count; i++) {
 			const size_t lane_index = (first_lane + i) % lane_count;
@@ -1376,6 +1378,25 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		deque_push_back(&video->gpu_encoder_retired_queue, frame, sizeof(*frame));
 		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+
+		/*
+		 * The source descriptor was accepted by queue_frame(). If AcquireSync
+		 * failed, none of its intervals reached a lane. If ReleaseSync failed,
+		 * the current interval was already offered to every lane, but any
+		 * coalesced intervals after it could not be dispatched.
+		 */
+		const uint64_t already_fanned_out = fanout_attempted ? 1 : 0;
+		const uint64_t abandoned_intervals =
+			frame->count > already_fanned_out ? frame->count - already_fanned_out : 0;
+		if (lane_count)
+			video->gpu_encoder_source_fanout_failures++;
+		if (abandoned_intervals && lane_count) {
+			const uint64_t first_sequence = frame->sequence + already_fanned_out;
+			if (!video->gpu_encoder_source_frames_abandoned)
+				video->gpu_encoder_source_first_abandoned_sequence = first_sequence;
+			video->gpu_encoder_source_frames_abandoned += abandoned_intervals;
+			video->gpu_encoder_source_last_abandoned_sequence = first_sequence + abandoned_intervals - 1;
+		}
 		video->gpu_encoder_completed_sequence =
 			frame->sequence + (uint64_t)(frame->count > 0 ? frame->count - 1 : 0);
 		video->gpu_encoder_active_sequence = 0;
@@ -1411,6 +1432,11 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 
 static void report_shared_source_overflow(struct obs_core_video_mix *video)
 {
+	bool report_failure = false;
+	uint64_t abandoned_frames = 0;
+	uint64_t first_abandoned_sequence = 0;
+	uint64_t last_abandoned_sequence = 0;
+	uint64_t fanout_failures = 0;
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
 
 	/*
@@ -1432,6 +1458,11 @@ static void report_shared_source_overflow(struct obs_core_video_mix *video)
 
 	if (os_atomic_load_bool(&video->gpu_encoder_overflowed) && !video->gpu_encoder_failure_reported) {
 		video->gpu_encoder_failure_reported = true;
+		report_failure = true;
+		abandoned_frames = video->gpu_encoder_source_frames_abandoned;
+		first_abandoned_sequence = video->gpu_encoder_source_first_abandoned_sequence;
+		last_abandoned_sequence = video->gpu_encoder_source_last_abandoned_sequence;
+		fanout_failures = video->gpu_encoder_source_fanout_failures;
 		for (size_t i = 0; i < video->gpu_encoder_lanes.num; i++) {
 			struct obs_gpu_encoder_lane *lane = video->gpu_encoder_lanes.array[i];
 			pthread_mutex_lock(&lane->mutex);
@@ -1447,6 +1478,14 @@ static void report_shared_source_overflow(struct obs_core_video_mix *video)
 		}
 	}
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	if (report_failure) {
+		blog(LOG_ERROR,
+		     "Shared GPU source failed during fan-out: fanout_failures=%llu accepted_intervals_abandoned=%llu "
+		     "source_sequence_range=%llu..%llu. Pre-admission backpressure drops are counted separately.",
+		     (unsigned long long)fanout_failures, (unsigned long long)abandoned_frames,
+		     (unsigned long long)first_abandoned_sequence, (unsigned long long)last_abandoned_sequence);
+	}
 }
 
 static void *gpu_encode_thread(void *data)
@@ -1681,6 +1720,10 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_fanout_failures = 0;
 	video->gpu_encoder_source_backpressure_drops = 0;
 	video->gpu_encoder_source_backpressure_last_ns = 0;
+	video->gpu_encoder_source_frames_abandoned = 0;
+	video->gpu_encoder_source_first_abandoned_sequence = 0;
+	video->gpu_encoder_source_last_abandoned_sequence = 0;
+	video->gpu_encoder_source_fanout_failures = 0;
 #ifdef _WIN32
 	if (!video->gpu_encoder_memory_budget_valid) {
 		video->gpu_encoder_adapter_budget_bytes = 0;

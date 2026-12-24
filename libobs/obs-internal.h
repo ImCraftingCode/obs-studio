@@ -464,6 +464,11 @@ struct obs_core_video_mix {
 	/* Source frames rejected before acceptance because the shared source pool had no credit. */
 	uint64_t gpu_encoder_source_backpressure_drops;
 	uint64_t gpu_encoder_source_backpressure_last_ns;
+	/* Accepted source intervals lost when the shared source texture handoff fails. */
+	uint64_t gpu_encoder_source_frames_abandoned;
+	uint64_t gpu_encoder_source_first_abandoned_sequence;
+	uint64_t gpu_encoder_source_last_abandoned_sequence;
+	uint64_t gpu_encoder_source_fanout_failures;
 	bool gpu_encoder_teardown;
 	bool gpu_encoder_preinitialized;
 #ifdef _WIN32
