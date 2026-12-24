@@ -17,280 +17,839 @@
 
 #include "obs-internal.h"
 
+#ifdef _WIN32
+#include <d3d11_4.h>
+#include <dxgi.h>
+
+typedef HRESULT(WINAPI *obs_d3d11_create_device_t)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+						   const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
+						   D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+#endif
+
 void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder);
 
+#define GPU_ENCODE_SOURCE_TEXTURE_COUNT 2
+#define GPU_ENCODE_LANE_MIN_TEXTURES 2
+#define GPU_ENCODE_LANE_MAX_TEXTURES 4
 #define NBSP "\xC2\xA0"
-static const char *gpu_encode_frame_name = "gpu_encode_frame";
-static void *gpu_encode_thread(void *data)
+
+static const char *gpu_encode_dispatch_name = "gpu_encode_dispatch";
+static const char *gpu_encode_lane_name = "gpu_encode_lane";
+
+#ifdef _WIN32
+static void gpu_dispatch_release_texture(struct obs_tex_frame *frame)
 {
-	struct obs_core_video_mix *video = data;
-	const uint64_t interval = video_output_get_frame_time(video->video);
-	DARRAY(obs_encoder_t *) encoders;
-	int wait_frames = NUM_ENCODE_TEXTURE_FRAMES_TO_WAIT;
+	if (frame->dispatch_mutex) {
+		((IDXGIKeyedMutex *)frame->dispatch_mutex)->lpVtbl->Release(
+			(IDXGIKeyedMutex *)frame->dispatch_mutex);
+		frame->dispatch_mutex = NULL;
+	}
+	if (frame->dispatch_texture) {
+		((ID3D11Texture2D *)frame->dispatch_texture)->lpVtbl->Release(
+			(ID3D11Texture2D *)frame->dispatch_texture);
+		frame->dispatch_texture = NULL;
+	}
+}
 
-	da_init(encoders);
+static bool gpu_dispatch_initialize_device(struct obs_core_video_mix *video)
+{
+	HMODULE module = LoadLibraryA("D3D11.dll");
+	if (!module) {
+		blog(LOG_ERROR, "GPU encoder dispatcher could not load D3D11.dll.");
+		return false;
+	}
 
-	os_set_thread_name("obs gpu encode thread");
-	const char *gpu_encode_thread_name = profile_store_name(
-		obs_get_profiler_name_store(), "obs_gpu_encode_thread(%g" NBSP "ms)", interval / 1000000.);
-	profile_register_root(gpu_encode_thread_name, interval);
+	obs_d3d11_create_device_t create_device =
+		(obs_d3d11_create_device_t)GetProcAddress(module, "D3D11CreateDevice");
+	if (!create_device) {
+		blog(LOG_ERROR, "GPU encoder dispatcher could not resolve D3D11CreateDevice.");
+		FreeLibrary(module);
+		return false;
+	}
+
+	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11) {
+		blog(LOG_ERROR, "Isolated GPU encoder scheduling requires OBS Direct3D 11 on Windows.");
+		FreeLibrary(module);
+		return false;
+	}
+
+	ID3D11Device *obs_device = (ID3D11Device *)gs_get_device_obj();
+	IDXGIDevice *dxgi_device = NULL;
+	IDXGIAdapter *adapter = NULL;
+	ID3D11Device *device = NULL;
+	ID3D11DeviceContext *context = NULL;
+	HRESULT hr = obs_device ? obs_device->lpVtbl->QueryInterface(
+					  obs_device, &IID_IDXGIDevice, (void **)&dxgi_device)
+				  : E_POINTER;
+	if (FAILED(hr) || !dxgi_device) {
+		if (dxgi_device)
+			dxgi_device->lpVtbl->Release(dxgi_device);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not query the OBS DXGI device.");
+		FreeLibrary(module);
+		return false;
+	}
+
+	hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+	dxgi_device->lpVtbl->Release(dxgi_device);
+	if (FAILED(hr) || !adapter) {
+		if (adapter)
+			adapter->lpVtbl->Release(adapter);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not retrieve the OBS adapter.");
+		FreeLibrary(module);
+		return false;
+	}
+
+	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
+			   &context);
+	adapter->lpVtbl->Release(adapter);
+	if (FAILED(hr) || !device || !context) {
+		if (context)
+			context->lpVtbl->Release(context);
+		if (device)
+			device->lpVtbl->Release(device);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not create its isolated D3D11 device/context (0x%08lX).",
+		     (unsigned long)hr);
+		FreeLibrary(module);
+		return false;
+	}
+
+	video->gpu_dispatch_module = module;
+	video->gpu_dispatch_device = device;
+	video->gpu_dispatch_context = context;
+	return true;
+}
+
+static bool gpu_dispatch_open_texture(struct obs_core_video_mix *video, struct obs_tex_frame *frame)
+{
+	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
+	ID3D11Texture2D *texture = NULL;
+	IDXGIKeyedMutex *keyed_mutex = NULL;
+	const HANDLE shared_handle = (HANDLE)(uintptr_t)frame->handle;
+
+	HRESULT hr = device->lpVtbl->OpenSharedResource(device, shared_handle, &IID_ID3D11Texture2D,
+						       (void **)&texture);
+	if (FAILED(hr) || !texture) {
+		if (texture)
+			texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not open a shared texture (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+
+	hr = texture->lpVtbl->QueryInterface(texture, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
+	if (FAILED(hr) || !keyed_mutex) {
+		if (keyed_mutex)
+			keyed_mutex->lpVtbl->Release(keyed_mutex);
+		texture->lpVtbl->Release(texture);
+		blog(LOG_ERROR, "GPU encoder dispatcher texture has no keyed mutex (0x%08lX).", (unsigned long)hr);
+		return false;
+	}
+
+	frame->dispatch_texture = texture;
+	frame->dispatch_mutex = keyed_mutex;
+	return true;
+}
+#else
+static void gpu_dispatch_release_texture(struct obs_tex_frame *frame)
+{
+	UNUSED_PARAMETER(frame);
+}
+#endif
+
+static void destroy_gpu_frame(struct obs_tex_frame *frame)
+{
+	gpu_dispatch_release_texture(frame);
+	if (frame->tex)
+		gs_texture_destroy(frame->tex);
+	if (frame->tex_uv && frame->tex_uv != frame->tex)
+		gs_texture_destroy(frame->tex_uv);
+	memset(frame, 0, sizeof(*frame));
+}
+
+static bool create_gpu_frame(struct obs_core_video_mix *video, struct obs_tex_frame *frame)
+{
+	const struct video_output_info *info = video_output_get_info(video->video);
+	gs_texture_t *tex = NULL;
+	gs_texture_t *tex_uv = NULL;
+
+	memset(frame, 0, sizeof(*frame));
+	if (info->format == VIDEO_FORMAT_P010) {
+		if (!gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
+					    GS_RENDER_TARGET | GS_SHARED_KM_TEX))
+			return false;
+	} else if (!gs_texture_create_nv12(&tex, &tex_uv, info->width, info->height,
+					   GS_RENDER_TARGET | GS_SHARED_KM_TEX)) {
+		return false;
+	}
+
+	if (!tex || !tex_uv) {
+		if (tex)
+			gs_texture_destroy(tex);
+		if (tex_uv && tex_uv != tex)
+			gs_texture_destroy(tex_uv);
+		return false;
+	}
+
+	frame->tex = tex;
+	frame->tex_uv = tex_uv;
+	frame->count = 1;
+#ifdef _WIN32
+	frame->handle = gs_texture_get_shared_handle(tex);
+	if (frame->handle == GS_INVALID_HANDLE || !gpu_dispatch_open_texture(video, frame)) {
+		destroy_gpu_frame(frame);
+		return false;
+	}
+#else
+	frame->handle = (uint32_t)-1;
+#endif
+	return true;
+}
+
+static void lane_signal(struct obs_gpu_encoder_lane *lane)
+{
+	pthread_mutex_lock(&lane->mutex);
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+}
+
+static void lane_retire_queued_frames(struct obs_gpu_encoder_lane *lane)
+{
+	struct obs_tex_frame frame;
+	while (lane->queue.size >= sizeof(frame)) {
+		deque_pop_front(&lane->queue, &frame, sizeof(frame));
+		deque_push_back(&lane->retired, &frame, sizeof(frame));
+		lane->completed_sequence = frame.sequence;
+	}
+}
+
+static bool lane_prepare_frame(struct obs_gpu_encoder_lane *lane, struct obs_tex_frame *frame)
+{
+	obs_encoder_t *encoder = lane->encoder;
+	struct obs_encoder_group *group;
+	bool ready;
+	bool wait_for_audio = false;
+
+	if (encoder->encoder_group && !encoder->start_ts) {
+		group = encoder->encoder_group;
+		pthread_mutex_lock(&group->mutex);
+		ready = group->start_timestamp == frame->timestamp;
+		pthread_mutex_unlock(&group->mutex);
+		if (!ready)
+			return false;
+	}
+
+	if (!encoder->first_received && encoder->paired_encoders.num) {
+		for (size_t i = 0; !wait_for_audio && i < encoder->paired_encoders.num; i++) {
+			obs_encoder_t *paired = obs_weak_encoder_get_encoder(encoder->paired_encoders.array[i]);
+			if (!paired)
+				continue;
+			if (!paired->first_received || paired->first_raw_ts > frame->timestamp)
+				wait_for_audio = true;
+			obs_encoder_release(paired);
+		}
+		if (wait_for_audio)
+			return false;
+	}
+
+	if (video_pause_check(&encoder->pause, frame->timestamp))
+		return false;
+
+	const uint32_t skip = encoder->frame_rate_divisor_counter++;
+	if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
+		encoder->frame_rate_divisor_counter = 0;
+	if (skip)
+		return false;
+
+	handle_encoder_group_reconfigure_request(encoder);
+	if (encoder->reconfigure_requested) {
+		encoder->reconfigure_requested = false;
+		encoder->info.update(encoder->context.data, encoder->context.settings);
+	}
+
+	if (!encoder->start_ts)
+		encoder->start_ts = frame->timestamp;
+	return true;
+}
+
+static void *gpu_encoder_lane_thread(void *data)
+{
+	struct obs_gpu_encoder_lane *lane = data;
+	obs_encoder_t *encoder = lane->encoder;
+	const char *profile_name = profile_store_name(obs_get_profiler_name_store(), "gpu_encode_lane(%s)",
+						      encoder->context.name);
+	struct obs_tex_frame frame;
+
+	os_set_thread_name("obs gpu encoder lane");
+	profile_register_root(profile_name, video_output_get_frame_time(lane->video->video));
 
 	for (;;) {
-		bool stopping = os_atomic_load_bool(&video->gpu_encode_stop);
-		if (!stopping && os_sem_wait(video->gpu_encode_semaphore) != 0)
-			break;
-		stopping = os_atomic_load_bool(&video->gpu_encode_stop);
+		bool stop = false;
+		bool report_failure = false;
+		const char *failure_reason = NULL;
 
-		/* The warm-up is a queue-consumer delay, not a frame discard. During
-		 * shutdown every already-accepted descriptor is drained immediately. */
-		if (wait_frames && !stopping &&
-		    !os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
-		    !os_atomic_load_bool(&video->gpu_encoder_drain_requested)) {
-			wait_frames--;
-			continue;
-		}
+		pthread_mutex_lock(&lane->mutex);
+		while (!lane->queue.size && !lane->stop_requested && !lane->overflowed && !lane->failed)
+			pthread_cond_wait(&lane->cond, &lane->mutex);
 
-		struct obs_tex_frame tf = {0};
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		if (video->gpu_encoder_queue.size < sizeof(tf)) {
-			const bool report_overflow = os_atomic_load_bool(&video->gpu_encoder_overflowed) &&
-						     !video->gpu_encoder_failure_reported;
-			const bool should_exit = stopping;
-			if (report_overflow) {
-				video->gpu_encoder_failure_reported = true;
-				for (size_t i = 0; i < video->gpu_encoders.num; i++) {
-					obs_encoder_t *candidate = video->gpu_encoders.array[i];
-					/* Do not queue a second stop for an encoder whose stop
-					 * boundary or failure task is already in progress. */
-					if (candidate->gpu_encode_stop_pending ||
-					    os_atomic_load_long(&candidate->failure_stop_generation) != -1)
-						continue;
-					obs_encoder_t *encoder = obs_encoder_get_ref(candidate);
-					if (encoder)
-						da_push_back(encoders, &encoder);
-				}
-			}
-			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		if (lane->failed) {
+			lane_retire_queued_frames(lane);
+			stop = true;
+		} else if (lane->queue.size >= sizeof(frame)) {
+			deque_pop_front(&lane->queue, &frame, sizeof(frame));
+			pthread_mutex_unlock(&lane->mutex);
 
-			if (report_overflow) {
-				for (size_t i = 0; i < encoders.num; i++) {
-					obs_encoder_t *encoder = encoders.array[i];
-					obs_encoder_set_last_error(
-						encoder,
-						"The GPU recording frame queue could not retain a newly composed frame. Recording was stopped rather than silently dropping frame content.");
-					obs_encoder_signal_failure(encoder);
-					obs_encoder_release(encoder);
-				}
-				da_resize(encoders, 0);
-			}
-
-			os_event_signal(video->gpu_encode_inactive);
-			if (should_exit)
-				break;
-			continue;
-		}
-
-		deque_pop_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
-		video->gpu_encoder_active_sequence = tf.sequence;
-		const uint64_t timestamp = tf.timestamp;
-		uint64_t lock_key = tf.lock_key;
-		uint64_t next_key = tf.lock_key;
-		size_t lock_count = 0;
-		uint64_t fer_ts = 0;
-		bool texture_reusable = true;
-
-		video_output_inc_texture_frames(video->video);
-
-		for (size_t i = 0; i < video->gpu_encoders.num; i++) {
-			obs_encoder_t *encoder = video->gpu_encoders.array[i];
-			if (encoder->gpu_encode_stop_pending && tf.sequence > encoder->gpu_encode_stop_sequence)
-				continue;
-
-			encoder = obs_encoder_get_ref(encoder);
-			if (!encoder)
-				continue;
-
-			/* Once a failure task is queued, this encoder must not be
-			 * invoked again while the deferred shutdown is pending. */
-			if (os_atomic_load_long(&encoder->failure_stop_generation) != -1) {
-				obs_encoder_release(encoder);
+			profile_start(profile_name);
+			if (!lane_prepare_frame(lane, &frame)) {
+				/* No callback acquired this lane surface. Return it at the same key. */
+				pthread_mutex_lock(&lane->mutex);
+				deque_push_back(&lane->available, &frame, sizeof(frame));
+				lane->completed_sequence = frame.sequence;
+				pthread_cond_broadcast(&lane->cond);
+				pthread_mutex_unlock(&lane->mutex);
+				profile_end(profile_name);
+				profile_reenable_thread();
 				continue;
 			}
 
-			da_push_back(encoders, &encoder);
-		}
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-
-		profile_start(gpu_encode_thread_name);
-		os_event_reset(video->gpu_encode_inactive);
-
-		for (size_t i = 0; i < encoders.num; i++) {
-			struct encoder_packet pkt = {0};
+			struct encoder_packet packet = {0};
 			bool received = false;
 			bool success = false;
 			bool texture_returned = false;
 			bool frame_submitted = false;
-			uint32_t skip = 0;
+			uint64_t next_key = frame.lock_key;
+			const uint64_t encode_start_ns = os_gettime_ns();
 
-			obs_encoder_t *encoder = encoders.array[i];
-			obs_weak_encoder_t **paired = encoder->paired_encoders.array;
-			size_t num_paired = encoder->paired_encoders.num;
+			packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
+			packet.timebase_den = encoder->timebase_den;
+			packet.encoder = encoder;
 
-			pkt.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
-			pkt.timebase_den = encoder->timebase_den;
-			pkt.encoder = encoder;
-
-			if (encoder->encoder_group && !encoder->start_ts) {
-				struct obs_encoder_group *group = encoder->encoder_group;
-				bool ready = false;
-				pthread_mutex_lock(&group->mutex);
-				ready = group->start_timestamp == timestamp;
-				pthread_mutex_unlock(&group->mutex);
-				if (!ready)
-					continue;
-			}
-
-			if (!encoder->first_received && num_paired) {
-				bool wait_for_audio = false;
-
-				for (size_t idx = 0; !wait_for_audio && idx < num_paired; idx++) {
-					obs_encoder_t *enc = obs_weak_encoder_get_encoder(paired[idx]);
-					if (!enc)
-						continue;
-
-					if (!enc->first_received || enc->first_raw_ts > timestamp)
-						wait_for_audio = true;
-
-					obs_encoder_release(enc);
-				}
-
-				if (wait_for_audio)
-					continue;
-			}
-
-			if (video_pause_check(&encoder->pause, timestamp))
-				continue;
-
-			/* Align encoders which are configured to use a divisor of the
-			 * composed frame rate. */
-			skip = encoder->frame_rate_divisor_counter++;
-			if (encoder->frame_rate_divisor_counter == encoder->frame_rate_divisor)
-				encoder->frame_rate_divisor_counter = 0;
-			if (skip)
-				continue;
-
-			handle_encoder_group_reconfigure_request(encoder);
-
-			if (encoder->reconfigure_requested) {
-				encoder->reconfigure_requested = false;
-				encoder->info.update(encoder->context.data, encoder->context.settings);
-			}
-
-			if (!encoder->start_ts)
-				encoder->start_ts = timestamp;
-
-			if (++lock_count == encoders.num)
-				next_key = 0;
-			else
-				next_key++;
-
-			fer_ts = os_gettime_ns();
-
-			profile_start(gpu_encode_frame_name);
 			if (encoder->info.encode_texture3 || encoder->info.encode_texture2) {
-				struct encoder_texture tex = {0};
+				struct encoder_texture texture = {0};
+				texture.handle = frame.handle;
+				texture.tex[0] = frame.tex;
+				texture.tex[1] = frame.tex_uv;
+				texture.tex[2] = NULL;
 
-				tex.handle = tf.handle;
-				tex.tex[0] = tf.tex;
-				tex.tex[1] = tf.tex_uv;
-				tex.tex[2] = NULL;
 				if (encoder->info.encode_texture3) {
-					success = encoder->info.encode_texture3(encoder->context.data, &tex, encoder->cur_pts,
-										lock_key, &next_key, &pkt, &received,
-										&texture_returned, &frame_submitted);
+					success = encoder->info.encode_texture3(
+						encoder->context.data, &texture, encoder->cur_pts, frame.lock_key, &next_key,
+						&packet, &received, &texture_returned, &frame_submitted);
 				} else {
-					success = encoder->info.encode_texture2(encoder->context.data, &tex,
-										encoder->cur_pts, lock_key, &next_key, &pkt,
-										&received, &texture_returned);
+					success = encoder->info.encode_texture2(
+						encoder->context.data, &texture, encoder->cur_pts, frame.lock_key, &next_key,
+						&packet, &received, &texture_returned);
 					frame_submitted = success;
 				}
 			} else {
-				success = encoder->info.encode_texture(encoder->context.data, tf.handle,
-								       encoder->cur_pts, lock_key, &next_key, &pkt,
-								       &received, &texture_returned);
+				success = encoder->info.encode_texture(
+					encoder->context.data, frame.handle, encoder->cur_pts, frame.lock_key, &next_key,
+					&packet, &received, &texture_returned);
 				frame_submitted = success;
 			}
-			profile_end(gpu_encode_frame_name);
 
-			if (tf.timestamp && frame_submitted) {
-				struct encoder_packet_time *ept = da_push_back_new(encoder->encoder_packet_times);
-				ept->ferc = success ? os_gettime_ns() : 0;
-				ept->pts = encoder->cur_pts;
-				ept->cts = tf.timestamp;
-				ept->fer = fer_ts;
+			if (frame.timestamp && frame_submitted) {
+				struct encoder_packet_time *packet_time = da_push_back_new(encoder->encoder_packet_times);
+				packet_time->ferc = success ? os_gettime_ns() : 0;
+				packet_time->pts = encoder->cur_pts;
+				packet_time->cts = frame.timestamp;
+				packet_time->fer = encode_start_ns;
 			}
 
-			if (!texture_returned) {
-				if (success)
-					blog(LOG_ERROR,
-					     "GPU texture encoder '%s' reported success without returning texture ownership.",
-					     encoder->context.name);
-				send_off_encoder_packet_gpu(encoder, false, false, &pkt);
-				texture_reusable = false;
+			bool reusable = success && texture_returned;
+			if (!texture_returned && success) {
+				blog(LOG_ERROR, "GPU texture encoder '%s' reported success without returning texture ownership.",
+				     encoder->context.name);
+				obs_encoder_set_last_error(
+					encoder, "The encoder did not return ownership of its isolated GPU input texture.");
+			}
+
+			send_off_encoder_packet_gpu(encoder, success && texture_returned, received, &packet);
+			if (frame_submitted)
+				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
+
+			pthread_mutex_lock(&lane->mutex);
+			if (reusable) {
+				frame.lock_key = next_key;
+				frame.released = true;
+				deque_push_back(&lane->available, &frame, sizeof(frame));
+			} else {
+				deque_push_back(&lane->retired, &frame, sizeof(frame));
+				lane->failed = true;
+				lane->failure_reason = "The GPU encoder callback failed or did not return texture ownership.";
+				lane->failure_reported = true;
+			}
+			lane->completed_sequence = frame.sequence;
+			pthread_cond_broadcast(&lane->cond);
+			pthread_mutex_unlock(&lane->mutex);
+
+			profile_end(profile_name);
+			profile_reenable_thread();
+			continue;
+		} else if (lane->overflowed) {
+			stop = true;
+			if (!lane->failure_reported) {
+				lane->failure_reported = true;
+				report_failure = true;
+				failure_reason = lane->failure_reason ? lane->failure_reason
+								      : "The isolated GPU encoder lane could not retain another frame.";
+			}
+		} else if (lane->stop_requested) {
+			stop = true;
+		}
+		pthread_mutex_unlock(&lane->mutex);
+
+		if (report_failure) {
+			obs_encoder_set_last_error(encoder, failure_reason);
+			obs_encoder_signal_failure(encoder);
+		}
+		if (stop)
+			break;
+	}
+
+	pthread_mutex_lock(&lane->mutex);
+	lane_retire_queued_frames(lane);
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+	return NULL;
+}
+
+static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t *count)
+{
+	if (video->gpu_encoder_surface_count >= video->gpu_encoder_surface_budget)
+		return false;
+
+	const size_t remaining = video->gpu_encoder_surface_budget - video->gpu_encoder_surface_count;
+	size_t capacity = remaining < GPU_ENCODE_LANE_MAX_TEXTURES ? remaining : GPU_ENCODE_LANE_MAX_TEXTURES;
+	if (capacity < GPU_ENCODE_LANE_MIN_TEXTURES)
+		return false;
+
+	video->gpu_encoder_surface_count += capacity;
+	*count = capacity;
+	return true;
+}
+
+struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *video, obs_encoder_t *encoder)
+{
+	struct obs_gpu_encoder_lane *lane = bzalloc(sizeof(*lane));
+	if (!lane)
+		return NULL;
+
+	lane->video = video;
+	lane->encoder = obs_encoder_get_ref(encoder);
+	if (!lane->encoder)
+		goto fail;
+
+	pthread_mutex_init_value(&lane->mutex);
+	if (pthread_mutex_init(&lane->mutex, NULL) != 0)
+		goto fail;
+	lane->mutex_initialized = true;
+
+	if (pthread_cond_init(&lane->cond, NULL) != 0)
+		goto fail;
+	lane->cond_initialized = true;
+
+	size_t surface_count = 0;
+	if (!reserve_lane_surface_budget(video, &surface_count)) {
+		obs_encoder_set_last_error(encoder,
+					   "The shared GPU retention budget cannot reserve two isolated input surfaces for this encoder.");
+		goto fail;
+	}
+	lane->surface_capacity = (uint32_t)surface_count;
+
+	deque_reserve(&lane->available, surface_count);
+	deque_reserve(&lane->queue, surface_count);
+	deque_reserve(&lane->retired, surface_count);
+
+	for (size_t i = 0; i < surface_count; i++) {
+		struct obs_tex_frame frame = {0};
+		if (!create_gpu_frame(video, &frame)) {
+			blog(LOG_ERROR, "Failed to allocate isolated GPU input surface %zu for encoder '%s'.", i,
+			     encoder->context.name);
+			goto fail_budget;
+		}
+		deque_push_back(&lane->available, &frame, sizeof(frame));
+	}
+
+	if (pthread_create(&lane->thread, NULL, gpu_encoder_lane_thread, lane) != 0) {
+		blog(LOG_ERROR, "Failed to start the isolated GPU worker for encoder '%s'.", encoder->context.name);
+		goto fail_budget;
+	}
+	lane->thread_started = true;
+	return lane;
+
+fail_budget:
+	while (lane->available.size >= sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame frame = {0};
+		deque_pop_front(&lane->available, &frame, sizeof(frame));
+		destroy_gpu_frame(&frame);
+	}
+	video->gpu_encoder_surface_count -= surface_count;
+fail:
+	if (lane->cond_initialized)
+		pthread_cond_destroy(&lane->cond);
+	if (lane->mutex_initialized)
+		pthread_mutex_destroy(&lane->mutex);
+	deque_free(&lane->available);
+	deque_free(&lane->queue);
+	deque_free(&lane->retired);
+	if (lane->encoder)
+		obs_encoder_release(lane->encoder);
+	bfree(lane);
+	return NULL;
+}
+
+void gpu_encoder_lane_activate(struct obs_gpu_encoder_lane *lane)
+{
+	pthread_mutex_lock(&lane->mutex);
+	lane->active = true;
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+}
+
+void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane)
+{
+	pthread_mutex_lock(&lane->mutex);
+	lane->active = false;
+	lane->stop_requested = true;
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+}
+
+bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane)
+{
+	if (!lane || !lane->thread_started)
+		return true;
+
+	const int result = pthread_join(lane->thread, NULL);
+	if (result != 0) {
+		blog(LOG_ERROR, "Failed to join isolated GPU encoder worker: %d.", result);
+		return false;
+	}
+	lane->thread_started = false;
+	return true;
+}
+
+void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane)
+{
+	if (!lane)
+		return;
+
+	struct obs_tex_frame frame;
+	while (lane->available.size >= sizeof(frame)) {
+		deque_pop_front(&lane->available, &frame, sizeof(frame));
+		destroy_gpu_frame(&frame);
+	}
+	while (lane->retired.size >= sizeof(frame)) {
+		deque_pop_front(&lane->retired, &frame, sizeof(frame));
+		destroy_gpu_frame(&frame);
+	}
+	while (lane->queue.size >= sizeof(frame)) {
+		deque_pop_front(&lane->queue, &frame, sizeof(frame));
+		destroy_gpu_frame(&frame);
+	}
+
+	if (video->gpu_encoder_surface_count >= lane->surface_capacity)
+		video->gpu_encoder_surface_count -= lane->surface_capacity;
+	else
+		video->gpu_encoder_surface_count = video->gpu_encoder_source_capacity;
+
+	deque_free(&lane->available);
+	deque_free(&lane->retired);
+	deque_free(&lane->queue);
+	if (lane->cond_initialized)
+		pthread_cond_destroy(&lane->cond);
+	if (lane->mutex_initialized)
+		pthread_mutex_destroy(&lane->mutex);
+	if (lane->encoder)
+		obs_encoder_release(lane->encoder);
+	bfree(lane);
+}
+
+static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t sequence, const char *reason)
+{
+	pthread_mutex_lock(&lane->mutex);
+	if (!lane->overflowed && !lane->failed) {
+		lane->overflowed = true;
+		lane->stop_pending = true;
+		lane->stop_sequence = sequence ? sequence - 1 : 0;
+		lane->failure_reason = reason;
+		pthread_cond_broadcast(&lane->cond);
+	}
+	pthread_mutex_unlock(&lane->mutex);
+}
+
+#ifdef _WIN32
+static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane,
+				    const struct obs_tex_frame *source)
+{
+	struct obs_tex_frame surface = {0};
+	bool eligible;
+	pthread_mutex_lock(&lane->mutex);
+	eligible = !lane->overflowed && !lane->failed &&
+		   (lane->active || (lane->stop_pending && source->sequence <= lane->stop_sequence));
+	if (!eligible) {
+		pthread_mutex_unlock(&lane->mutex);
+		return true;
+	}
+	if (lane->available.size < sizeof(surface)) {
+		pthread_mutex_unlock(&lane->mutex);
+		mark_lane_overflow(lane, source->sequence,
+				   "This encoder's isolated GPU texture pool is saturated. Its accepted frames will drain before it is stopped.");
+		return false;
+	}
+	deque_pop_front(&lane->available, &surface, sizeof(surface));
+	pthread_mutex_unlock(&lane->mutex);
+
+	bool acquired = false;
+	IDXGIKeyedMutex *keyed_mutex = (IDXGIKeyedMutex *)surface.dispatch_mutex;
+	if (surface.released) {
+		const HRESULT hr = keyed_mutex->lpVtbl->AcquireSync(keyed_mutex, surface.lock_key, 0);
+		if (hr != S_OK) {
+			pthread_mutex_lock(&lane->mutex);
+			deque_push_back(&lane->retired, &surface, sizeof(surface));
+			pthread_mutex_unlock(&lane->mutex);
+			mark_lane_overflow(lane, source->sequence,
+					   "The isolated GPU input texture could not be reacquired safely.");
+			return false;
+		}
+		acquired = true;
+	}
+
+	ID3D11DeviceContext *context = (ID3D11DeviceContext *)video->gpu_dispatch_context;
+	context->lpVtbl->CopyResource(context, (ID3D11Resource *)surface.dispatch_texture,
+				      (ID3D11Resource *)source->dispatch_texture);
+
+	const uint64_t next_key = surface.lock_key + 1;
+	const HRESULT release_hr = keyed_mutex->lpVtbl->ReleaseSync(keyed_mutex, next_key);
+	if (FAILED(release_hr)) {
+		pthread_mutex_lock(&lane->mutex);
+		deque_push_back(&lane->retired, &surface, sizeof(surface));
+		pthread_mutex_unlock(&lane->mutex);
+		mark_lane_overflow(lane, source->sequence,
+				   "The isolated GPU input texture could not return ownership after fan-out.");
+		return false;
+	}
+	UNUSED_PARAMETER(acquired);
+
+	surface.lock_key = next_key;
+	surface.released = true;
+	surface.timestamp = source->timestamp;
+	surface.sequence = source->sequence;
+	surface.count = 1;
+
+	pthread_mutex_lock(&lane->mutex);
+	if (lane->overflowed || lane->failed || (lane->stop_pending && source->sequence > lane->stop_sequence)) {
+		deque_push_back(&lane->available, &surface, sizeof(surface));
+	} else {
+		deque_push_back(&lane->queue, &surface, sizeof(surface));
+		lane->dispatched_sequence = source->sequence;
+		const uint32_t queued = (uint32_t)(lane->queue.size / sizeof(surface));
+		if (queued > lane->queue_peak)
+			lane->queue_peak = queued;
+		pthread_cond_signal(&lane->cond);
+	}
+	pthread_mutex_unlock(&lane->mutex);
+	return true;
+}
+#else
+static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane,
+				    const struct obs_tex_frame *source)
+{
+	struct obs_tex_frame surface = {0};
+	pthread_mutex_lock(&lane->mutex);
+	const bool eligible = !lane->overflowed && !lane->failed &&
+			      (lane->active || (lane->stop_pending && source->sequence <= lane->stop_sequence));
+	if (!eligible) {
+		pthread_mutex_unlock(&lane->mutex);
+		return true;
+	}
+	if (lane->available.size < sizeof(surface)) {
+		pthread_mutex_unlock(&lane->mutex);
+		mark_lane_overflow(lane, source->sequence,
+				   "This encoder's isolated GPU texture pool is saturated. Its accepted frames will drain before it is stopped.");
+		return false;
+	}
+	deque_pop_front(&lane->available, &surface, sizeof(surface));
+	pthread_mutex_unlock(&lane->mutex);
+
+	obs_enter_graphics();
+	gs_copy_texture(surface.tex, source->tex);
+	if (surface.tex_uv != surface.tex)
+		gs_copy_texture(surface.tex_uv, source->tex_uv);
+	obs_leave_graphics();
+
+	surface.timestamp = source->timestamp;
+	surface.sequence = source->sequence;
+	surface.count = 1;
+
+	pthread_mutex_lock(&lane->mutex);
+	if (lane->overflowed || lane->failed || (lane->stop_pending && source->sequence > lane->stop_sequence)) {
+		deque_push_back(&lane->available, &surface, sizeof(surface));
+	} else {
+		deque_push_back(&lane->queue, &surface, sizeof(surface));
+		lane->dispatched_sequence = source->sequence;
+		const uint32_t queued = (uint32_t)(lane->queue.size / sizeof(surface));
+		if (queued > lane->queue_peak)
+			lane->queue_peak = queued;
+		pthread_cond_signal(&lane->cond);
+	}
+	pthread_mutex_unlock(&lane->mutex);
+	return true;
+}
+#endif
+
+static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_tex_frame *frame,
+				  DARRAY(struct obs_gpu_encoder_lane *) lanes)
+{
+	bool source_acquired = false;
+	bool source_reusable = true;
+
+#ifdef _WIN32
+	IDXGIKeyedMutex *source_mutex = (IDXGIKeyedMutex *)frame->dispatch_mutex;
+	if (frame->released) {
+		const HRESULT hr = source_mutex->lpVtbl->AcquireSync(source_mutex, frame->lock_key, INFINITE);
+		if (hr != S_OK) {
+			blog(LOG_ERROR, "GPU fan-out could not acquire a retained source texture (0x%08lX).",
+			     (unsigned long)hr);
+			source_reusable = false;
+		} else {
+			source_acquired = true;
+		}
+	}
+#endif
+
+	if (source_reusable) {
+		for (size_t i = 0; i < lanes.num; i++)
+			dispatch_source_to_lane(video, lanes.array[i], frame);
+	}
+
+#ifdef _WIN32
+	if (source_reusable && source_acquired) {
+		const uint64_t next_key = frame->lock_key + 1;
+		const HRESULT hr = source_mutex->lpVtbl->ReleaseSync(source_mutex, next_key);
+		if (FAILED(hr)) {
+			blog(LOG_ERROR, "GPU fan-out could not return a retained source texture (0x%08lX).",
+			     (unsigned long)hr);
+			source_reusable = false;
+		} else {
+			frame->lock_key = next_key;
+			frame->released = true;
+		}
+	}
+#endif
+
+	if (!source_reusable) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		deque_push_back(&video->gpu_encoder_retired_queue, frame, sizeof(*frame));
+		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+		video->gpu_encoder_completed_sequence =
+			frame->sequence + (uint64_t)(frame->count > 0 ? frame->count - 1 : 0);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+
+	video_output_inc_texture_frames(video->video);
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (--frame->count) {
+		frame->timestamp += video_output_get_frame_time(video->video);
+		frame->sequence++;
+		deque_push_front(&video->gpu_encoder_queue, frame, sizeof(*frame));
+		video_output_inc_texture_skipped_frames(video->video);
+		video->gpu_encoder_completed_sequence = frame->sequence - 1;
+	} else {
+		deque_push_back(&video->gpu_encoder_avail_queue, frame, sizeof(*frame));
+		video->gpu_encoder_completed_sequence = frame->sequence;
+	}
+	video->gpu_encoder_active_sequence = 0;
+	if (video->gpu_encoder_dispatching)
+		video->gpu_encoder_dispatching--;
+	pthread_cond_broadcast(&video->gpu_encoder_cond);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return true;
+}
+
+static void report_shared_source_overflow(struct obs_core_video_mix *video)
+{
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (os_atomic_load_bool(&video->gpu_encoder_overflowed) && !video->gpu_encoder_failure_reported) {
+		video->gpu_encoder_failure_reported = true;
+		for (size_t i = 0; i < video->gpu_encoder_lanes.num; i++) {
+			struct obs_gpu_encoder_lane *lane = video->gpu_encoder_lanes.array[i];
+			pthread_mutex_lock(&lane->mutex);
+			if (!lane->failed && !lane->overflowed) {
+				lane->overflowed = true;
+				lane->stop_pending = true;
+				lane->stop_sequence = video->gpu_encoder_completed_sequence;
+				lane->failure_reason =
+					"The shared GPU source-texture pool was exhausted. This recording was stopped after its accepted lane frames drained.";
+				pthread_cond_broadcast(&lane->cond);
+			}
+			pthread_mutex_unlock(&lane->mutex);
+		}
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+}
+
+static void *gpu_encode_thread(void *data)
+{
+	struct obs_core_video_mix *video = data;
+	DARRAY(struct obs_gpu_encoder_lane *) lanes;
+	da_init(lanes);
+
+	os_set_thread_name("obs gpu fan-out dispatcher");
+	const uint64_t interval = video_output_get_frame_time(video->video);
+	const char *profile_name = profile_store_name(
+		obs_get_profiler_name_store(), "obs_gpu_fanout_dispatch(%g" NBSP "ms)", interval / 1000000.);
+	profile_register_root(profile_name, interval);
+
+	for (;;) {
+		if (!os_atomic_load_bool(&video->gpu_encode_stop) && os_sem_wait(video->gpu_encode_semaphore) != 0)
+			break;
+
+		for (;;) {
+			struct obs_tex_frame frame = {0};
+			bool should_exit = false;
+
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			if (video->gpu_encoder_queue.size < sizeof(frame)) {
+				should_exit = os_atomic_load_bool(&video->gpu_encode_stop);
+				pthread_mutex_unlock(&video->gpu_encoder_mutex);
+				report_shared_source_overflow(video);
+				os_event_signal(video->gpu_encode_inactive);
+				if (should_exit)
+					goto exit;
 				break;
 			}
 
-			send_off_encoder_packet_gpu(encoder, success, received, &pkt);
-			lock_key = next_key;
+			deque_pop_front(&video->gpu_encoder_queue, &frame, sizeof(frame));
+			video->gpu_encoder_active_sequence = frame.sequence;
+			video->gpu_encoder_dispatching++;
+			da_resize(lanes, video->gpu_encoder_lanes.num);
+			if (lanes.num)
+				memcpy(lanes.array, video->gpu_encoder_lanes.array,
+				       lanes.num * sizeof(struct obs_gpu_encoder_lane *));
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-			/* A backend may retain this frame in its own bounded queue.
-			 * Only an accepted frame consumes an encoder PTS. */
-			if (frame_submitted)
-				encoder->cur_pts += encoder->timebase_num * encoder->frame_rate_divisor;
+			profile_start(profile_name);
+			os_event_reset(video->gpu_encode_inactive);
+			dispatch_source_frame(video, &frame, lanes);
+			profile_end(profile_name);
+			profile_reenable_thread();
+			os_event_signal(video->gpu_encode_inactive);
+
+			if (os_atomic_load_bool(&video->gpu_encoder_overflowed))
+				os_sem_post(video->gpu_encode_semaphore);
 		}
-
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		tf.lock_key = next_key;
-
-		if (!texture_reusable) {
-			deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
-			os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
-			/* The failed resource also represents its duplicated timestamps. */
-			video->gpu_encoder_completed_sequence = tf.sequence + (uint64_t)(tf.count > 0 ? tf.count - 1 : 0);
-		} else if (--tf.count) {
-			tf.timestamp += interval;
-			tf.sequence++;
-			deque_push_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
-			video_output_inc_texture_skipped_frames(video->video);
-			video->gpu_encoder_completed_sequence = tf.sequence - 1;
-		} else {
-			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
-			video->gpu_encoder_completed_sequence = tf.sequence;
-		}
-
-		video->gpu_encoder_active_sequence = 0;
-		pthread_cond_broadcast(&video->gpu_encoder_cond);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-
-		/*
-		 * Overflow is a drain-and-fail condition. Keep the worker runnable
-		 * until every accepted descriptor has completed and the empty-queue
-		 * branch can signal encoder failure, even when the overflow wake
-		 * itself was consumed to process the final queued frame.
-		 */
-		if (os_atomic_load_bool(&video->gpu_encoder_overflowed))
-			os_sem_post(video->gpu_encode_semaphore);
-
-		os_event_signal(video->gpu_encode_inactive);
-		for (size_t i = 0; i < encoders.num; i++)
-			obs_encoder_release(encoders.array[i]);
-		da_resize(encoders, 0);
-
-		profile_end(gpu_encode_thread_name);
-		profile_reenable_thread();
 	}
 
-	da_free(encoders);
+exit:
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	video->gpu_encoder_active_sequence = 0;
+	pthread_cond_broadcast(&video->gpu_encoder_cond);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	os_event_signal(video->gpu_encode_inactive);
+	da_free(lanes);
 	return NULL;
 }
 
@@ -299,65 +858,52 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	const struct video_output_info *info = video_output_get_info(video->video);
 	bool semaphore_initialized = false;
 	bool inactive_event_initialized = false;
-
-	/*
-	 * Size shared surfaces from the output dimensions and format. The budget
-	 * measures nominal image payload; graphics drivers may add pitch and
-	 * allocation metadata. A hard count cap limits per-frame bookkeeping.
-	 */
 	const uint64_t pixels = (uint64_t)info->width * (uint64_t)info->height;
 	const uint64_t bytes_per_pixel_x2 = info->format == VIDEO_FORMAT_P010 ? 6ULL : 3ULL;
 	if (!pixels || pixels > UINT64_MAX / bytes_per_pixel_x2)
 		return false;
+
 	const uint64_t payload_bytes_x2 = pixels * bytes_per_pixel_x2;
 	const uint64_t frame_bytes = payload_bytes_x2 / 2ULL + payload_bytes_x2 % 2ULL;
 	if (!frame_bytes)
 		return false;
 
-	size_t encode_texture_count =
-		(size_t)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / frame_bytes);
-	if (!encode_texture_count)
-		encode_texture_count = 1;
-	if (encode_texture_count > MAX_ENCODE_TEXTURES)
-		encode_texture_count = MAX_ENCODE_TEXTURES;
+	size_t surface_budget = (size_t)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / frame_bytes);
+	if (surface_budget > MAX_ENCODE_TEXTURES)
+		surface_budget = MAX_ENCODE_TEXTURES;
+	if (surface_budget < GPU_ENCODE_SOURCE_TEXTURE_COUNT + GPU_ENCODE_LANE_MIN_TEXTURES) {
+		blog(LOG_ERROR, "The GPU retention budget is too small for an isolated encoder lane.");
+		return false;
+	}
 
 	video->gpu_encode_stop = false;
 	video->gpu_encoder_next_sequence = 0;
 	video->gpu_encoder_completed_sequence = 0;
 	video->gpu_encoder_active_sequence = 0;
 	video->gpu_encoder_producers = 0;
+	video->gpu_encoder_dispatching = 0;
+	video->gpu_encoder_frame_bytes = (size_t)frame_bytes;
+	video->gpu_encoder_surface_budget = surface_budget;
+	video->gpu_encoder_surface_count = 0;
+	video->gpu_encoder_source_capacity = GPU_ENCODE_SOURCE_TEXTURE_COUNT;
 	os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
 	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;
 
-	deque_reserve(&video->gpu_encoder_avail_queue, encode_texture_count);
-	for (size_t i = 0; i < encode_texture_count; i++) {
-		gs_texture_t *tex = NULL;
-		gs_texture_t *tex_uv = NULL;
-
-		if (info->format == VIDEO_FORMAT_P010) {
-			gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
-					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);
-		} else {
-			gs_texture_create_nv12(&tex, &tex_uv, info->width, info->height,
-					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);
-		}
-		if (!tex || !tex_uv) {
-			if (tex)
-				gs_texture_destroy(tex);
-			if (tex_uv)
-				gs_texture_destroy(tex_uv);
-			goto fail;
-		}
-
 #ifdef _WIN32
-		uint32_t handle = gs_texture_get_shared_handle(tex);
-#else
-		uint32_t handle = (uint32_t)-1;
+	if (!gpu_dispatch_initialize_device(video))
+		goto fail;
 #endif
 
-		struct obs_tex_frame frame = {.tex = tex, .tex_uv = tex_uv, .handle = handle};
+	deque_reserve(&video->gpu_encoder_avail_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
+	deque_reserve(&video->gpu_encoder_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
+	deque_reserve(&video->gpu_encoder_retired_queue, GPU_ENCODE_SOURCE_TEXTURE_COUNT);
+	for (size_t i = 0; i < GPU_ENCODE_SOURCE_TEXTURE_COUNT; i++) {
+		struct obs_tex_frame frame = {0};
+		if (!create_gpu_frame(video, &frame))
+			goto fail;
 		deque_push_back(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
+		video->gpu_encoder_surface_count++;
 	}
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
@@ -370,16 +916,10 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 
 	os_event_signal(video->gpu_encode_inactive);
-
 	video->gpu_encode_thread_initialized = true;
 	return true;
 
 fail:
-	/*
-	 * Initialization can fail after allocating any prefix of the texture
-	 * pool or after creating only one synchronization primitive. Roll back
-	 * only primitives whose initialization completed successfully.
-	 */
 	if (inactive_event_initialized) {
 		os_event_destroy(video->gpu_encode_inactive);
 		video->gpu_encode_inactive = NULL;
@@ -388,14 +928,31 @@ fail:
 		os_sem_destroy(video->gpu_encode_semaphore);
 		video->gpu_encode_semaphore = NULL;
 	}
-
-	while (video->gpu_encoder_avail_queue.size) {
-		struct obs_tex_frame frame;
+	while (video->gpu_encoder_avail_queue.size >= sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame frame = {0};
 		deque_pop_front(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
-		gs_texture_destroy(frame.tex);
-		gs_texture_destroy(frame.tex_uv);
+		destroy_gpu_frame(&frame);
 	}
 	deque_free(&video->gpu_encoder_avail_queue);
+	deque_free(&video->gpu_encoder_queue);
+	deque_free(&video->gpu_encoder_retired_queue);
+#ifdef _WIN32
+	if (video->gpu_dispatch_context) {
+		((ID3D11DeviceContext *)video->gpu_dispatch_context)->lpVtbl->Release(
+			(ID3D11DeviceContext *)video->gpu_dispatch_context);
+		video->gpu_dispatch_context = NULL;
+	}
+	if (video->gpu_dispatch_device) {
+		((ID3D11Device *)video->gpu_dispatch_device)->lpVtbl->Release(
+			(ID3D11Device *)video->gpu_dispatch_device);
+		video->gpu_dispatch_device = NULL;
+	}
+	if (video->gpu_dispatch_module) {
+		FreeLibrary((HMODULE)video->gpu_dispatch_module);
+		video->gpu_dispatch_module = NULL;
+	}
+#endif
+	video->gpu_encoder_surface_count = 0;
 	return false;
 }
 
@@ -420,19 +977,40 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encode_inactive = NULL;
 	}
 
-#define free_deque(x)                                               \
-	do {                                                        \
-		while (x.size) {                                    \
-			struct obs_tex_frame frame;                 \
-			deque_pop_front(&x, &frame, sizeof(frame)); \
-			gs_texture_destroy(frame.tex);              \
-			gs_texture_destroy(frame.tex_uv);           \
-		}                                                   \
-		deque_free(&x);                                     \
+#define free_deque(x)                                                                    \
+	do {                                                                             \
+		while (x.size >= sizeof(struct obs_tex_frame)) {                         \
+			struct obs_tex_frame frame = {0};                                   \
+			deque_pop_front(&x, &frame, sizeof(frame));                          \
+			destroy_gpu_frame(&frame);                                            \
+		}                                                                        \
+		deque_free(&x);                                                          \
 	} while (false)
 
 	free_deque(video->gpu_encoder_queue);
 	free_deque(video->gpu_encoder_avail_queue);
 	free_deque(video->gpu_encoder_retired_queue);
 #undef free_deque
+
+#ifdef _WIN32
+	if (video->gpu_dispatch_context) {
+		((ID3D11DeviceContext *)video->gpu_dispatch_context)->lpVtbl->Release(
+			(ID3D11DeviceContext *)video->gpu_dispatch_context);
+		video->gpu_dispatch_context = NULL;
+	}
+	if (video->gpu_dispatch_device) {
+		((ID3D11Device *)video->gpu_dispatch_device)->lpVtbl->Release(
+			(ID3D11Device *)video->gpu_dispatch_device);
+		video->gpu_dispatch_device = NULL;
+	}
+	if (video->gpu_dispatch_module) {
+		FreeLibrary((HMODULE)video->gpu_dispatch_module);
+		video->gpu_dispatch_module = NULL;
+	}
+#endif
+	video->gpu_encoder_surface_count = 0;
+	video->gpu_encoder_surface_budget = 0;
+	video->gpu_encoder_frame_bytes = 0;
+	video->gpu_encoder_source_capacity = 0;
 }
+
