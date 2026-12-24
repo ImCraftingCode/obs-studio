@@ -188,6 +188,15 @@ struct amf_base {
 	bool roi_supported = false;
 	bool force_idr;
 
+	/* Settings callbacks may originate on the control/UI thread while this
+	 * encoder's lane is inside SubmitInput. Publish updates briefly here and
+	 * apply AMF component mutations between frames on the lane worker. */
+	std::mutex update_mutex;
+	bool update_pending = false;
+	int pending_rate_control = 0;
+	int64_t pending_bitrate = 0;
+	int64_t pending_qp = 0;
+
 	inline amf_base(bool fallback) : fallback(fallback) {}
 	virtual ~amf_base() = default;
 	virtual void init() = 0;
@@ -733,12 +742,76 @@ static void add_roi(amf_base *enc, AMFSurface *amf_surf)
 	}
 }
 
+static bool amf_avc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+static bool amf_hevc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+static bool amf_av1_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+
+static bool amf_schedule_update(amf_base *enc, int rc, int64_t bitrate, int64_t qp)
+{
+	std::scoped_lock lock(enc->update_mutex);
+	if (enc->first_update) {
+		enc->first_update = false;
+		return true;
+	}
+	enc->pending_rate_control = rc;
+	enc->pending_bitrate = bitrate;
+	enc->pending_qp = qp;
+	enc->update_pending = true;
+	return true;
+}
+
+static void amf_apply_pending_update(amf_base *enc)
+{
+	bool pending = false;
+	int rc = 0;
+	int64_t bitrate = 0;
+	int64_t qp = 0;
+	{
+		std::scoped_lock lock(enc->update_mutex);
+		if (enc->update_pending) {
+			pending = true;
+			rc = enc->pending_rate_control;
+			bitrate = enc->pending_bitrate;
+			qp = enc->pending_qp;
+			enc->update_pending = false;
+		}
+	}
+	if (!pending)
+		return;
+
+	bool pipeline_flush = false;
+	switch (enc->codec) {
+	case amf_codec_type::AVC:
+		pipeline_flush = amf_avc_update_data(enc, rc, bitrate, qp);
+		break;
+	case amf_codec_type::HEVC:
+		pipeline_flush = amf_hevc_update_data(enc, rc, bitrate, qp);
+		break;
+	case amf_codec_type::AV1:
+		pipeline_flush = amf_av1_update_data(enc, rc, bitrate, qp);
+		break;
+	}
+
+	if (pipeline_flush) {
+		AMF_RESULT res = enc->amf_encoder->Flush();
+		if (res != AMF_OK)
+			throw amf_error("AMFComponent::Flush failed while applying a deferred encoder update", res);
+		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
+		if (res != AMF_OK)
+			throw amf_error("AMFComponent::ReInit failed while applying a deferred encoder update", res);
+	} else {
+		enc->force_idr = true;
+	}
+}
+
 static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet *packet, bool *received_packet)
 {
 	auto &queued_packets = enc->queued_packets;
 	uint64_t ts_start = os_gettime_ns();
 	AMF_RESULT res;
 
+	/* This runs on the encoder's dedicated lane, not the UI/control thread. */
+	amf_apply_pending_update(enc);
 	*received_packet = false;
 
 	/* -------------------------------------- */
@@ -1443,42 +1516,13 @@ static bool amf_avc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t 
 }
 
 static bool amf_avc_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_avc_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_avc_update_data(enc, rc, bitrate * 1000, qp)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
 }
 
 static inline void adjust_recommended_avc_defaults(amf_base *enc, obs_data_t *settings)
@@ -1925,42 +1969,13 @@ static bool amf_hevc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t
 }
 
 static bool amf_hevc_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_hevc_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_hevc_update_data(enc, rc, bitrate * 1000, qp)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
 }
 
 static inline void adjust_recommended_hevc_defaults(amf_base *enc, obs_data_t *settings)
@@ -2353,42 +2368,13 @@ static bool amf_av1_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t 
 }
 
 static bool amf_av1_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t cq_level = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_av1_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_av1_update_data(enc, rc, bitrate * 1000, cq_level)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
 }
 
 static inline void adjust_recommended_av1_defaults(amf_base *enc, obs_data_t *settings)
