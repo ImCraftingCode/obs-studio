@@ -518,6 +518,13 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		goto finish;
 	}
 
+	/* Sequence zero is reserved; never wrap the accepted-frame boundary. */
+	if (video->gpu_encoder_next_sequence == UINT64_MAX) {
+		mark_gpu_encoder_overflow(video, vframe_info->count);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+
 	if (!video->gpu_encoder_avail_queue.size) {
 		mark_gpu_encoder_overflow(video, vframe_info->count);
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
