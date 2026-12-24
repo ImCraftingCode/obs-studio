@@ -35,8 +35,9 @@ enum buffered_file_storage_profile {
  * Live writer diagnostics. queued_bytes excludes the block currently being
  * written; in_flight_bytes accounts for that block. allocated_bytes is
  * retained block-pool memory and may remain allocated for reuse after writes
- * complete. write_time_ns measures time spent inside fwrite, not device-level
- * service time or a forced filesystem flush.
+ * complete. write_time_ns measures time spent inside fwrite; flush_time_ns
+ * measures fflush time at explicit recovery boundaries. fflush does not force
+ * device-level or power-loss durability.
  */
 struct buffered_file_serializer_stats {
 	size_t buffer_capacity_bytes;
@@ -48,6 +49,9 @@ struct buffered_file_serializer_stats {
 	uint64_t write_time_ns;
 	uint64_t write_count;
 	uint64_t max_write_time_ns;
+	uint64_t flush_time_ns;
+	uint64_t flush_count;
+	uint64_t max_flush_time_ns;
 	uint64_t producer_wait_time_ns;
 	uint64_t producer_wait_count;
 	uint64_t max_producer_wait_ns;
@@ -67,6 +71,12 @@ EXPORT bool buffered_file_serializer_init_profile(struct serializer *s, const ch
  */
 EXPORT bool buffered_file_serializer_get_stats(const struct serializer *s,
 					       struct buffered_file_serializer_stats *stats);
+/*
+ * Drains queued blocks and calls fflush on the writer thread. This is intended
+ * for process-crash recovery boundaries; it does not call fsync or
+ * FlushFileBuffers. Calls are serialized with finish().
+ */
+EXPORT bool buffered_file_serializer_flush(struct serializer *s);
 /* Finishes queued writes, closes the file and returns whether all I/O succeeded. */
 EXPORT bool buffered_file_serializer_finish(struct serializer *s);
 /* Compatibility wrapper for callers that do not need the final I/O result. */

@@ -22,6 +22,7 @@
 #include <media-io/audio-io.h>
 #include <media-io/video-io.h>
 #include <util/bmem.h>
+#include <util/buffered-file-serializer.h>
 #include <util/dstr.h>
 
 #include "rtmp-av1.h"
@@ -69,6 +70,8 @@ struct mp4_mux {
 	bool header_written;
 	enum mp4_mux_flags flags;
 	enum mp4_flavor flavor;
+	int64_t last_writer_flush_dts_usec;
+	bool writer_flush_timestamp_set;
 };
 
 static void mp4_mux_log_av_error(const char *operation, int error)
@@ -428,6 +431,21 @@ static struct mp4_mux_track *mp4_mux_find_track(struct mp4_mux *mux, const struc
 	return NULL;
 }
 
+static bool mp4_mux_flush_io(struct mp4_mux *mux, const char *operation)
+{
+	avio_flush(mux->avio);
+	if (mux->avio->error < 0 || mux->io_failed) {
+		mp4_mux_log_av_error(operation, mux->avio->error);
+		return false;
+	}
+
+	if (!buffered_file_serializer_flush(mux->serializer)) {
+		blog(LOG_ERROR, "[%s] Asynchronous file-writer flush failed while %s.", __FUNCTION__, operation);
+		return false;
+	}
+	return true;
+}
+
 static bool mp4_mux_write_header(struct mp4_mux *mux)
 {
 	AVDictionary *options = NULL;
@@ -457,12 +475,12 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 		return false;
 	}
 	mux->header_written = true;
-	avio_flush(mux->avio);
-	if (mux->avio->error < 0 || mux->io_failed) {
-		mp4_mux_log_av_error("writing initial fragmented MP4/MOV header", mux->avio->error);
-		return false;
-	}
-	return true;
+	/*
+	 * Commit the empty_moov header through the asynchronous writer before
+	 * accepting recording packets. A process crash can then recover from the
+	 * initial file header even if no media fragment is ever completed.
+	 */
+	return mp4_mux_flush_io(mux, "writing the initial fragmented MP4/MOV header");
 }
 
 struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializer, enum mp4_mux_flags flags,
@@ -607,12 +625,16 @@ enum mp4_mux_submit_result mp4_mux_submit_packet(struct mp4_mux *mux, struct enc
 		return MP4_MUX_SUBMIT_ERROR;
 	}
 
-	if (packet->keyframe) {
-		avio_flush(mux->avio);
-		if (mux->avio->error < 0 || mux->io_failed) {
-			mp4_mux_log_av_error("flushing fragmented MP4/MOV output", mux->avio->error);
+	const bool first_packet = !mux->writer_flush_timestamp_set;
+	const bool fragment_interval_elapsed =
+		mux->writer_flush_timestamp_set && packet->dts_usec >= mux->last_writer_flush_dts_usec &&
+		(uint64_t)packet->dts_usec - (uint64_t)mux->last_writer_flush_dts_usec >=
+			MP4_MOV_FRAGMENT_DURATION_US;
+	if (packet->keyframe || first_packet || fragment_interval_elapsed) {
+		if (!mp4_mux_flush_io(mux, "flushing a recoverable MP4/MOV fragment boundary"))
 			return MP4_MUX_SUBMIT_ERROR;
-		}
+		mux->last_writer_flush_dts_usec = packet->dts_usec;
+		mux->writer_flush_timestamp_set = true;
 	}
 	return MP4_MUX_SUBMIT_SUCCESS;
 }
@@ -664,11 +686,8 @@ bool mp4_mux_finalise(struct mp4_mux *mux)
 	if (result < 0)
 		mp4_mux_log_av_error("av_write_trailer", result);
 
-	avio_flush(mux->avio);
-	if (mux->avio->error < 0 || mux->io_failed) {
-		mp4_mux_log_av_error("flushing final MP4/MOV output", mux->avio->error);
+	if (!mp4_mux_flush_io(mux, "flushing final MP4/MOV output"))
 		return false;
-	}
 	return result >= 0;
 }
 

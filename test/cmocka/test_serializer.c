@@ -104,12 +104,48 @@ static void buffered_file_serializer_stats_test(void **state)
 	os_unlink(path);
 }
 
+static void buffered_file_serializer_flush_test(void **state)
+{
+	UNUSED_PARAMETER(state);
+
+	const char *path = "test_buffered_file_serializer_flush.tmp";
+	const uint8_t expected[] = {0x4d, 0x50, 0x34, 0x00, 0x6d, 0x6f, 0x6f, 0x76,
+				    0x6d, 0x64, 0x61, 0x74, 0x01, 0x02, 0x03, 0x04};
+	uint8_t actual[sizeof(expected)] = {0};
+	struct serializer s = {0};
+	struct buffered_file_serializer_stats stats = {0};
+
+	os_unlink(path);
+	assert_true(buffered_file_serializer_init_profile(&s, path, 1024 * 1024, 1024 * 1024,
+						  BUFFERED_FILE_STORAGE_HDD));
+	assert_int_equal(s_write(&s, expected, sizeof(expected)), sizeof(expected));
+
+	/* HDD batching retains this small partial block until an explicit flush. */
+	assert_true(buffered_file_serializer_flush(&s));
+	assert_true(buffered_file_serializer_get_stats(&s, &stats));
+	assert_int_equal(stats.bytes_written, sizeof(expected));
+	assert_int_equal(stats.queued_bytes, 0);
+	assert_int_equal(stats.in_flight_bytes, 0);
+	assert_int_equal(stats.flush_count, 1);
+	assert_false(stats.output_error);
+
+	FILE *file = os_fopen(path, "rb");
+	assert_non_null(file);
+	assert_int_equal(fread(actual, 1, sizeof(actual), file), sizeof(actual));
+	assert_memory_equal(actual, expected, sizeof(expected));
+	fclose(file);
+
+	assert_true(buffered_file_serializer_finish(&s));
+	os_unlink(path);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(serialize_test),
 		cmocka_unit_test(serializer_seek_test),
 		cmocka_unit_test(buffered_file_serializer_stats_test),
+		cmocka_unit_test(buffered_file_serializer_flush_test),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

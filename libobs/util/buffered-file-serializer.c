@@ -52,9 +52,12 @@ struct io_buffer {
 
 	os_event_t *buffer_space_available_event;
 	os_event_t *new_data_available_event;
+	os_event_t *flush_completed_event;
 	pthread_t io_thread;
 	pthread_mutex_t data_mutex;
+	pthread_mutex_t flush_mutex;
 	FILE *output_file;
+	bool flush_requested;
 
 	struct io_block *queue_head;
 	struct io_block *queue_tail;
@@ -81,6 +84,9 @@ struct io_buffer {
 	uint64_t write_time_ns;
 	uint64_t write_count;
 	uint64_t max_write_time_ns;
+	uint64_t flush_time_ns;
+	uint64_t flush_count;
+	uint64_t max_flush_time_ns;
 	uint64_t producer_wait_time_ns;
 	uint64_t producer_wait_count;
 	uint64_t max_producer_wait_ns;
@@ -107,6 +113,8 @@ static void io_set_error(struct io_buffer *io)
 		os_event_signal(io->buffer_space_available_event);
 	if (io->new_data_available_event)
 		os_event_signal(io->new_data_available_event);
+	if (io->flush_completed_event)
+		os_event_signal(io->flush_completed_event);
 	pthread_mutex_unlock(&io->data_mutex);
 }
 
@@ -210,6 +218,41 @@ static void *io_thread(void *opaque)
 			}
 
 			if (!block || !block->ready) {
+				/*
+				 * A flush request becomes complete only after all blocks that
+				 * preceded it have reached fwrite and no producer-owned partial
+				 * block remains. fflush runs on this thread because it owns FILE.
+				 */
+				const bool flush_file = io->flush_requested && !block && !io->write_tail &&
+						io->in_flight_blocks == 0;
+				if (flush_file) {
+					io->flush_requested = false;
+					pthread_mutex_unlock(&io->data_mutex);
+
+					const uint64_t flush_start_ns = os_gettime_ns();
+					errno = 0;
+					const int flush_result = fflush(io->output_file);
+					const uint64_t flush_time_ns = os_gettime_ns() - flush_start_ns;
+					if (flush_result != 0) {
+						const int flush_error = errno ? errno : EIO;
+						blog(LOG_ERROR, "Error flushing '%s': %s", out->filename.array,
+						     strerror(flush_error));
+						io_set_error(io);
+					} else {
+						pthread_mutex_lock(&io->data_mutex);
+						io->flush_count++;
+						io->flush_time_ns = flush_time_ns > UINT64_MAX - io->flush_time_ns
+								    ? UINT64_MAX
+								    : io->flush_time_ns + flush_time_ns;
+						if (flush_time_ns > io->max_flush_time_ns)
+							io->max_flush_time_ns = flush_time_ns;
+						pthread_mutex_unlock(&io->data_mutex);
+					}
+
+					os_event_signal(io->flush_completed_event);
+					continue;
+				}
+
 				const bool finished = shutting_down && !block;
 				if (!finished)
 					os_event_reset(io->new_data_available_event);
@@ -560,6 +603,9 @@ bool buffered_file_serializer_get_stats(const struct serializer *s,
 	stats->write_time_ns = io->write_time_ns;
 	stats->write_count = io->write_count;
 	stats->max_write_time_ns = io->max_write_time_ns;
+	stats->flush_time_ns = io->flush_time_ns;
+	stats->flush_count = io->flush_count;
+	stats->max_flush_time_ns = io->max_flush_time_ns;
 	stats->producer_wait_time_ns = io->producer_wait_time_ns;
 	stats->producer_wait_count = io->producer_wait_count;
 	stats->max_producer_wait_ns = io->max_producer_wait_ns;
@@ -570,6 +616,46 @@ bool buffered_file_serializer_get_stats(const struct serializer *s,
 	pthread_mutex_unlock(&io->data_mutex);
 
 	return true;
+}
+
+/*
+ * Drain all queued blocks and flush the FILE stream to the operating system's
+ * file cache. This is a process-crash recovery boundary, not a forced
+ * filesystem/device durability operation (no fsync or FlushFileBuffers).
+ *
+ * The serializer has one producer. Calls to flush and finish are serialized
+ * by flush_mutex; the I/O thread remains the sole owner of FILE operations.
+ */
+bool buffered_file_serializer_flush(struct serializer *s)
+{
+	if (!s || !s->data)
+		return false;
+
+	struct file_output_data *out = s->data;
+	struct io_buffer *io = &out->io;
+
+	pthread_mutex_lock(&io->flush_mutex);
+	pthread_mutex_lock(&io->data_mutex);
+	if (os_atomic_load_bool(&io->output_error) || os_atomic_load_bool(&io->shutdown_requested) ||
+	    !io->active) {
+		pthread_mutex_unlock(&io->data_mutex);
+		pthread_mutex_unlock(&io->flush_mutex);
+		return false;
+	}
+
+	os_event_reset(io->flush_completed_event);
+	io->flush_requested = true;
+	if (io->write_tail) {
+		io->write_tail->ready = true;
+		io->write_tail = NULL;
+	}
+	os_event_signal(io->new_data_available_event);
+	pthread_mutex_unlock(&io->data_mutex);
+
+	os_event_wait(io->flush_completed_event);
+	const bool success = !os_atomic_load_bool(&io->output_error);
+	pthread_mutex_unlock(&io->flush_mutex);
+	return success;
 }
 
 bool buffered_file_serializer_init_defaults(struct serializer *s, const char *path)
@@ -653,9 +739,20 @@ bool buffered_file_serializer_init_profile(struct serializer *s, const char *pat
 		return false;
 	}
 
+	ret = pthread_mutex_init(&out->io.flush_mutex, NULL);
+	if (ret != 0) {
+		blog(LOG_ERROR, "Unable to initialize output flush mutex: %s", strerror(ret));
+		pthread_mutex_destroy(&out->io.data_mutex);
+		fclose(out->io.output_file);
+		dstr_free(&out->filename);
+		bfree(out);
+		return false;
+	}
+
 	ret = os_event_init(&out->io.buffer_space_available_event, OS_EVENT_TYPE_AUTO);
 	if (ret != 0) {
 		blog(LOG_ERROR, "Unable to initialize output buffer event: %s", strerror(ret));
+		pthread_mutex_destroy(&out->io.flush_mutex);
 		pthread_mutex_destroy(&out->io.data_mutex);
 		fclose(out->io.output_file);
 		dstr_free(&out->filename);
@@ -667,6 +764,20 @@ bool buffered_file_serializer_init_profile(struct serializer *s, const char *pat
 	if (ret != 0) {
 		blog(LOG_ERROR, "Unable to initialize output data event: %s", strerror(ret));
 		os_event_destroy(out->io.buffer_space_available_event);
+		pthread_mutex_destroy(&out->io.flush_mutex);
+		pthread_mutex_destroy(&out->io.data_mutex);
+		fclose(out->io.output_file);
+		dstr_free(&out->filename);
+		bfree(out);
+		return false;
+	}
+
+	ret = os_event_init(&out->io.flush_completed_event, OS_EVENT_TYPE_AUTO);
+	if (ret != 0) {
+		blog(LOG_ERROR, "Unable to initialize output flush event: %s", strerror(ret));
+		os_event_destroy(out->io.new_data_available_event);
+		os_event_destroy(out->io.buffer_space_available_event);
+		pthread_mutex_destroy(&out->io.flush_mutex);
 		pthread_mutex_destroy(&out->io.data_mutex);
 		fclose(out->io.output_file);
 		dstr_free(&out->filename);
@@ -677,8 +788,10 @@ bool buffered_file_serializer_init_profile(struct serializer *s, const char *pat
 	ret = pthread_create(&out->io.io_thread, NULL, io_thread, out);
 	if (ret != 0) {
 		blog(LOG_ERROR, "Unable to create output writer thread: %s", strerror(ret));
+		os_event_destroy(out->io.flush_completed_event);
 		os_event_destroy(out->io.new_data_available_event);
 		os_event_destroy(out->io.buffer_space_available_event);
+		pthread_mutex_destroy(&out->io.flush_mutex);
 		pthread_mutex_destroy(&out->io.data_mutex);
 		fclose(out->io.output_file);
 		dstr_free(&out->filename);
@@ -707,6 +820,7 @@ bool buffered_file_serializer_finish(struct serializer *s)
 
 	struct io_buffer *io = &out->io;
 
+	pthread_mutex_lock(&io->flush_mutex);
 	if (io->active) {
 		pthread_mutex_lock(&io->data_mutex);
 		os_atomic_set_bool(&io->shutdown_requested, true);
@@ -724,6 +838,7 @@ bool buffered_file_serializer_finish(struct serializer *s)
 		int ret = pthread_join(io->io_thread, NULL);
 		if (ret != 0) {
 			blog(LOG_ERROR, "Unable to join output writer thread: %s", strerror(ret));
+			pthread_mutex_unlock(&io->flush_mutex);
 			return false;
 		}
 
@@ -732,9 +847,12 @@ bool buffered_file_serializer_finish(struct serializer *s)
 
 	bool success = !os_atomic_load_bool(&io->output_error);
 
+	os_event_destroy(io->flush_completed_event);
 	os_event_destroy(io->new_data_available_event);
 	os_event_destroy(io->buffer_space_available_event);
 	pthread_mutex_destroy(&io->data_mutex);
+	pthread_mutex_unlock(&io->flush_mutex);
+	pthread_mutex_destroy(&io->flush_mutex);
 
 	/* After the worker has joined, every block is either queued or recycled. */
 	struct io_block *block = io->queue_head;
