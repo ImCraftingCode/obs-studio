@@ -322,6 +322,8 @@ struct nvenc_data {
 	uint32_t staging_surface_count;
 	bool iterative_progress_requested;
 	bool texture_cleanup_failed;
+	/* Detached retry worker owns backend context until texture cleanup completes. */
+	bool texture_cleanup_retry_started; /* Protected by output_mutex. */
 	NV_ENC_BUFFER_FORMAT surface_format;
 	struct deque dts_list;
 

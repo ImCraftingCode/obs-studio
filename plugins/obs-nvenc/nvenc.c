@@ -2548,15 +2548,10 @@ static void nvenc_destroy(void *data)
 		error("D3D11 shared input texture registrations or references could not be released; retaining encoder resources.");
 		return;
 	}
-	/*
-	 * libobs can retain the lane independently of this backend's private
-	 * texture_cleanup_failed flag when its pre-destroy drain detects an
-	 * outstanding async lease. Once every D3D11 registration and COM reference
-	 * has been released, always give libobs the opportunity to clear that
-	 * retained lane. The core helper is a no-op when no cleanup failure exists.
-	 */
-	obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
-	enc->texture_cleanup_failed = false;
+	if (enc->texture_cleanup_failed) {
+		obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+		enc->texture_cleanup_failed = false;
+	}
 #endif
 	if (!cuda_ctx_free(enc)) {
 		error("CUDA context or pinned input registrations could not be released; retaining encoder resources.");
@@ -4194,6 +4189,83 @@ static bool nvenc_abort_texture_pipeline(struct nvenc_data *enc)
 	return true;
 }
 
+/*
+ * A retained libobs lane owns a strong encoder reference. Cleanup must not
+ * depend on nvenc_destroy(), because that destructor is unreachable until the
+ * lane is released. This detached worker retries cleanup after both NVENC
+ * workers have stopped, then asks libobs to release the retained lane. It must
+ * not access enc after that call, which may synchronously destroy the context.
+ */
+static bool nvenc_retry_texture_resources(struct nvenc_data *enc)
+{
+#ifdef _WIN32
+	return d3d11_release_input_textures(enc);
+#else
+	return enc->non_texture || cuda_opengl_free(enc);
+#endif
+}
+
+static void *nvenc_texture_cleanup_retry_thread(void *data)
+{
+	struct nvenc_data *enc = data;
+	os_set_thread_name("NVENC texture cleanup retry");
+
+	for (;;) {
+		if (nvenc_abort_texture_pipeline(enc) && nvenc_retry_texture_resources(enc))
+			break;
+		os_sleep_ms(250);
+	}
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->texture_cleanup_retry_started = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	obs_encoder_clear_gpu_texture_cleanup_failure(enc->encoder);
+	return NULL;
+}
+
+static bool nvenc_start_texture_cleanup_retry(struct nvenc_data *enc)
+{
+	if (!enc || !enc->output_sync_initialized)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->texture_cleanup_retry_started) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return true;
+	}
+
+	pthread_attr_t attr;
+	int ret = pthread_attr_init(&attr);
+	if (ret != 0) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		error("Unable to initialize the NVENC texture-cleanup retry worker attributes: %s", strerror(ret));
+		return false;
+	}
+
+	ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (ret != 0) {
+		pthread_attr_destroy(&attr);
+		pthread_mutex_unlock(&enc->output_mutex);
+		error("Unable to configure the NVENC texture-cleanup retry worker: %s", strerror(ret));
+		return false;
+	}
+
+	pthread_t thread;
+	ret = pthread_create(&thread, &attr, nvenc_texture_cleanup_retry_thread, enc);
+	pthread_attr_destroy(&attr);
+	if (ret != 0) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		error("Unable to create the NVENC texture-cleanup retry worker: %s", strerror(ret));
+		return false;
+	}
+
+	/* The new thread blocks on output_mutex until this state is published. */
+	enc->texture_cleanup_retry_started = true;
+	pthread_mutex_unlock(&enc->output_mutex);
+	return true;
+}
 
 static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
 {
@@ -4263,7 +4335,9 @@ static bool nvenc_drain_texture_encode(void *data)
 		return true;
 
 	if (!nvenc_send_eos(enc)) {
-		(void)nvenc_abort_texture_pipeline(enc);
+		enc->texture_cleanup_failed = true;
+		if (!nvenc_start_texture_cleanup_retry(enc))
+			error("NVENC texture cleanup failed and its retry worker could not be started; retaining backend resources.");
 		return false;
 	}
 
@@ -4276,7 +4350,9 @@ static bool nvenc_drain_texture_encode(void *data)
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	if (!drained) {
-		(void)nvenc_abort_texture_pipeline(enc);
+		enc->texture_cleanup_failed = true;
+		if (!nvenc_start_texture_cleanup_retry(enc))
+			error("NVENC texture drain failed and its cleanup retry worker could not be started; retaining backend resources.");
 		return false;
 	}
 	return true;
@@ -6090,6 +6166,8 @@ static bool nvenc_stop_texture_encode(void *data)
 	if (d3d11_release_input_textures(enc))
 		return true;
 	enc->texture_cleanup_failed = true;
+	if (!nvenc_start_texture_cleanup_retry(enc))
+		error("D3D11 input cleanup failed and its retry worker could not be started; retaining backend resources.");
 	return false;
 #else
 	if (enc->non_texture)
@@ -6097,6 +6175,8 @@ static bool nvenc_stop_texture_encode(void *data)
 	if (cuda_opengl_free(enc))
 		return true;
 	enc->texture_cleanup_failed = true;
+	if (!nvenc_start_texture_cleanup_retry(enc))
+		error("CUDA/OpenGL input cleanup failed and its retry worker could not be started; retaining backend resources.");
 	return false;
 #endif
 }
