@@ -325,6 +325,7 @@ struct obs_tex_frame {
 	uint32_t handle;
 	uint64_t timestamp;
 	uint64_t lock_key;
+	uint64_t sequence;
 	int count;
 	bool released;
 	bool sync_error_logged;
@@ -364,12 +365,19 @@ struct obs_core_video_mix {
 	bool was_active;
 	pthread_mutex_t gpu_encoder_mutex;
 	pthread_mutex_t gpu_encoder_lifecycle_mutex;
+	pthread_cond_t gpu_encoder_cond;
 	bool gpu_encoder_mutex_initialized;
 	bool gpu_encoder_lifecycle_mutex_initialized;
+	bool gpu_encoder_cond_initialized;
 	struct deque gpu_encoder_queue;
 	struct deque gpu_encoder_avail_queue;
 	struct deque gpu_encoder_retired_queue;
 	DARRAY(obs_encoder_t *) gpu_encoders;
+	uint64_t gpu_encoder_next_sequence;
+	uint64_t gpu_encoder_completed_sequence;
+	uint64_t gpu_encoder_active_sequence;
+	volatile bool gpu_encoder_overflowed;
+	bool gpu_encoder_failure_reported;
 	os_sem_t *gpu_encode_semaphore;
 	os_event_t *gpu_encode_inactive;
 	pthread_t gpu_encode_thread;
@@ -1416,6 +1424,9 @@ struct obs_encoder {
 	volatile long connection_generation;
 	volatile long failure_stop_generation;
 	bool gpu_texture_cleanup_failed;
+	/* Protected by the owning video mix's gpu_encoder_mutex. */
+	bool gpu_encode_stop_pending;
+	uint64_t gpu_encode_stop_sequence;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;

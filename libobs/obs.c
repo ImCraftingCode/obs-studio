@@ -612,6 +612,7 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 	pthread_mutex_init_value(&video->gpu_encoder_lifecycle_mutex);
 	video->gpu_encoder_mutex_initialized = false;
 	video->gpu_encoder_lifecycle_mutex_initialized = false;
+	video->gpu_encoder_cond_initialized = false;
 
 	make_video_info(&vi, ovi);
 	video->ovi = *ovi;
@@ -656,6 +657,15 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 	}
 	video->gpu_encoder_lifecycle_mutex_initialized = true;
 
+	if (pthread_cond_init(&video->gpu_encoder_cond, NULL) < 0) {
+		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
+		video->gpu_encoder_lifecycle_mutex_initialized = false;
+		pthread_mutex_destroy(&video->gpu_encoder_mutex);
+		video->gpu_encoder_mutex_initialized = false;
+		return OBS_VIDEO_FAIL;
+	}
+	video->gpu_encoder_cond_initialized = true;
+
 	gs_enter_context(obs->video.graphics);
 
 	if (video->gpu_conversion && !obs_init_gpu_conversion(video)) {
@@ -681,6 +691,8 @@ struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi)
 			video->video = NULL;
 		}
 		obs_free_render_textures(video);
+		if (video->gpu_encoder_cond_initialized)
+			pthread_cond_destroy(&video->gpu_encoder_cond);
 		if (video->gpu_encoder_lifecycle_mutex_initialized)
 			pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
 		if (video->gpu_encoder_mutex_initialized)
@@ -852,6 +864,10 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		return;
 	}
 
+	if (video->gpu_encoder_cond_initialized) {
+		pthread_cond_destroy(&video->gpu_encoder_cond);
+		video->gpu_encoder_cond_initialized = false;
+	}
 	if (video->gpu_encoder_lifecycle_mutex_initialized) {
 		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
 		video->gpu_encoder_lifecycle_mutex_initialized = false;
@@ -3260,8 +3276,11 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 
 		if (!video->gpu_encoders.num)
 			success = init_gpu_encoding(video);
-		if (success)
+		if (success) {
+			encoder->gpu_encode_stop_pending = false;
+			encoder->gpu_encode_stop_sequence = 0;
 			da_push_back(video->gpu_encoders, &encoder);
+		}
 		else
 			free_gpu_encoding(video);
 
@@ -3320,29 +3339,51 @@ void activate_gpu_encode(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 }
 
+static void wait_gpu_encode_sequence(struct obs_core_video_mix *video, uint64_t sequence)
+{
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	while (video->gpu_encoder_completed_sequence < sequence && video->gpu_encode_thread_initialized)
+		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+}
+
 void stop_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
 	bool call_free = false;
+	bool registered = false;
+	uint64_t drain_sequence = 0;
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	os_atomic_dec_long(&video->gpu_encoder_active);
 	video_output_dec_texture_encoders(video->video);
 
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	da_erase_item(video->gpu_encoders, &encoder);
-	if (!video->gpu_encoders.num)
-		call_free = true;
+	registered = da_find(video->gpu_encoders, &encoder, 0) != DARRAY_INVALID;
+	drain_sequence = video->gpu_encoder_next_sequence;
+	if (registered) {
+		/*
+		 * The worker continues invoking this encoder through drain_sequence,
+		 * then skips newer frames while other encoders continue recording.
+		 */
+		encoder->gpu_encode_stop_pending = true;
+		encoder->gpu_encode_stop_sequence = drain_sequence;
+		call_free = video->gpu_encoders.num == 1;
+	}
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-	/* The producer worker must finish the current callback before its
-	 * backend releases external registrations against the shared textures. */
-	os_event_wait(video->gpu_encode_inactive);
-
-	/* Stop the producer first on the final encoder. This guarantees no later
-	 * callback can begin while the backend drains its external API work. */
-	if (call_free)
+	if (registered && call_free) {
+		/* Keep the final encoder registered while all accepted frames drain. */
 		stop_gpu_encoding_thread(video);
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		da_erase_item(video->gpu_encoders, &encoder);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	} else if (registered) {
+		wait_gpu_encode_sequence(video, drain_sequence);
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		da_erase_item(video->gpu_encoders, &encoder);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
 
 	bool cleanup_success = true;
 	if (encoder->info.stop_texture_encode && encoder->context.data)
