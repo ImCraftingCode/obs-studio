@@ -1188,13 +1188,12 @@ static bool obs_free_data(void)
 	 * registry/mutex alive so the retained lane can still finish safely.
 	 */
 	while (data->first_encoder) {
-		struct obs_encoder *encoder = (struct obs_encoder *)data->first_encoder;
-		struct obs_context_data *encoder_context = &encoder->context;
+		struct obs_encoder *encoder = data->first_encoder;
 		if (!encoder->shutdown_owner_ref_released) {
 			encoder->shutdown_owner_ref_released = true;
 			obs_encoder_release(encoder);
 		}
-		if (data->first_encoder == encoder_context) {
+		if (data->first_encoder == encoder) {
 			blog(LOG_ERROR,
 			     "OBS shutdown deferred because encoder '%s' is still retained by a GPU worker or backend cleanup.",
 			     encoder->context.name);
