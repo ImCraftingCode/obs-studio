@@ -970,6 +970,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.deferredProgress = new QProgressBar(row.container.data());
 			row.submissionProgress = new QProgressBar(row.container.data());
 			row.inFlightProgress = new QProgressBar(row.container.data());
+			row.sharedGpuProgress = new QProgressBar(row.container.data());
 
 			row.inputProgress->setRange(0, 100);
 			row.inputProgress->setTextVisible(true);
@@ -983,12 +984,16 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.inFlightProgress->setRange(0, 100);
 			row.inFlightProgress->setTextVisible(true);
 			row.inFlightProgress->setFormat(QTStr("Basic.Stats.NVENC.InFlight"));
+			row.sharedGpuProgress->setRange(0, 100);
+			row.sharedGpuProgress->setTextVisible(true);
+			row.sharedGpuProgress->setFormat(QTStr("Basic.Stats.NVENC.SharedGPUProgress"));
 
 			layout->addWidget(row.label.data());
 			layout->addWidget(row.inputProgress.data());
 			layout->addWidget(row.deferredProgress.data());
 			layout->addWidget(row.submissionProgress.data());
 			layout->addWidget(row.inFlightProgress.data());
+			layout->addWidget(row.sharedGpuProgress.data());
 			videoEncoderLayout->addWidget(row.container.data());
 			nvencStatsRows.push_back(row);
 		}
@@ -1018,6 +1023,19 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			.arg((qulonglong)stats.completion_pending)
 			.arg(stats.completion_processing ? QTStr("Basic.Stats.NVENC.Processing")
 							 : QTStr("Basic.Stats.NVENC.Idle"));
+		const QString sharedGpu = stats.shared_gpu_pool_present
+			? QTStr("Basic.Stats.NVENC.SharedGPU")
+				  .arg((qulonglong)stats.shared_gpu_surfaces_in_use)
+				  .arg((qulonglong)stats.shared_gpu_surface_capacity)
+				  .arg((qulonglong)stats.shared_gpu_queue_depth)
+				  .arg((qulonglong)stats.shared_gpu_surfaces_available)
+				  .arg((qulonglong)stats.shared_gpu_surfaces_retired)
+				  .arg((qulonglong)stats.shared_gpu_producers)
+				  .arg((qulonglong)stats.shared_gpu_active_encoders)
+				  .arg((qulonglong)stats.shared_gpu_sequence_backlog)
+				  .arg(stats.shared_gpu_overflowed ? QTStr("Basic.Stats.NVENC.Overflowed")
+							   : QTStr("Basic.Stats.NVENC.NotOverflowed"))
+			: QTStr("Basic.Stats.NVENC.SharedGPUInactive");
 		const QString flow = QTStr("Basic.Stats.NVENC.Flow")
 			.arg((qulonglong)stats.requests_queued).arg((qulonglong)stats.submissions_accepted)
 			.arg((qulonglong)stats.packets_produced).arg(FormatStorageBytes(stats.bytes_produced))
@@ -1049,14 +1067,20 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 		case OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP:
 			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.CompletionBackedUp";
 			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.SharedGPUPoolExhausted";
+			break;
+		case OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP:
+			bottleneckKey = "Basic.Stats.NVENC.Bottleneck.SharedGPUQueueBackedUp";
+			break;
 		case OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE:
 		default:
 			break;
 		}
 		const QString pressure = QTStr("Basic.Stats.NVENC.Bottleneck").arg(QTStr(bottleneckKey));
 		row.label->setText(heading + QLatin1Char('\n') + mode + QLatin1Char('\n') +
-				   queues + QLatin1Char('\n') + flow + QLatin1Char('\n') +
-				   timing + QLatin1Char('\n') + pressure);
+				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') +
+				   flow + QLatin1Char('\n') + timing + QLatin1Char('\n') + pressure);
 
 		row.inputProgress->setValue(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity));
 		row.deferredProgress->setValue(
@@ -1064,6 +1088,13 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 		row.submissionProgress->setValue(
 			StorageUsagePercent(stats.submission_queue_used, stats.submission_queue_capacity));
 		row.inFlightProgress->setValue(StorageUsagePercent(stats.nvenc_in_flight, stats.nvenc_capacity));
+		row.sharedGpuProgress->setValue(stats.shared_gpu_pool_present
+							 ? StorageUsagePercent(stats.shared_gpu_surfaces_in_use,
+									       stats.shared_gpu_surface_capacity)
+							 : 0);
+		row.sharedGpuProgress->setFormat(stats.shared_gpu_pool_present
+							 ? QTStr("Basic.Stats.NVENC.SharedGPUProgress")
+							 : QTStr("Basic.Stats.NVENC.SharedGPUInactive"));
 		const char *style = stats.output_failed ? "text-danger"
 						    : (stats.bottleneck != OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE
 							       ? "text-warning" : "");
