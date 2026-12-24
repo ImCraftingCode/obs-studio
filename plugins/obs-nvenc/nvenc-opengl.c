@@ -92,31 +92,48 @@ bool cuda_opengl_free(struct nvenc_data *enc)
 static inline bool get_res_for_tex_ids(struct nvenc_data *enc, GLuint tex_id_y, GLuint tex_id_uv,
 				       CUgraphicsResource *tex_y, CUgraphicsResource *tex_uv)
 {
-	bool success = true;
+	if (!enc || !tex_y || !tex_uv || !tex_id_y || !tex_id_uv)
+		return false;
 
 	for (size_t idx = 0; idx < enc->input_textures.num; idx++) {
 		struct handle_tex *ht = &enc->input_textures.array[idx];
 		if (ht->tex_id != tex_id_y)
 			continue;
 
+		if (!ht->res_y || !ht->res_uv)
+			return false;
 		*tex_y = ht->res_y;
 		*tex_uv = ht->res_uv;
-		return success;
+		return true;
 	}
 
-	CU_CHECK(cu->cuGraphicsGLRegisterImage(tex_y, tex_id_y, GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY))
-	CU_CHECK(cu->cuGraphicsGLRegisterImage(tex_uv, tex_id_uv, GL_TEXTURE_2D, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY))
+	*tex_y = NULL;
+	*tex_uv = NULL;
+	if (!cuda_error_check(enc, cu->cuGraphicsGLRegisterImage(tex_y, tex_id_y, GL_TEXTURE_2D,
+									 CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY),
+			      __FUNCTION__, "cuGraphicsGLRegisterImage(Y)"))
+		return false;
+
+	if (!cuda_error_check(enc, cu->cuGraphicsGLRegisterImage(tex_uv, tex_id_uv, GL_TEXTURE_2D,
+									 CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY),
+			      __FUNCTION__, "cuGraphicsGLRegisterImage(UV)")) {
+		/*
+		 * Keep the successful Y registration visible to cuda_opengl_free().
+		 * A failed best-effort unregister here used to lose the handle and
+		 * leave teardown unable to retry it. tex_id zero is reserved for this
+		 * cleanup-only entry and cannot match a valid GL texture name.
+		 */
+		struct handle_tex partial = {0};
+		partial.res_y = *tex_y;
+		da_push_back(enc->input_textures, &partial);
+		*tex_y = NULL;
+		*tex_uv = NULL;
+		return false;
+	}
 
 	struct handle_tex ht = {tex_id_y, *tex_y, *tex_uv};
 	da_push_back(enc->input_textures, &ht);
-
-unmap:
-	if (!success) {
-		cu->cuGraphicsUnregisterResource(*tex_y);
-		cu->cuGraphicsUnregisterResource(*tex_uv);
-	}
-
-	return success;
+	return true;
 }
 
 static inline bool copy_tex_data(struct nvenc_data *enc, const bool p010, GLuint tex[2],
