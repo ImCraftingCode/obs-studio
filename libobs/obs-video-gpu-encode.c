@@ -449,6 +449,7 @@ static bool reserve_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 }
 #endif
 
+#ifdef _WIN32
 static bool return_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 					      struct obs_gpu_encoder_lane *lane)
 {
@@ -462,6 +463,9 @@ static bool return_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 	return true;
 }
 
+#endif
+
+#ifndef _WIN32
 static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t *count)
 {
 	bool success = false;
@@ -479,6 +483,8 @@ static bool reserve_lane_surface_budget(struct obs_core_video_mix *video, size_t
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	return success;
 }
+
+#endif
 
 struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *video, obs_encoder_t *encoder)
 {
@@ -500,7 +506,9 @@ struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *
 		goto fail;
 	lane->cond_initialized = true;
 
+#ifndef _WIN32
 	size_t surface_count = 0;
+#endif
 	deque_reserve(&lane->available, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->queue, GPU_ENCODE_LANE_MAX_TEXTURES);
 	deque_reserve(&lane->retired, GPU_ENCODE_LANE_MAX_TEXTURES);
