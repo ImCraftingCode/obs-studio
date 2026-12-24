@@ -436,7 +436,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * do not wait here, and the lane's own bounded queue absorbs the transient
 	 * backpressure while NVENC returns an input or deferred slot.
 	 */
-	if (!nvenc_wait_acquire_texture_slot(enc, &input_surface_index, &pending_texture_index)) {
+	bool retention_failed = false;
+	if (!nvenc_wait_acquire_texture_slot(enc, &input_surface_index, &pending_texture_index, &retention_failed)) {
 		hr = km->lpVtbl->ReleaseSync(km, *next_key);
 		if (hr == S_OK) {
 			*texture_returned = true;
@@ -445,9 +446,10 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 			error("ReleaseSync failed after NVENC retention wait (HRESULT 0x%08lX).",
 			      (unsigned long)hr);
 			obs_encoder_set_last_error(enc->encoder, obs_module_text("D3D11KeyedMutexReleaseFailed"));
-			obs_encoder_signal_failure(enc->encoder);
 		}
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
+		if (retention_failed || hr != S_OK)
+			obs_encoder_signal_failure(enc->encoder);
 		nvenc_poll_packet(enc, packet, received_packet);
 		return false;
 	}
