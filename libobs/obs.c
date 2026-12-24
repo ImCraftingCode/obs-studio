@@ -871,28 +871,31 @@ bool obs_free_video_mix(struct obs_core_video_mix *video)
 	const bool retained_gpu_resources =
 		video->gpu_encoder_retired_lanes.num != 0 || video->gpu_encoder_cleanup_failed;
 	if (active_gpu_lanes || retained_gpu_resources) {
+		/*
+		 * A first teardown attempt can stop the dispatcher while retaining the
+		 * source/lane pools for a backend unregister retry. Keep the mix alive,
+		 * but remember that the dispatcher may already be stopped. A later
+		 * cleanup retry will reach the common pool-release block below.
+		 */
 		if (!active_gpu_lanes && video->gpu_encode_thread_initialized &&
-		    !stop_gpu_encoding_thread(video)) {
+		    !stop_gpu_encoding_thread(video))
 			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
-		}
 		blog(LOG_ERROR,
 		     "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
 		return false;
 	}
 
-	/* A D3D11 dispatcher is prepared at mix initialization. It must be stopped
-	 * while video_output is still valid, then its source pool can be released. */
-	if (video->gpu_encode_thread_initialized) {
-		if (!stop_gpu_encoding_thread(video)) {
-			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
-			return false;
-		}
-		obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		free_gpu_encoding(video);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		obs_leave_graphics();
+	/* A dispatcher may have been stopped by a previous retained-resource
+	 * shutdown attempt. Always release its remaining pool on the final retry. */
+	if (video->gpu_encode_thread_initialized && !stop_gpu_encoding_thread(video)) {
+		blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+		return false;
 	}
+	obs_enter_graphics();
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	free_gpu_encoding(video);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	obs_leave_graphics();
 
 	if (video->video) {
 		video_output_close(video->video);
