@@ -42,7 +42,8 @@ static inline void make_video_info(struct video_output_info *vi, struct obs_vide
 	vi->height = ovi->output_height;
 	vi->range = ovi->range;
 	vi->colorspace = ovi->colorspace;
-	vi->cache_size = 6;
+	/* media-io applies its 192 MiB per-output retention budget. */
+	vi->cache_size = 64;
 }
 
 static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
@@ -3179,14 +3180,15 @@ struct obs_core_video_mix *get_mix_for_video(video_t *v)
 }
 
 void start_raw_video(video_t *v, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
-		     void (*callback)(void *param, struct video_data *frame), void *param)
+		     void (*callback)(void *param, struct video_data *frame),
+		     video_output_failure_callback_t failure_callback, void *param)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(v);
 
 	// TODO: Make affected outputs use views/canvasses, and revert this later.
 	// https://github.com/obsproject/obs-studio/pull/12379
 	// https://github.com/obsproject/obs-studio/issues/12366
-	if (video_output_connect2(v, conversion, frame_rate_divisor, callback, param) && video)
+	if (video_output_connect3(v, conversion, frame_rate_divisor, callback, failure_callback, param) && video)
 		os_atomic_inc_long(&video->raw_active);
 }
 
@@ -3211,7 +3213,7 @@ void obs_add_raw_video_callback2(const struct video_scale_info *conversion, uint
 				 void (*callback)(void *param, struct video_data *frame), void *param)
 {
 	struct obs_core_video_mix *video = obs->data.main_canvas->mix;
-	start_raw_video(video->video, conversion, frame_rate_divisor, callback, param);
+	start_raw_video(video->video, conversion, frame_rate_divisor, callback, NULL, param);
 }
 
 void obs_remove_raw_video_callback(void (*callback)(void *param, struct video_data *frame), void *param)

@@ -32,7 +32,9 @@
 extern profiler_name_store_t *obs_get_profiler_name_store(void);
 
 #define MAX_CONVERT_BUFFERS 3
-#define MAX_CACHE_SIZE 16
+#define MAX_CACHE_SIZE 64
+#define RAW_FRAME_CACHE_BUDGET_BYTES (192ULL * 1024ULL * 1024ULL)
+#define DEFAULT_CACHE_SIZE 6
 
 struct cached_frame_info {
 	struct video_data frame;
@@ -57,6 +59,7 @@ struct video_input {
 	uint32_t frame_rate_divisor_counter;
 
 	void (*callback)(void *param, struct video_data *frame);
+	video_output_failure_callback_t failure_callback;
 	void *param;
 };
 
@@ -85,6 +88,8 @@ struct video_output {
 	size_t available_frames;
 	size_t first_added;
 	size_t last_added;
+	bool overflow_pending; /* Protected by data_mutex; blocks new frames until the backlog drains. */
+	uint64_t overflowed_frames;
 	struct cached_frame_info cache[MAX_CACHE_SIZE];
 
 	struct video_output *parent;
@@ -128,43 +133,29 @@ static inline bool video_output_cur_frame(struct video_output *video)
 	struct cached_frame_info *frame_info;
 	bool complete;
 	bool skipped;
-
-	/* -------------------------------- */
+	bool notify_overflow = false;
 
 	pthread_mutex_lock(&video->data_mutex);
-
 	frame_info = &video->cache[video->first_added];
-
 	pthread_mutex_unlock(&video->data_mutex);
 
-	/* -------------------------------- */
-
 	pthread_mutex_lock(&video->input_mutex);
-
 	for (size_t i = 0; i < video->inputs.num; i++) {
 		struct video_input *input = video->inputs.array + i;
 		struct video_data frame = frame_info->frame;
 
-		// an explicit counter is used instead of remainder calculation
-		// to allow multiple encoders started at the same time to start on
-		// the same frame
 		uint32_t skip = input->frame_rate_divisor_counter++;
 		if (input->frame_rate_divisor_counter == input->frame_rate_divisor)
 			input->frame_rate_divisor_counter = 0;
 
 		if (skip)
 			continue;
-
 		if (scale_video_output(input, &frame))
 			input->callback(input->param, &frame);
 	}
-
 	pthread_mutex_unlock(&video->input_mutex);
 
-	/* -------------------------------- */
-
 	pthread_mutex_lock(&video->data_mutex);
-
 	frame_info->frame.timestamp += video->frame_time;
 	complete = --frame_info->count == 0;
 	skipped = frame_info->skipped > 0;
@@ -172,7 +163,6 @@ static inline bool video_output_cur_frame(struct video_output *video)
 	if (complete) {
 		if (++video->first_added == video->info.cache_size)
 			video->first_added = 0;
-
 		if (++video->available_frames == video->info.cache_size)
 			video->last_added = video->first_added;
 	} else if (skipped) {
@@ -180,10 +170,30 @@ static inline bool video_output_cur_frame(struct video_output *video)
 		os_atomic_inc_long(&video->skipped_frames);
 	}
 
+	if (complete && video->overflow_pending && video->available_frames == video->info.cache_size)
+		notify_overflow = true;
 	pthread_mutex_unlock(&video->data_mutex);
 
-	/* -------------------------------- */
+	if (notify_overflow) {
+		pthread_mutex_lock(&video->input_mutex);
+		for (size_t i = 0; i < video->inputs.num; i++) {
+			struct video_input *input = video->inputs.array + i;
+			if (input->failure_callback)
+				input->failure_callback(input->param);
+		}
+		pthread_mutex_unlock(&video->input_mutex);
 
+		pthread_mutex_lock(&video->data_mutex);
+		const uint64_t overflowed_frames = video->overflowed_frames;
+		video->overflow_pending = false;
+		video->overflowed_frames = 0;
+		pthread_mutex_unlock(&video->data_mutex);
+
+		blog(LOG_ERROR,
+		     "video-io: raw frame cache exhausted; %llu output intervals could not be retained. "
+		     "Previously accepted frames were drained; affected raw encoders were notified.",
+		     (unsigned long long)overflowed_frames);
+	}
 	return complete;
 }
 
@@ -223,8 +233,20 @@ static inline bool valid_video_params(const struct video_output_info *info)
 
 static inline void init_cache(struct video_output *video)
 {
+	if (!video->info.cache_size)
+		video->info.cache_size = DEFAULT_CACHE_SIZE;
 	if (video->info.cache_size > MAX_CACHE_SIZE)
 		video->info.cache_size = MAX_CACHE_SIZE;
+
+	const size_t frame_bytes =
+		video_frame_get_buffer_size(video->info.format, video->info.width, video->info.height);
+	if (frame_bytes) {
+		size_t budget_frames = (size_t)(RAW_FRAME_CACHE_BUDGET_BYTES / frame_bytes);
+		if (!budget_frames)
+			budget_frames = 1;
+		if (video->info.cache_size > budget_frames)
+			video->info.cache_size = budget_frames;
+	}
 
 	for (size_t i = 0; i < video->info.cache_size; i++) {
 		struct video_frame *frame;
@@ -398,22 +420,24 @@ bool video_output_connect(video_t *video, const struct video_scale_info *convers
 bool video_output_connect2(video_t *video, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
 			   void (*callback)(void *param, struct video_data *frame), void *param)
 {
+	return video_output_connect3(video, conversion, frame_rate_divisor, callback, NULL, param);
+}
+
+bool video_output_connect3(video_t *video, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
+			   void (*callback)(void *param, struct video_data *frame),
+			   video_output_failure_callback_t failure_callback, void *param)
+{
 	bool success = false;
-
 	video = get_root(video);
-
 	if (!video || !callback || frame_rate_divisor == 0)
 		return false;
 
 	pthread_mutex_lock(&video->input_mutex);
-
 	if (video_get_input_idx(video, callback, param) == DARRAY_INVALID) {
-		struct video_input input;
-		memset(&input, 0, sizeof(input));
-
+		struct video_input input = {0};
 		input.callback = callback;
+		input.failure_callback = failure_callback;
 		input.param = param;
-
 		input.frame_rate_divisor = frame_rate_divisor;
 
 		if (conversion) {
@@ -425,7 +449,6 @@ bool video_output_connect2(video_t *video, const struct video_scale_info *conver
 			input.conversion.range = video->info.range;
 			input.conversion.colorspace = video->info.colorspace;
 		}
-
 		if (input.conversion.width == 0)
 			input.conversion.width = video->info.width;
 		if (input.conversion.height == 0)
@@ -434,17 +457,14 @@ bool video_output_connect2(video_t *video, const struct video_scale_info *conver
 		success = video_input_init(&input, video);
 		if (success) {
 			if (video->inputs.num == 0) {
-				if (!os_atomic_load_long(&video->gpu_refs)) {
+				if (!os_atomic_load_long(&video->gpu_refs))
 					reset_frames(video);
-				}
 				os_atomic_set_bool(&video->raw_active, true);
 			}
 			da_push_back(video->inputs, &input);
 		}
 	}
-
 	pthread_mutex_unlock(&video->input_mutex);
-
 	return success;
 }
 
@@ -518,9 +538,15 @@ bool video_output_lock_frame(video_t *video, struct video_frame *frame, int coun
 
 	pthread_mutex_lock(&video->data_mutex);
 
-	if (video->available_frames == 0) {
-		video->cache[video->last_added].count += count;
-		video->cache[video->last_added].skipped += count;
+	if (video->overflow_pending || video->available_frames == 0) {
+		video->overflow_pending = true;
+		if (count > 0) {
+			video->overflowed_frames += (uint64_t)count;
+			for (int i = 0; i < count; i++) {
+				os_atomic_inc_long(&video->total_frames);
+				os_atomic_inc_long(&video->skipped_frames);
+			}
+		}
 		locked = false;
 
 	} else {

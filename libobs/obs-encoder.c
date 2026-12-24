@@ -183,6 +183,7 @@ obs_encoder_t *obs_audio_encoder_create(const char *id, const char *name, obs_da
 }
 
 static void receive_video(void *param, struct video_data *frame);
+static void receive_video_failure(void *param);
 static void receive_audio(void *param, size_t mix_idx, struct audio_data *data);
 
 static inline void get_audio_info(const struct obs_encoder *encoder, struct audio_convert_info *info)
@@ -429,7 +430,8 @@ static bool add_connection(struct obs_encoder *encoder)
 				return false;
 			gpu_texture_encoder = true;
 		} else {
-			start_raw_video(encoder->media, &info, encoder->frame_rate_divisor, receive_video, encoder);
+			start_raw_video(encoder->media, &info, encoder->frame_rate_divisor, receive_video,
+					receive_video_failure, encoder);
 		}
 	}
 
@@ -1928,6 +1930,15 @@ void handle_encoder_group_reconfigure_request(obs_encoder_t *encoder)
 			group->encoders_updated_next_pts += 1;
 	}
 	pthread_mutex_unlock(&group->mutex);
+}
+
+static void receive_video_failure(void *param)
+{
+	obs_encoder_t *encoder = param;
+	obs_encoder_set_last_error(
+		encoder,
+		"Raw video frame retention capacity was exhausted. Previously accepted frames were drained, but recording could not retain the next composed frame.");
+	obs_encoder_signal_failure(encoder);
 }
 
 static const char *receive_video_name = "receive_video";

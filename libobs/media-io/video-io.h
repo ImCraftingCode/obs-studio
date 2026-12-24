@@ -300,9 +300,14 @@ EXPORT void video_output_close(video_t *video);
 
 EXPORT bool video_output_connect(video_t *video, const struct video_scale_info *conversion,
 				 void (*callback)(void *param, struct video_data *frame), void *param);
+typedef void (*video_output_failure_callback_t)(void *param);
+
 EXPORT bool video_output_connect2(video_t *video, const struct video_scale_info *conversion,
 				  uint32_t frame_rate_divisor, void (*callback)(void *param, struct video_data *frame),
 				  void *param);
+EXPORT bool video_output_connect3(video_t *video, const struct video_scale_info *conversion,
+				  uint32_t frame_rate_divisor, void (*callback)(void *param, struct video_data *frame),
+				  video_output_failure_callback_t failure_callback, void *param);
 EXPORT void video_output_disconnect(video_t *video, void (*callback)(void *param, struct video_data *frame),
 				    void *param);
 EXPORT bool video_output_disconnect2(video_t *video, void (*callback)(void *param, struct video_data *frame),

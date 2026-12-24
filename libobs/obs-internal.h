@@ -630,7 +630,8 @@ extern bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in
 extern struct obs_core_video_mix *get_mix_for_video(video_t *video);
 
 extern void start_raw_video(video_t *video, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
-			    void (*callback)(void *param, struct video_data *frame), void *param);
+			    void (*callback)(void *param, struct video_data *frame),
+			    video_output_failure_callback_t failure_callback, void *param);
 extern void stop_raw_video(video_t *video, void (*callback)(void *param, struct video_data *frame), void *param);
 
 /* ------------------------------------------------------------------------- */
