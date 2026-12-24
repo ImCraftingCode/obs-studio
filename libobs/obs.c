@@ -3340,9 +3340,9 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 
 #ifdef _WIN32
 	/*
-	 * The D3D11 source pool and dispatcher are initialized with the video mix,
-	 * before the UI can start an output. Do not fall back to creating them on
-	 * the synchronous output-start path if initialization failed.
+	 * The shared source and lane pools are initialized with the video mix,
+	 * before the UI can start an output. Do not fall back to allocating them
+	 * on the synchronous output-start path if initialization failed.
 	 */
 	if (success && (!video->gpu_encoder_preinitialized || !video->gpu_encode_thread_initialized)) {
 		obs_encoder_set_last_error(
@@ -3368,9 +3368,9 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 #endif
 
 	/*
-	 * Creating D3D11 lane textures can take a while. Keep lifecycle ownership
-	 * to serialize start/stop, but do not hold gpu_encoder_mutex while issuing
-	 * driver allocations. Render publication and the dispatcher continue.
+	 * Keep lifecycle ownership to serialize start/stop, but do not hold the
+	 * scheduler mutex while creating a worker or leasing lane surfaces. On
+	 * Windows the lane surfaces are already allocated with the video mix.
 	 */
 	struct obs_gpu_encoder_lane *lane = success ? create_gpu_encoder_lane(video, encoder) : NULL;
 	if (lane) {
