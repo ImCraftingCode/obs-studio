@@ -4141,6 +4141,39 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 	return success;
 }
 
+static bool nvenc_drain_texture_encode(void *data)
+{
+	struct nvenc_data *enc = data;
+	if (!enc)
+		return false;
+
+	/* Iterative mode copies each source into private retained storage and does
+	 * not hold libobs lane surfaces after the callback returns. */
+	if (enc->iterative_enabled)
+		return true;
+
+	if (!nvenc_send_eos(enc)) {
+#ifdef _WIN32
+		d3d11_retire_external_inputs(enc);
+#endif
+		return false;
+	}
+
+	pthread_mutex_lock(&enc->output_mutex);
+	while ((enc->buffers_queued || enc->submit_queue.num || enc->submit_processing ||
+		enc->output_processing) && !enc->output_failed)
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	const bool drained = !enc->output_failed && !enc->buffers_queued && !enc->submit_queue.num &&
+			     !enc->submit_processing && !enc->output_processing;
+	pthread_mutex_unlock(&enc->output_mutex);
+
+#ifdef _WIN32
+	if (!drained)
+		d3d11_retire_external_inputs(enc);
+#endif
+	return drained;
+}
+
 static void nvenc_release_current_packet(struct nvenc_data *enc)
 {
 	if (!enc->current_packet_valid)
@@ -6004,6 +6037,7 @@ struct obs_encoder_info h264_nvenc_info = {
 	.encode_texture3 = d3d11_encode,
 	.texture_handle_only = true,
 	.async_texture_release = true,
+	.drain_texture_encode = nvenc_drain_texture_encode,
 #else
 	.encode_texture3 = cuda_opengl_encode,
 #endif
@@ -6030,6 +6064,7 @@ struct obs_encoder_info hevc_nvenc_info = {
 	.encode_texture3 = d3d11_encode,
 	.texture_handle_only = true,
 	.async_texture_release = true,
+	.drain_texture_encode = nvenc_drain_texture_encode,
 #else
 	.encode_texture3 = cuda_opengl_encode,
 #endif
@@ -6056,6 +6091,7 @@ struct obs_encoder_info av1_nvenc_info = {
 	.encode_texture3 = d3d11_encode,
 	.texture_handle_only = true,
 	.async_texture_release = true,
+	.drain_texture_encode = nvenc_drain_texture_encode,
 #else
 	.encode_texture3 = cuda_opengl_encode,
 #endif

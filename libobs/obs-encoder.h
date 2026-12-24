@@ -496,6 +496,14 @@ struct obs_encoder_info {
 	 */
 	bool async_texture_release;
 
+	/**
+	 * Called after a GPU lane stops accepting input and drains its queued
+	 * callbacks, but before libobs joins the lane worker. Encoders retaining
+	 * input textures can submit EOS and wait for completion here so the lane
+	 * leases are returned before the worker is joined.
+	 */
+	bool (*drain_texture_encode)(void *data);
+
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);

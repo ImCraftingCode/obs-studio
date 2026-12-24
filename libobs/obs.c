@@ -3772,10 +3772,34 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&lane->mutex);
 
 	gpu_encoder_lane_request_stop(lane);
+
+	/*
+	 * Let every callback already admitted to this lane reach its submission
+	 * boundary before asking the backend to drain. The lane worker remains
+	 * alive while completion-backed texture leases exist; drain_texture_encode
+	 * (for example, NVENC EOS) releases those leases so the worker can exit.
+	 */
+	pthread_mutex_lock(&lane->mutex);
+	while ((lane->queue.size || lane->worker_processing) && !lane->worker_exited)
+		pthread_cond_wait(&lane->cond, &lane->mutex);
+	pthread_mutex_unlock(&lane->mutex);
+
+	bool drain_success = true;
+	if (encoder->info.drain_texture_encode && encoder->context.data)
+		drain_success = encoder->info.drain_texture_encode(encoder->context.data);
+	if (!drain_success) {
+		obs_encoder_set_last_error(encoder, "The encoder could not drain completion-backed GPU input textures.");
+		pthread_mutex_lock(&lane->mutex);
+		lane->overflowed = true;
+		lane->stop_pending = true;
+		lane->failure_reason = "The encoder failed to drain GPU input textures during shutdown.";
+		pthread_cond_broadcast(&lane->cond);
+		pthread_mutex_unlock(&lane->mutex);
+	}
 	const bool worker_joined = gpu_encoder_lane_join(lane);
-	bool cleanup_success = worker_joined;
-	if (cleanup_success && encoder->info.stop_texture_encode && encoder->context.data)
-		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data);
+	bool cleanup_success = worker_joined && drain_success;
+	if (worker_joined && encoder->info.stop_texture_encode && encoder->context.data)
+		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data) && cleanup_success;
 
 	bool final_lane = false;
 	bool teardown_dispatcher = false;
