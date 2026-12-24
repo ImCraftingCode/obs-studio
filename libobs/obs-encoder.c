@@ -1563,6 +1563,11 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 				mix->gpu_encoder_next_sequence >= mix->gpu_encoder_completed_sequence
 					? mix->gpu_encoder_next_sequence - mix->gpu_encoder_completed_sequence
 					: 0;
+			stats->shared_gpu_fanout_avg_us = mix->gpu_encoder_fanout_samples
+				? mix->gpu_encoder_fanout_time_ns_total / mix->gpu_encoder_fanout_samples / 1000
+				: 0;
+			stats->shared_gpu_fanout_max_us = mix->gpu_encoder_fanout_time_ns_max / 1000;
+			stats->shared_gpu_fanout_failures = mix->gpu_encoder_fanout_failures;
 
 			struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
 			stats->lane_snapshot_valid = true;
@@ -1592,6 +1597,13 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 					stats->lane_dispatch_references = (uint32_t)lane->dispatch_references;
 					stats->lane_dispatched_sequence = lane->dispatched_sequence;
 					stats->lane_completed_sequence = lane->completed_sequence;
+					stats->lane_callback_avg_us = lane->callback_time_samples
+						? lane->callback_time_ns_total / lane->callback_time_samples / 1000
+						: 0;
+					stats->lane_callback_max_us = lane->callback_time_ns_max / 1000;
+					stats->lane_dispatch_failures = lane->dispatch_failures;
+					stats->lane_queue_saturations = lane->queue_saturations;
+					stats->lane_callback_failures = lane->callback_failures;
 
 					if (stats->bottleneck == OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE) {
 						if (lane->overflowed || lane->failed ||
