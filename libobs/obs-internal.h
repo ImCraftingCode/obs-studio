@@ -360,6 +360,7 @@ struct obs_gpu_encoder_lane {
 	bool failed;
 	bool failure_reported;
 	bool cleanup_failed;
+	bool worker_processing;
 	const char *failure_reason;
 	uint64_t stop_sequence;
 	uint64_t dispatched_sequence;
