@@ -236,7 +236,7 @@ static inline bool nvenc_iterative_encode_eos_succeeded(int status, int success_
 
 /* The SDK permits multiple EOS notifications in one session. Bound retries so
  * a driver that never releases delayed output cannot spin OBS's stop path. */
-static inline bool nvenc_iterative_eos_should_retry(int status, int need_more_input_status,
+static inline bool nvenc_eos_should_retry(int status, int need_more_input_status,
 						    uint32_t attempts, uint32_t max_attempts)
 {
 	return status == need_more_input_status && attempts < max_attempts;
