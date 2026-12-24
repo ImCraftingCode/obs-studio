@@ -1029,15 +1029,43 @@ static void flush_encoder(struct obs_encoder *encoder);
 
 struct encoder_stop_task {
 	obs_encoder_t *encoder;
-	encoded_callback_t callback;
-	void *param;
 };
 
 static void encoder_stop_task(void *data)
 {
 	struct encoder_stop_task *task = data;
-	obs_encoder_stop(task->encoder, task->callback, task->param);
-	obs_encoder_release(task->encoder);
+	obs_encoder_t *encoder = task->encoder;
+	struct obs_encoder_group *group = NULL;
+
+	pthread_mutex_lock(&encoder->init_mutex);
+	pthread_mutex_lock(&encoder->callbacks_mutex);
+	const bool no_callbacks = encoder->callbacks.num == 0;
+	pthread_mutex_unlock(&encoder->callbacks_mutex);
+
+	/*
+	 * The lane callback was removed synchronously before this task was
+	 * queued. Only the last callback owns encoder disconnection and backend
+	 * destruction; a new output may have registered a callback in the
+	 * meantime, in which case this deferred stop becomes a no-op.
+	 */
+	if (no_callbacks && encoder_active(encoder)) {
+		remove_connection(encoder, false);
+		flush_encoder(encoder);
+		encoder->encoder_packet_times.num = 0;
+		obs_encoder_shutdown_internal(encoder);
+		group = encoder->encoder_group;
+	}
+	pthread_mutex_unlock(&encoder->init_mutex);
+
+	if (group) {
+		pthread_mutex_lock(&group->mutex);
+		if (group->destroy_on_stop && group->num_encoders_started == 0)
+			obs_encoder_group_actually_destroy(group);
+		else
+			pthread_mutex_unlock(&group->mutex);
+	}
+
+	obs_encoder_release(encoder);
 	bfree(task);
 }
 
@@ -1068,12 +1096,13 @@ static bool encoder_stop_called_from_gpu_lane(obs_encoder_t *encoder)
 	return same_thread;
 }
 
-static void defer_encoder_stop_from_gpu_lane(obs_encoder_t *encoder, encoded_callback_t callback, void *param)
+static void defer_encoder_stop_from_gpu_lane(obs_encoder_t *encoder)
 {
 	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
 	if (!ref) {
 		blog(LOG_ERROR, "Unable to retain encoder '%s' for deferred lane-thread stop.",
 		     encoder->context.name);
+		obs_encoder_signal_failure(encoder);
 		return;
 	}
 
@@ -1082,12 +1111,11 @@ static void defer_encoder_stop_from_gpu_lane(obs_encoder_t *encoder, encoded_cal
 		obs_encoder_release(ref);
 		blog(LOG_ERROR, "Unable to allocate deferred stop state for encoder '%s'.",
 		     encoder->context.name);
+		obs_encoder_signal_failure(encoder);
 		return;
 	}
 
 	task->encoder = ref;
-	task->callback = callback;
-	task->param = param;
 	obs_queue_task(OBS_TASK_DESTROY, encoder_stop_task, task, false);
 }
 
@@ -1107,7 +1135,21 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 	 * return before the stop path drains and destroys the encoder context.
 	 */
 	if (encoder_stop_called_from_gpu_lane(encoder)) {
-		defer_encoder_stop_from_gpu_lane(encoder, new_packet, param);
+		bool last = false;
+		bool found = false;
+		pthread_mutex_lock(&encoder->callbacks_mutex);
+		idx = get_callback_idx(encoder, new_packet, param);
+		if (idx != DARRAY_INVALID) {
+			found = true;
+			last = encoder->callbacks.num == 1;
+			da_erase(encoder->callbacks, idx);
+		}
+		pthread_mutex_unlock(&encoder->callbacks_mutex);
+
+		if (last)
+			defer_encoder_stop_from_gpu_lane(encoder);
+		else if (found)
+			encoder->encoder_packet_times.num = 0;
 		return;
 	}
 
