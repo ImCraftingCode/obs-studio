@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <math.h>
 #include <stddef.h>
+#include <time.h>
+#include <errno.h>
 
 /* ========================================================================= */
 
@@ -2875,6 +2877,152 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
 	enc->pending_textures.array[pending_texture_index].busy = false;
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
+}
+
+/*
+ * A D3D11 callback runs on its encoder's isolated GPU lane worker, not on the
+ * OBS render or UI thread. When both retained-input pools are full, wait here
+ * for the submission/completion workers to return a slot instead of turning
+ * temporary NVENC backpressure into an immediate recording failure.
+ *
+ * The source lane texture remains owned by the caller while this waits. The
+ * finite timeout keeps a stalled NVENC worker from holding the lane forever;
+ * output-worker failure and shutdown broadcast output_cond and terminate the
+ * wait immediately.
+ */
+#define NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS 5000U
+
+bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
+				     size_t *pending_texture_index)
+{
+	if (!enc || !input_surface_index || !pending_texture_index || enc->non_texture ||
+	    enc->iterative_enabled || !enc->output_sync_initialized)
+		return false;
+
+	*input_surface_index = SIZE_MAX;
+	*pending_texture_index = SIZE_MAX;
+
+	struct timespec deadline = {0};
+	if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+		error("Unable to establish a deadline for NVENC input-retention backpressure.");
+		obs_encoder_set_last_error(enc->encoder,
+					   "NVENC could not establish a bounded input-retention wait. Recording was stopped.");
+		obs_encoder_signal_failure(enc->encoder);
+		return false;
+	}
+	deadline.tv_sec += NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS / 1000U;
+	deadline.tv_nsec += (long)(NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS % 1000U) * 1000000L;
+	if (deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000L;
+	}
+
+	const uint64_t wait_start_ns = os_gettime_ns();
+	bool wait_started = false;
+	bool timed_out = false;
+	int wait_error = 0;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->pipeline_stats.input_callbacks++;
+
+	for (;;) {
+		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+			if (wait_started) {
+				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
+				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
+				if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
+					enc->pipeline_stats.retention_wait_ns_max = wait_ns;
+				enc->pipeline_stats.retention_wait_samples++;
+			}
+			pthread_mutex_unlock(&enc->output_mutex);
+			return false;
+		}
+
+		if (nvenc_find_free_input_slot_locked(enc, input_surface_index)) {
+			if (wait_started) {
+				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
+				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
+				if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
+					enc->pipeline_stats.retention_wait_ns_max = wait_ns;
+				enc->pipeline_stats.retention_wait_samples++;
+			}
+			pthread_mutex_unlock(&enc->output_mutex);
+			return true;
+		}
+
+		for (size_t i = 0; i < enc->pending_textures.num; i++) {
+			if (enc->pending_textures.array[i].busy)
+				continue;
+			enc->pending_textures.array[i].busy = true;
+			*pending_texture_index = i;
+			if (wait_started) {
+				const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
+				enc->pipeline_stats.retention_wait_ns_total += wait_ns;
+				if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
+					enc->pipeline_stats.retention_wait_ns_max = wait_ns;
+				enc->pipeline_stats.retention_wait_samples++;
+			}
+			pthread_mutex_unlock(&enc->output_mutex);
+			return true;
+		}
+
+		if (!wait_started) {
+			wait_started = true;
+			enc->pipeline_stats.input_slots_unavailable++;
+			enc->pipeline_stats.deferred_frame_queue_exhausted++;
+		}
+
+		if (timed_out)
+			break;
+
+		wait_error = pthread_cond_timedwait(&enc->output_cond, &enc->output_mutex, &deadline);
+		if (wait_error == ETIMEDOUT)
+			timed_out = true;
+		else if (wait_error != 0)
+			timed_out = true;
+	}
+
+	const uint64_t wait_ns = os_gettime_ns() - wait_start_ns;
+	enc->pipeline_stats.retention_wait_ns_total += wait_ns;
+	if (wait_ns > enc->pipeline_stats.retention_wait_ns_max)
+		enc->pipeline_stats.retention_wait_ns_max = wait_ns;
+	enc->pipeline_stats.retention_wait_samples++;
+	enc->pipeline_stats.retention_wait_timeouts++;
+
+	size_t busy_input_slots = 0;
+	for (size_t i = 0; i < enc->input_surface_count && i < enc->textures.num; i++)
+		busy_input_slots += enc->textures.array[i].busy ? 1U : 0U;
+	size_t busy_deferred_slots = 0;
+	for (size_t i = 0; i < enc->pending_textures.num; i++)
+		busy_deferred_slots += enc->pending_textures.array[i].busy ? 1U : 0U;
+
+	const size_t queued_requests = enc->submit_queue.num;
+	const int buffers_queued = enc->buffers_queued;
+	const uint32_t output_pending = enc->output_pending;
+	const bool output_processing = enc->output_processing;
+	const bool submit_processing = enc->submit_processing;
+	const bool output_failed = enc->output_failed;
+	const uint64_t completion_timeouts = enc->pipeline_stats.completion_timeouts;
+	const uint64_t completion_errors = enc->pipeline_stats.completion_errors;
+	const uint64_t submission_errors = enc->pipeline_stats.submission_errors;
+	pthread_mutex_unlock(&enc->output_mutex);
+
+	error("NVENC input retention remained full for %u ms: input_slots=%zu/%u deferred_slots=%zu/%zu "
+	      "queued_requests=%zu buffers_queued=%d output_pending=%u output_processing=%s "
+	      "submit_processing=%s output_failed=%s completion_timeouts=%llu completion_errors=%llu "
+	      "submission_errors=%llu wait_error=%d.",
+	      NVENC_TEXTURE_RETENTION_WAIT_TIMEOUT_MS, busy_input_slots, enc->input_surface_count,
+	      busy_deferred_slots, enc->pending_textures.num, queued_requests, buffers_queued, output_pending,
+	      output_processing ? "true" : "false", submit_processing ? "true" : "false",
+	      output_failed ? "true" : "false", (unsigned long long)completion_timeouts,
+	      (unsigned long long)completion_errors, (unsigned long long)submission_errors,
+	      wait_error);
+
+	obs_encoder_set_last_error(
+		enc->encoder,
+		"NVENC input and deferred-frame capacity did not recover within 5 seconds. Recording was stopped; see the NVENC retention diagnostic in the log.");
+	obs_encoder_signal_failure(enc->encoder);
+	return false;
 }
 #endif
 
