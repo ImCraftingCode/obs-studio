@@ -3258,7 +3258,7 @@ obs_data_t *obs_get_private_data(void)
 }
 
 extern bool init_gpu_encoding(struct obs_core_video_mix *video);
-extern void stop_gpu_encoding_thread(struct obs_core_video_mix *video);
+extern bool stop_gpu_encoding_thread(struct obs_core_video_mix *video);
 extern void free_gpu_encoding(struct obs_core_video_mix *video);
 extern struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *video,
 						      obs_encoder_t *encoder);
@@ -3309,12 +3309,18 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 		/* A failed first-lane allocation must not leave an idle dispatcher or
 		 * its source surfaces resident. Stop it outside gpu_encoder_mutex. */
 		if (!success && initialized_here) {
-			stop_gpu_encoding_thread(video);
-			obs_enter_graphics();
-			pthread_mutex_lock(&video->gpu_encoder_mutex);
-			free_gpu_encoding(video);
-			pthread_mutex_unlock(&video->gpu_encoder_mutex);
-			obs_leave_graphics();
+			if (stop_gpu_encoding_thread(video)) {
+				obs_enter_graphics();
+				pthread_mutex_lock(&video->gpu_encoder_mutex);
+				free_gpu_encoding(video);
+				pthread_mutex_unlock(&video->gpu_encoder_mutex);
+				obs_leave_graphics();
+			} else {
+				/* Keep the mix alive: the dispatcher may still reference its source
+				 * textures, queues and synchronization primitives. */
+				video->gpu_encoder_cleanup_failed = true;
+				video->gpu_encoder_teardown = true;
+			}
 		}
 	}
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
@@ -3543,7 +3549,17 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	if (teardown_dispatcher) {
 		/* All lanes are removed and the final source sequence is dispatched.
 		 * Joining this dispatcher cannot wait on an encoder callback. */
-		stop_gpu_encoding_thread(video);
+		const bool dispatcher_joined = stop_gpu_encoding_thread(video);
+		if (!dispatcher_joined) {
+			pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+			video->gpu_encoder_cleanup_failed = true;
+			video->gpu_encoder_teardown = true;
+			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+			obs_encoder_set_last_error(
+				encoder, "The GPU fan-out dispatcher did not stop cleanly; its resources have been retained.");
+			return;
+		}
+
 		if (!video->gpu_encoder_cleanup_failed) {
 			obs_enter_graphics();
 			pthread_mutex_lock(&video->gpu_encoder_mutex);
