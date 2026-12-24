@@ -3302,6 +3302,19 @@ extern void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane);
 extern bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane);
 extern void destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane);
 
+static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane *lane)
+{
+	if (!lane)
+		return false;
+	if (!lane->preallocated_pool)
+		return true;
+
+	pthread_mutex_lock(&lane->mutex);
+	const bool has_retired_textures = lane->retired.size || lane->queue.size;
+	pthread_mutex_unlock(&lane->mutex);
+	return has_retired_textures;
+}
+
 bool start_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
@@ -3341,15 +3354,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	}
 #endif
 
-	/*
-	 * Handle-only D3D11 callbacks use native shared textures allocated on the
-	 * dispatcher device. Other plugins still receive GS texture wrappers and
-	 * therefore require the OBS graphics context during lane creation.
-	 */
-	if (success && !encoder->info.texture_handle_only && !graphics_entered) {
-		obs_enter_graphics();
-		graphics_entered = true;
-	}
+	/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
 
 #ifndef _WIN32
 	if (success && !video->gpu_encode_thread_initialized) {
@@ -3428,7 +3433,8 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			return;
 		}
 
-		if (!encoder->info.texture_handle_only)
+		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
+		if (graphics_cleanup)
 			obs_enter_graphics();
 		if (lane) {
 			pthread_mutex_lock(&video->gpu_encoder_mutex);
@@ -3456,7 +3462,7 @@ void obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 			free_gpu_encoding(video);
 			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		}
-		if (!encoder->info.texture_handle_only)
+		if (graphics_cleanup)
 			obs_leave_graphics();
 	}
 
@@ -3631,10 +3637,11 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	 * is the established order for non-native plugin lanes.
 	 */
 	if (cleanup_success) {
-		if (!encoder->info.texture_handle_only)
+		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
+		if (graphics_cleanup)
 			obs_enter_graphics();
 		destroy_gpu_encoder_lane(video, lane);
-		if (!encoder->info.texture_handle_only)
+		if (graphics_cleanup)
 			obs_leave_graphics();
 	}
 	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
