@@ -270,11 +270,15 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	storageRawVideoCache = new QLabel(storageGroup);
 	storageRawVideoCache->setWordWrap(true);
 	addStorageLabel("Basic.Stats.Storage.RawVideoCache", storageRawVideoCache);
-	storageRawVideoCacheProgress = new QProgressBar(storageGroup);
+	auto *rawVideoCacheProgressRow = new QWidget(storageGroup);
+	auto *rawVideoCacheProgressLayout = new QHBoxLayout(rawVideoCacheProgressRow);
+	rawVideoCacheProgressLayout->setContentsMargins(0, 0, 0, 0);
+	storageRawVideoCacheProgress = new QProgressBar(rawVideoCacheProgressRow);
 	storageRawVideoCacheProgress->setRange(0, 100);
 	storageRawVideoCacheProgress->setTextVisible(true);
 	storageRawVideoCacheProgress->setFormat(QTStr("Basic.Stats.Storage.RawVideoCacheFill"));
-	storageGroup->layout()->addWidget(storageRawVideoCacheProgress);
+	rawVideoCacheProgressLayout->addWidget(storageRawVideoCacheProgress);
+	addStorageLabel("Basic.Stats.Storage.RawVideoCacheFillLabel", rawVideoCacheProgressRow);
 
 	videoEncoderGroup = new QGroupBox(QTStr("Basic.Stats.NVENC.Title"), this);
 	videoEncoderLayout = new QVBoxLayout(videoEncoderGroup);
@@ -990,12 +994,10 @@ void OBSBasicStats::UpdateRawVideoCache()
 			.arg((qulonglong)stats.in_use).arg((qulonglong)stats.capacity)
 			.arg((qulonglong)stats.available)
 			.arg((qulonglong)stats.overflowed_frames)
-			.arg(sequence, pressure));
+			.arg(sequence).arg(pressure));
 	storageRawVideoCacheProgress->setValue(
 		stats.capacity ? (int)((uint64_t)stats.in_use * 100 / stats.capacity) : 0);
-	storageRawVideoCacheProgress->setFormat(
-		QTStr("Basic.Stats.Storage.RawVideoCacheFill").arg(
-			StorageUsagePercent(stats.in_use, stats.capacity)));
+	storageRawVideoCacheProgress->setFormat(QTStr("Basic.Stats.Storage.RawVideoCacheFill"));
 }
 
 void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
