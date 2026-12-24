@@ -58,6 +58,12 @@ target_link_libraries(
 )
 add_test(test_mp4_empty_finalisation ${CMAKE_CURRENT_BINARY_DIR}/test_mp4_empty_finalisation)
 
+# Encoder timestamp rational conversion tests
+add_executable(test_packet_timebase test_packet_timebase.c)
+target_include_directories(test_packet_timebase PRIVATE ${CMAKE_SOURCE_DIR}/libobs)
+target_link_libraries(test_packet_timebase PRIVATE ${CMOCKA_LIBRARIES})
+add_test(test_packet_timebase ${CMAKE_CURRENT_BINARY_DIR}/test_packet_timebase)
+
 # Multi-track decode-timestamp interleaving readiness tests
 add_executable(test_output_interleaver test_output_interleaver.c)
 target_include_directories(test_output_interleaver PRIVATE ${CMAKE_SOURCE_DIR}/libobs)

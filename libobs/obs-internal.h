@@ -38,6 +38,7 @@
 #include "media-io/audio-io.h"
 
 #include "obs.h"
+#include "obs-packet-timebase.h"
 
 #include <obsversion.h>
 #include <caption/caption.h>
@@ -53,9 +54,9 @@
 #define GPU_ENCODE_TEXTURE_BUDGET_BYTES (256ULL * 1024ULL * 1024ULL)
 #define NUM_ENCODE_TEXTURE_FRAMES_TO_WAIT 1
 
-static inline int64_t packet_dts_usec(struct encoder_packet *packet)
+static inline int64_t packet_dts_usec(const struct encoder_packet *packet)
 {
-	return packet->dts * MICROSECOND_DEN / packet->timebase_den;
+	return packet ? obs_packet_timestamp_to_usec(packet->dts, packet->timebase_num, packet->timebase_den) : 0;
 }
 
 struct tick_callback {

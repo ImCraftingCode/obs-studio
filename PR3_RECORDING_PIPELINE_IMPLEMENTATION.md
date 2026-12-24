@@ -57,7 +57,7 @@ The existing asynchronous output architecture remains around the muxer:
 - the existing asynchronous buffered-file serializer owns sequential file writing;
 - the configured storage profile continues to select the writer's buffering behavior.
 
-The packet queue is bounded at 8,192 slots and 32 MiB. The total retained packet-reference budget remains 256 MiB. These limits apply to queued/worker-owned packet references; FFmpeg's current fragment sample cluster is separately bounded by MOV muxer options.
+The packet queue is bounded at 8,192 slots and 32 MiB. The total retained packet-reference budget remains 256 MiB. These limits apply to queued/worker-owned packet references; FFmpeg's current fragment sample cluster is separately bounded by MOV muxer options. Packet PTS/DTS values remain in source-frame ticks when a frame-rate divisor is active; the packet time-base numerator stays `fps_den`, and the timestamp step advances by the divisor. Microsecond conversion uses both rational components, including fractional frame rates such as 30000/1001.
 
 The custom MP4 box writer has been replaced by an in-process FFmpeg `libavformat` MOV muxer. It does not use an FFmpeg subprocess or FIFO. A custom AVIO context maps FFmpeg writes and seeks onto the existing serializer.
 
@@ -92,6 +92,7 @@ Committed deterministic logic checks include:
 - per-track decode-timestamp ordering, inactive-track handling and bounded interleaver-retention tests in `test_output_interleaver`;
 - recording packet-admission budget tests in `test_mp4_record_budget`;
 - buffered-file writer partial-block flush/readback and failed-serializer propagation coverage in `test_serializer`;
+- signed rational encoder timestamp conversion, fractional-FPS and frame-rate-divisor coverage in `test_packet_timebase`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
 The GPU budget selection helper, output-interleaver helper, and NVENC busy-timeout policy were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka or NVENC plugin targets.

@@ -2086,7 +2086,8 @@ static void flush_encoder(struct obs_encoder *encoder)
 		struct encoder_packet packet = {0};
 		bool received = false;
 
-		packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
+		/* PTS remains in source-frame ticks; the divisor changes the step, not the time base. */
+		packet.timebase_num = encoder->timebase_num;
 		packet.timebase_den = encoder->timebase_den;
 		packet.encoder = encoder;
 
@@ -2171,7 +2172,8 @@ bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const u
 		encoder->info.update(encoder->context.data, encoder->context.settings);
 	}
 
-	pkt.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
+	/* cur_pts advances by the divisor in source-frame ticks. */
+	pkt.timebase_num = encoder->timebase_num;
 	pkt.timebase_den = encoder->timebase_den;
 	pkt.encoder = encoder;
 

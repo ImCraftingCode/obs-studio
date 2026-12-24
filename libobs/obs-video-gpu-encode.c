@@ -517,7 +517,8 @@ static void *gpu_encoder_lane_thread(void *data)
 				pthread_mutex_unlock(&lane->mutex);
 			}
 
-			packet.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
+			/* The PTS step includes the divisor; the rational time base remains the source-frame clock. */
+			packet.timebase_num = encoder->timebase_num;
 			packet.timebase_den = encoder->timebase_den;
 			packet.encoder = encoder;
 
