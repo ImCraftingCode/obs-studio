@@ -657,7 +657,7 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 	}
 	video->gpu_encoder_lifecycle_mutex_initialized = true;
 
-	if (pthread_cond_init(&video->gpu_encoder_cond, NULL) < 0) {
+	if (pthread_cond_init(&video->gpu_encoder_cond, NULL) != 0) {
 		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
 		video->gpu_encoder_lifecycle_mutex_initialized = false;
 		pthread_mutex_destroy(&video->gpu_encoder_mutex);
