@@ -141,6 +141,30 @@ static void buffered_file_serializer_flush_test(void **state)
 	os_unlink(path);
 }
 
+static void buffered_file_serializer_flush_error_test(void **state)
+{
+	UNUSED_PARAMETER(state);
+
+	const char *path = "test_buffered_file_serializer_flush_error.tmp";
+	const uint8_t payload[] = {0x4d, 0x50, 0x34, 0x00, 0x65, 0x72, 0x72};
+	struct serializer s = {0};
+	struct buffered_file_serializer_stats stats = {0};
+
+	os_unlink(path);
+	assert_true(buffered_file_serializer_init_profile(&s, path, 1024 * 1024, 1024 * 1024,
+						  BUFFERED_FILE_STORAGE_HDD));
+	assert_int_equal(s_write(&s, payload, sizeof(payload)), sizeof(payload));
+
+	/* An invalid seek is a deterministic serializer error, independent of disk state. */
+	assert_int_equal(serializer_seek(&s, -1, SERIALIZE_SEEK_START), -1);
+	assert_false(buffered_file_serializer_flush(&s));
+	assert_true(buffered_file_serializer_get_stats(&s, &stats));
+	assert_true(stats.output_error);
+	assert_false(buffered_file_serializer_finish(&s));
+	assert_null(s.data);
+	os_unlink(path);
+}
+
 int main()
 {
 	const struct CMUnitTest tests[] = {
@@ -148,6 +172,7 @@ int main()
 		cmocka_unit_test(serializer_seek_test),
 		cmocka_unit_test(buffered_file_serializer_stats_test),
 		cmocka_unit_test(buffered_file_serializer_flush_test),
+		cmocka_unit_test(buffered_file_serializer_flush_error_test),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

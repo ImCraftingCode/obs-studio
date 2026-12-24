@@ -1521,8 +1521,6 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		mp4_mux_destroy(out->muxer);
 		out->muxer = NULL;
 
-		pthread_mutex_lock(&out->record_queue_mutex);
-				pthread_mutex_unlock(&out->record_queue_mutex);
 	}
 
 	/* deactivate is emitted after all encoder packet callbacks have drained. */

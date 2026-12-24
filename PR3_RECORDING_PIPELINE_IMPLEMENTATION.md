@@ -89,7 +89,7 @@ Committed deterministic logic checks include:
 - GPU memory-budget selection and rotating lane-credit fairness tests in `test_gpu_encode_budget`;
 - per-track decode-timestamp ordering, inactive-track handling and bounded interleaver-retention tests in `test_output_interleaver`;
 - recording packet-admission budget tests in `test_mp4_record_budget`;
-- buffered-file writer partial-block flush/readback coverage in `test_serializer`;
+- buffered-file writer partial-block flush/readback and failed-serializer propagation coverage in `test_serializer`;
 - a zero-packet hybrid-fragmented MP4 trailer regression test in `test_mp4_empty_finalisation`.
 
 The GPU budget selection helper and output-interleaver helper logic were separately compiled as standalone C checks with the available compiler using `-std=c11 -Wall -Wextra -Werror -pedantic`; their boundary assertions passed. These checks used standalone harnesses with the corresponding helper logic. They did not build or run the repository's CMocka targets.
