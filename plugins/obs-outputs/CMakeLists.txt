@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
+find_package(FFmpeg 6.1 REQUIRED avcodec avformat avutil)
 find_package(MbedTLS 3...<4 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(jansson REQUIRED)
@@ -75,6 +76,9 @@ target_link_libraries(
   obs-outputs
   PRIVATE
     OBS::libobs
+    FFmpeg::avcodec
+    FFmpeg::avformat
+    FFmpeg::avutil
     OBS::happy-eyeballs
     OBS::opts-parser
     OBS::bpm
