@@ -300,6 +300,26 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	bool semaphore_initialized = false;
 	bool inactive_event_initialized = false;
 
+	/*
+	 * Size shared surfaces from the output dimensions and format. The budget
+	 * measures nominal image payload; graphics drivers may add pitch and
+	 * allocation metadata. A hard count cap limits per-frame bookkeeping.
+	 */
+	const uint64_t pixels = (uint64_t)info->width * (uint64_t)info->height;
+	const uint64_t bytes_per_pixel_x2 = info->format == VIDEO_FORMAT_P010 ? 6ULL : 3ULL;
+	if (!pixels || pixels > UINT64_MAX / bytes_per_pixel_x2)
+		return false;
+	const uint64_t frame_bytes = (pixels * bytes_per_pixel_x2 + 1ULL) / 2ULL;
+	if (!frame_bytes)
+		return false;
+
+	size_t encode_texture_count =
+		(size_t)(GPU_ENCODE_TEXTURE_BUDGET_BYTES / frame_bytes);
+	if (!encode_texture_count)
+		encode_texture_count = 1;
+	if (encode_texture_count > MAX_ENCODE_TEXTURES)
+		encode_texture_count = MAX_ENCODE_TEXTURES;
+
 	video->gpu_encode_stop = false;
 	video->gpu_encoder_next_sequence = 0;
 	video->gpu_encoder_completed_sequence = 0;
@@ -309,8 +329,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	os_atomic_set_bool(&video->gpu_encoder_drain_requested, false);
 	video->gpu_encoder_failure_reported = false;
 
-	deque_reserve(&video->gpu_encoder_avail_queue, NUM_ENCODE_TEXTURES);
-	for (size_t i = 0; i < NUM_ENCODE_TEXTURES; i++) {
+	deque_reserve(&video->gpu_encoder_avail_queue, encode_texture_count);
+	for (size_t i = 0; i < encode_texture_count; i++) {
 		gs_texture_t *tex = NULL;
 		gs_texture_t *tex_uv = NULL;
 
