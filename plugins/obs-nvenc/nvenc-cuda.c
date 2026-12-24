@@ -770,22 +770,28 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 	/* This callback runs on the video-IO producer. It may copy the transient
 	 * source frame into a bounded pinned slot, but it must not perform CUDA
 	 * transfers, map NVENC resources, or wait for GPU progress. */
-	if (!nvenc_acquire_input_slot(enc, &input_surface_index)) {
-		nvenc_poll_packet(enc, packet, received_packet);
-		return true;
-	}
+	const bool input_surface_available = nvenc_acquire_input_slot(enc, &input_surface_index);
 	if (!nvenc_acquire_staging_slot(enc, &staging_surface_index)) {
-		nvenc_release_input_slot(enc, input_surface_index);
-		nvenc_poll_packet(enc, packet, received_packet);
-		return true;
+		if (input_surface_available)
+			nvenc_release_input_slot(enc, input_surface_index);
+		obs_encoder_set_last_error(
+			enc->encoder,
+			"NVENC CPU-input staging capacity was exhausted before the current frame could be retained. Recording was stopped rather than silently dropping it.");
+		return false;
 	}
 
 	if (!cuda_stage_frame(enc, frame, staging_surface_index)) {
 		nvenc_release_staging_slot(enc, staging_surface_index);
-		nvenc_release_input_slot(enc, input_surface_index);
+		if (input_surface_available)
+			nvenc_release_input_slot(enc, input_surface_index);
+		obs_encoder_set_last_error(enc->encoder, "Failed to copy the current frame into retained NVENC staging memory.");
 		return false;
 	}
 
-	return nvenc_queue_input_staged(enc, input_surface_index, staging_surface_index, frame->pts, packet,
-					received_packet);
+	if (input_surface_available)
+		return nvenc_queue_input_staged(enc, input_surface_index, staging_surface_index, frame->pts,
+						packet, received_packet);
+
+	return nvenc_queue_input_staged_deferred(enc, staging_surface_index, frame->pts, packet,
+					 received_packet);
 }

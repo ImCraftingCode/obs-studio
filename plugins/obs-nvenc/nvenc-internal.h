@@ -420,6 +420,8 @@ bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64
 		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet);
+bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
+				       struct encoder_packet *packet, bool *received_packet);
 void nvenc_poll_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);

@@ -2679,8 +2679,7 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 	return found;
 }
 
-#ifdef _WIN32
-/* Only the D3D11 submission worker waits here; producer and render threads enqueue retained work. */
+/* Only the submission worker waits here; producer and render threads enqueue retained work. */
 static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
 {
 	if (!enc || !input_surface_index)
@@ -2700,6 +2699,7 @@ static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 	}
 }
+
 #endif
 
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index)
@@ -2781,6 +2781,8 @@ bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_
 		break;
 	}
 
+	if (!found)
+		enc->pipeline_stats.deferred_frame_queue_exhausted++;
 	pthread_mutex_unlock(&enc->output_mutex);
 	return found;
 }
@@ -2803,7 +2805,9 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 {
 	const bool has_input_surface = input_surface_index != SIZE_MAX;
 	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
-	if (!enc || !packet || !received_packet || has_input_surface == has_pending_texture ||
+	const bool has_staging_surface = staging_surface_index != SIZE_MAX;
+	if (!enc || !packet || !received_packet || (has_input_surface && has_pending_texture) ||
+	    (!has_input_surface && !has_pending_texture && !has_staging_surface) ||
 	    (has_input_surface && input_surface_index >= enc->input_surface_count) ||
 	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num)
 #ifdef _WIN32
@@ -2839,7 +2843,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	request.queued_ns = os_gettime_ns();
 	da_push_back(enc->submit_queue, &request);
 	enc->pipeline_stats.requests_queued++;
-	if (has_pending_texture)
+	if (!has_input_surface)
 		enc->pipeline_stats.deferred_frames_queued++;
 	if (enc->submit_queue.num > enc->pipeline_stats.submit_queue_depth_peak)
 		enc->pipeline_stats.submit_queue_depth_peak = enc->submit_queue.num;
@@ -2868,6 +2872,13 @@ bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index
 {
 	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, pts,
 				  0, packet, received_packet);
+}
+
+bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
+				       struct encoder_packet *packet, bool *received_packet)
+{
+	return nvenc_queue_input_internal(enc, SIZE_MAX, staging_surface_index, SIZE_MAX, pts, 0, packet,
+				  received_packet);
 }
 
 #ifdef _WIN32
@@ -3166,6 +3177,31 @@ static void *nvenc_submission_thread(void *data)
 			}
 		}
 #endif
+		bool staging_ready = false;
+		if (success && request.staging_surface_index != SIZE_MAX &&
+		    request.input_surface_index == SIZE_MAX) {
+			size_t input_surface_index = SIZE_MAX;
+			success = nvenc_wait_acquire_input_slot(enc, &input_surface_index);
+			if (success) {
+				pthread_mutex_lock(&enc->output_mutex);
+				const bool queue_head_matches =
+					enc->submit_queue.num &&
+					enc->submit_queue.array[0].queued_ns == request.queued_ns &&
+					enc->submit_queue.array[0].staging_surface_index == request.staging_surface_index &&
+					enc->submit_queue.array[0].input_surface_index == SIZE_MAX;
+				if (queue_head_matches)
+					enc->submit_queue.array[0].input_surface_index = input_surface_index;
+				pthread_mutex_unlock(&enc->output_mutex);
+
+				if (queue_head_matches) {
+					request.input_surface_index = input_surface_index;
+				} else {
+					nvenc_release_input_slot(enc, input_surface_index);
+					success = false;
+					error("Deferred CUDA staging frame no longer matches the submission queue head.");
+				}
+			}
+		}
 		bool staging_ready = false;
 		if (success && request.staging_surface_index != SIZE_MAX) {
 			success = cuda_copy_staged_frame(enc, request.input_surface_index,
