@@ -2420,6 +2420,7 @@ static void nvenc_destroy(void *data)
 	da_free(enc->bitstreams);
 #ifdef _WIN32
 	da_free(enc->textures);
+	da_free(enc->pending_textures);
 #endif
 	obs_free_options(enc->props.opts);
 	obs_data_release(enc->props.data);
@@ -2629,19 +2630,8 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 	return true;
 }
 
-bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
+static bool nvenc_find_free_input_slot_locked(struct nvenc_data *enc, size_t *input_surface_index)
 {
-	if (!enc || !input_surface_index)
-		return false;
-
-	pthread_mutex_lock(&enc->output_mutex);
-	enc->pipeline_stats.input_callbacks++;
-	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
-		pthread_mutex_unlock(&enc->output_mutex);
-		return false;
-	}
-
-	bool found = false;
 	for (size_t i = 0; i < enc->input_surface_count; i++) {
 		if (enc->iterative_enabled) {
 			if (enc->surfaces.array[i].iterative_busy)
@@ -2662,14 +2652,49 @@ bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_inde
 			}
 		}
 		*input_surface_index = i;
-		found = true;
-		break;
+		return true;
+	}
+	return false;
+}
+
+bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
+{
+	if (!enc || !input_surface_index)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->pipeline_stats.input_callbacks++;
+	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return false;
 	}
 
+	const bool found = nvenc_find_free_input_slot_locked(enc, input_surface_index);
 	if (!found)
 		enc->pipeline_stats.input_slots_unavailable++;
 	pthread_mutex_unlock(&enc->output_mutex);
 	return found;
+}
+
+/* Only the submission worker waits here; producer and render threads enqueue retained work. */
+static bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index)
+{
+	if (!enc || !input_surface_index)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	for (;;) {
+		if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			return false;
+		}
+		if (nvenc_find_free_input_slot_locked(enc, input_surface_index)) {
+			pthread_mutex_unlock(&enc->output_mutex);
+			return true;
+		}
+		enc->pipeline_stats.input_slots_unavailable++;
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	}
 }
 
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index)
@@ -2691,6 +2716,44 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
+
+#ifdef _WIN32
+bool nvenc_acquire_pending_texture_slot(struct nvenc_data *enc, size_t *pending_texture_index)
+{
+	if (!enc || !pending_texture_index || enc->iterative_enabled)
+		return false;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
+		pthread_mutex_unlock(&enc->output_mutex);
+		return false;
+	}
+
+	for (size_t i = 0; i < enc->pending_textures.num; i++) {
+		if (enc->pending_textures.array[i].busy)
+			continue;
+		enc->pending_textures.array[i].busy = true;
+		*pending_texture_index = i;
+		pthread_mutex_unlock(&enc->output_mutex);
+		return true;
+	}
+
+	enc->pipeline_stats.deferred_frame_queue_exhausted++;
+	pthread_mutex_unlock(&enc->output_mutex);
+	return false;
+}
+
+void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_texture_index)
+{
+	if (!enc || pending_texture_index >= enc->pending_textures.num)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	enc->pending_textures.array[pending_texture_index].busy = false;
+	pthread_cond_broadcast(&enc->output_cond);
+	pthread_mutex_unlock(&enc->output_mutex);
+}
+#endif
 
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index)
 {
@@ -2729,16 +2792,27 @@ void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_i
 }
 
 static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surface_index,
-				       size_t staging_surface_index, int64_t pts, uint64_t d3d11_copy_call_ns,
-				       struct encoder_packet *packet, bool *received_packet)
+				       size_t staging_surface_index, size_t pending_texture_index, int64_t pts,
+				       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet,
+				       bool *received_packet)
 {
-	if (!enc || !packet || !received_packet || input_surface_index >= enc->input_surface_count ||
-	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num))
+	const bool has_input_surface = input_surface_index != SIZE_MAX;
+	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
+	if (!enc || !packet || !received_packet || has_input_surface == has_pending_texture ||
+	    (has_input_surface && input_surface_index >= enc->input_surface_count) ||
+	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num)
+#ifdef _WIN32
+	    || (has_pending_texture && pending_texture_index >= enc->pending_textures.num)
+#else
+	    || has_pending_texture
+#endif
+	)
 		return false;
 
 	struct nvenc_input_request request = {
 		.input_surface_index = input_surface_index,
 		.staging_surface_index = staging_surface_index,
+		.pending_texture_index = pending_texture_index,
 		.pts = pts,
 		.timebase_num = packet->timebase_num,
 		.timebase_den = packet->timebase_den,
@@ -2747,14 +2821,21 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	pthread_mutex_lock(&enc->output_mutex);
 	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
 		pthread_mutex_unlock(&enc->output_mutex);
-		nvenc_release_input_slot(enc, input_surface_index);
+		if (has_input_surface)
+			nvenc_release_input_slot(enc, input_surface_index);
 		if (staging_surface_index != SIZE_MAX)
 			nvenc_release_staging_slot(enc, staging_surface_index);
+#ifdef _WIN32
+		if (has_pending_texture)
+			nvenc_release_pending_texture_slot(enc, pending_texture_index);
+#endif
 		return false;
 	}
 	request.queued_ns = os_gettime_ns();
 	da_push_back(enc->submit_queue, &request);
 	enc->pipeline_stats.requests_queued++;
+	if (has_pending_texture)
+		enc->pipeline_stats.deferred_frames_queued++;
 	if (enc->submit_queue.num > enc->pipeline_stats.submit_queue_depth_peak)
 		enc->pipeline_stats.submit_queue_depth_peak = enc->submit_queue.num;
 	if (d3d11_copy_call_ns) {
@@ -2773,16 +2854,25 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
 		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, pts, d3d11_copy_call_ns,
-				  packet, received_packet);
+	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, SIZE_MAX, pts,
+				  d3d11_copy_call_ns, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
 {
-	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, pts, 0, packet,
+	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, pts,
+				  0, packet, received_packet);
+}
+
+#ifdef _WIN32
+bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
+				struct encoder_packet *packet, bool *received_packet)
+{
+	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, pending_texture_index, pts, 0, packet,
 				  received_packet);
 }
+#endif
 
 static bool nvenc_map_input_surface(struct nvenc_data *enc, size_t input_surface_index)
 {
@@ -3031,8 +3121,48 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		bool success = true;
+#ifdef _WIN32
+		if (request.pending_texture_index != SIZE_MAX) {
+			size_t input_surface_index = SIZE_MAX;
+			success = nvenc_wait_acquire_input_slot(enc, &input_surface_index);
+			if (success) {
+				struct nv_pending_texture *pending =
+					&enc->pending_textures.array[request.pending_texture_index];
+				struct nv_texture *destination = &enc->textures.array[input_surface_index];
+				const uint64_t copy_start_ns = os_gettime_ns();
+				enc->context->lpVtbl->CopyResource(enc->context, (ID3D11Resource *)destination->tex,
+								  (ID3D11Resource *)pending->tex);
+				const uint64_t copy_ns = os_gettime_ns() - copy_start_ns;
+
+				pthread_mutex_lock(&enc->output_mutex);
+				const bool queue_head_matches =
+					enc->submit_queue.num &&
+					enc->submit_queue.array[0].queued_ns == request.queued_ns &&
+					enc->submit_queue.array[0].pending_texture_index == request.pending_texture_index;
+				if (queue_head_matches) {
+					enc->submit_queue.array[0].input_surface_index = input_surface_index;
+					enc->submit_queue.array[0].pending_texture_index = SIZE_MAX;
+					enc->pipeline_stats.d3d11_copy_call_ns_total += copy_ns;
+					if (copy_ns > enc->pipeline_stats.d3d11_copy_call_ns_max)
+						enc->pipeline_stats.d3d11_copy_call_ns_max = copy_ns;
+					enc->pipeline_stats.d3d11_copy_call_samples++;
+				}
+				pthread_mutex_unlock(&enc->output_mutex);
+
+				nvenc_release_pending_texture_slot(enc, request.pending_texture_index);
+				if (queue_head_matches) {
+					request.input_surface_index = input_surface_index;
+					request.pending_texture_index = SIZE_MAX;
+				} else {
+					nvenc_release_input_slot(enc, input_surface_index);
+					success = false;
+					error("Deferred NVENC frame no longer matches the submission queue head.");
+				}
+			}
+		}
+#endif
 		bool staging_ready = false;
-		if (request.staging_surface_index != SIZE_MAX) {
+		if (success && request.staging_surface_index != SIZE_MAX) {
 			success = cuda_copy_staged_frame(enc, request.input_surface_index,
 						 request.staging_surface_index);
 			if (success)
@@ -3213,7 +3343,12 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 		struct nvenc_input_request *request = &enc->submit_queue.array[i];
 		if (request->staging_surface_index != SIZE_MAX)
 			nvenc_release_staging_slot(enc, request->staging_surface_index);
-		nvenc_release_input_slot(enc, request->input_surface_index);
+		if (request->input_surface_index != SIZE_MAX)
+			nvenc_release_input_slot(enc, request->input_surface_index);
+#ifdef _WIN32
+		if (request->pending_texture_index != SIZE_MAX)
+			nvenc_release_pending_texture_slot(enc, request->pending_texture_index);
+#endif
 	}
 	da_free(enc->submit_queue);
 	return true;
