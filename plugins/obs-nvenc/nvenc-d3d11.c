@@ -399,7 +399,8 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, const struct
 
 	ID3D11Texture2D *input_tex = native_texture;
 	IDXGIKeyedMutex *km = native_mutex;
-	if (input_tex && km) {
+	const bool using_libobs_interfaces = input_tex && km;
+	if (using_libobs_interfaces) {
 		/*
 		 * Use the exact resource and keyed-mutex interfaces already opened by
 		 * the dispatcher. Independently reopening the shared handle from the
@@ -438,7 +439,9 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, const struct
 	da_push_back(enc->input_textures, &new_ht);
 	if (index_out)
 		*index_out = enc->input_textures.num - 1;
-	blog(LOG_INFO, "NVENC retained libobs D3D11 resource interfaces: handle=0x%08lX texture=%p keyed_mutex=%p.",
+	blog(LOG_INFO,
+	     "NVENC retained D3D11 resource interfaces: source=%s handle=0x%08lX texture=%p keyed_mutex=%p.",
+	     using_libobs_interfaces ? "libobs-native" : "shared-handle-fallback",
 	     (unsigned long)handle, (void *)input_tex, (void *)km);
 	return input_tex;
 }
@@ -586,28 +589,6 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 	if (hr == S_OK)
 		input->keyed_mutex_acquired = false;
 
-	HRESULT probe_acquire_hr = S_FALSE;
-	HRESULT probe_release_hr = S_FALSE;
-	if (hr == S_OK && trace) {
-		/*
-		 * Before returning the core lease, verify that the same NVENC-device
-		 * mutex interface can reacquire the exact key it just published. The
-		 * probe returns the same key, so it does not advance the hand-off.
-		 */
-		probe_acquire_hr = mutex->lpVtbl->AcquireSync(mutex, next_key, 0);
-		if (probe_acquire_hr == S_OK) {
-			input->keyed_mutex_acquired = true;
-			probe_release_hr = mutex->lpVtbl->ReleaseSync(mutex, next_key);
-			if (probe_release_hr == S_OK)
-				input->keyed_mutex_acquired = false;
-		}
-		blog(probe_acquire_hr == S_OK && probe_release_hr == S_OK ? LOG_INFO : LOG_WARNING,
-		     "NVENC D3D11 same-device keyed-mutex handoff probe: texture=%zu key=%llu "
-		     "AcquireSync=0x%08lX ReleaseSync=0x%08lX.",
-		     external_texture_index, (unsigned long long)next_key,
-		     (unsigned long)probe_acquire_hr, (unsigned long)probe_release_hr);
-	}
-
 	if (trace) {
 		blog(hr == S_OK ? LOG_INFO : LOG_ERROR,
 		     "NVENC D3D11 keyed-mutex ReleaseSync: texture=%zu lease=%llu key=%llu result=0x%08lX "
@@ -619,11 +600,6 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 
 	if (hr != S_OK) {
 		d3d11_report_keyed_mutex_failure(enc, operation, hr);
-		return false;
-	}
-	if (probe_acquire_hr == S_OK && probe_release_hr != S_OK) {
-		d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after same-device handoff probe",
-					 probe_release_hr);
 		return false;
 	}
 	return true;
