@@ -79,7 +79,8 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 		return false;
 	}
 
-	info("Using the libobs GPU dispatcher D3D11 device for NVENC; keyed-mutex hand-offs now remain on one device.");
+	info("Using libobs GPU dispatcher D3D11 device for NVENC (device=%p context=%p); keyed-mutex hand-offs share one device.",
+	     (void *)device, (void *)context);
 	enc->device = device;
 	enc->context = context;
 	return true;

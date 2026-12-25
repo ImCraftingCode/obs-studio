@@ -79,20 +79,31 @@ static void gpu_dispatch_release_texture(struct obs_tex_frame *frame)
 void *obs_encoder_get_gpu_d3d11_device(obs_encoder_t *encoder)
 {
 #ifdef _WIN32
-	if (!encoder || !encoder->media)
+	if (!obs || !encoder || !encoder->media)
 		return NULL;
 
-	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
-	if (!video)
-		return NULL;
+	/*
+	 * Hold mixes_mutex until the COM reference is taken. obs_free_video_mix()
+	 * is called while this registry lock is held, so the mix cannot release
+	 * its dispatcher device between lookup and AddRef.
+	 */
+	ID3D11Device *device = NULL;
+	pthread_mutex_lock(&obs->video.mixes_mutex);
+	for (size_t i = 0; i < obs->video.mixes.num; i++) {
+		struct obs_core_video_mix *video = obs->video.mixes.array[i];
+		if (!video || video->video != encoder->media)
+			continue;
 
-	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
-	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
-	if (device && !video->gpu_encoder_teardown)
-		device->lpVtbl->AddRef(device);
-	else
-		device = NULL;
-	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+		device = (ID3D11Device *)video->gpu_dispatch_device;
+		if (device && video->gpu_encoder_teardown)
+			device = NULL;
+		if (device)
+			device->lpVtbl->AddRef(device);
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		break;
+	}
+	pthread_mutex_unlock(&obs->video.mixes_mutex);
 	return device;
 #else
 	UNUSED_PARAMETER(encoder);
@@ -193,7 +204,10 @@ static bool gpu_dispatch_initialize_device(struct obs_core_video_mix *video)
 	video->gpu_dispatch_module = module;
 	video->gpu_dispatch_device = device;
 	video->gpu_dispatch_context = context;
-	blog(LOG_INFO, "GPU encoder dispatcher D3D11 device is multithread protected and available to NVENC sessions.");
+	blog(LOG_INFO,
+	     "GPU encoder dispatcher D3D11 device is multithread protected and available to NVENC sessions "
+	     "(device=%p context=%p).",
+	     (void *)device, (void *)context);
 	return true;
 }
 
