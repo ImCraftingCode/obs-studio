@@ -1771,6 +1771,19 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		bfree(enc);
 		return NULL;
 	}
+	if (pthread_cond_init(&enc->submit_cond, NULL) != 0) {
+		pthread_cond_destroy(&enc->output_cond);
+		pthread_mutex_destroy(&enc->output_mutex);
+		bfree(enc);
+		return NULL;
+	}
+	if (pthread_cond_init(&enc->completion_cond, NULL) != 0) {
+		pthread_cond_destroy(&enc->submit_cond);
+		pthread_cond_destroy(&enc->output_cond);
+		pthread_mutex_destroy(&enc->output_mutex);
+		bfree(enc);
+		return NULL;
+	}
 	enc->output_sync_initialized = true;
 	enc->encoder = encoder;
 	enc->codec = codec;
@@ -2678,6 +2691,8 @@ static void nvenc_destroy(void *data)
 		enc->iterative_work_sync_initialized = false;
 	}
 	if (enc->output_sync_initialized) {
+		pthread_cond_destroy(&enc->completion_cond);
+		pthread_cond_destroy(&enc->submit_cond);
 		pthread_cond_destroy(&enc->output_cond);
 		pthread_mutex_destroy(&enc->output_mutex);
 		enc->output_sync_initialized = false;
