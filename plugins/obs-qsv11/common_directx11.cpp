@@ -423,9 +423,11 @@ mfxStatus simple_unlock(mfxHDL pthis, mfxMemId mid, mfxFrameData *ptr)
 	return MFX_ERR_NONE;
 }
 
-mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key, mfxU64 *next_key)
+mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key, mfxU64 *next_key,
+			  bool *texture_returned)
 {
 	pthis; // To suppress warning for this unused parameter
+	*texture_returned = false;
 	struct encoder_texture *ptex = (struct encoder_texture *)tex;
 
 	CustomMemId *memId = (CustomMemId *)mid;
@@ -449,15 +451,26 @@ mfxStatus simple_copytex(mfxHDL pthis, mfxMemId mid, void *tex, mfxU64 lock_key,
 
 	input_tex->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
 
-	km->AcquireSync(lock_key, INFINITE);
+	hr = km->AcquireSync(lock_key, 0);
+	if (hr != S_OK) {
+		km->Release();
+		input_tex->Release();
+		return MFX_ERR_DEVICE_FAILED;
+	}
 
 	D3D11_TEXTURE2D_DESC desc = {0};
 	input_tex->GetDesc(&desc);
 	D3D11_BOX SrcBox = {0, 0, 0, desc.Width, desc.Height, 1};
 	g_pD3D11Ctx->CopySubresourceRegion(pSurface, 0, 0, 0, 0, input_tex, 0, &SrcBox);
 
-	km->ReleaseSync(*next_key);
+	hr = km->ReleaseSync(*next_key);
+	if (hr != S_OK) {
+		km->Release();
+		input_tex->Release();
+		return MFX_ERR_DEVICE_FAILED;
+	}
 
+	*texture_returned = true;
 	km->Release();
 	input_tex->Release();
 

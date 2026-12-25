@@ -188,6 +188,15 @@ struct amf_base {
 	bool roi_supported = false;
 	bool force_idr;
 
+	/* Settings callbacks may originate on the control/UI thread while this
+	 * encoder's lane is inside SubmitInput. Publish updates briefly here and
+	 * apply AMF component mutations between frames on the lane worker. */
+	std::mutex update_mutex;
+	bool update_pending = false;
+	int pending_rate_control = 0;
+	int64_t pending_bitrate = 0;
+	int64_t pending_qp = 0;
+
 	inline amf_base(bool fallback) : fallback(fallback) {}
 	virtual ~amf_base() = default;
 	virtual void init() = 0;
@@ -733,6 +742,77 @@ static void add_roi(amf_base *enc, AMFSurface *amf_surf)
 	}
 }
 
+static bool amf_avc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+static bool amf_hevc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+static bool amf_av1_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t qp);
+
+static bool amf_schedule_update(amf_base *enc, int rc, int64_t bitrate, int64_t qp)
+{
+	std::scoped_lock lock(enc->update_mutex);
+	if (enc->first_update) {
+		enc->first_update = false;
+		return true;
+	}
+	enc->pending_rate_control = rc;
+	enc->pending_bitrate = bitrate;
+	enc->pending_qp = qp;
+	enc->update_pending = true;
+	return true;
+}
+
+static bool amf_apply_pending_update(amf_base *enc)
+{
+	bool pending = false;
+	int rc = 0;
+	int64_t bitrate = 0;
+	int64_t qp = 0;
+	{
+		std::scoped_lock lock(enc->update_mutex);
+		if (enc->update_pending) {
+			pending = true;
+			rc = enc->pending_rate_control;
+			bitrate = enc->pending_bitrate;
+			qp = enc->pending_qp;
+			enc->update_pending = false;
+		}
+	}
+	if (!pending)
+		return true;
+
+	bool pipeline_flush = false;
+	switch (enc->codec) {
+	case amf_codec_type::AVC:
+		pipeline_flush = amf_avc_update_data(enc, rc, bitrate, qp);
+		break;
+	case amf_codec_type::HEVC:
+		pipeline_flush = amf_hevc_update_data(enc, rc, bitrate, qp);
+		break;
+	case amf_codec_type::AV1:
+		pipeline_flush = amf_av1_update_data(enc, rc, bitrate, qp);
+		break;
+	}
+
+	AMF_RESULT res = AMF_OK;
+	if (pipeline_flush) {
+		res = enc->amf_encoder->Flush();
+		if (res == AMF_OK)
+			res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
+	} else {
+		enc->force_idr = true;
+	}
+	if (res == AMF_OK)
+		return true;
+
+	/*
+	 * The current frame and packet have already been submitted/extracted.
+	 * Do not throw through the encoder callback and suppress that packet.
+	 * Close only this lane to new fan-out and let its deferred stop drain.
+	 */
+	obs_encoder_set_last_error(enc->encoder, "AMF failed to apply a deferred encoder update.");
+	obs_encoder_signal_failure(enc->encoder);
+	return false;
+}
+
 static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet *packet, bool *received_packet)
 {
 	auto &queued_packets = enc->queued_packets;
@@ -818,10 +898,17 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 		*received_packet = true;
 		convert_to_encoder_packet(enc, amf_out, packet);
 	}
+
+	/*
+	 * Finish accepting and extracting the current frame before changing AMF
+	 * component state. A deferred Flush/ReInit failure must not prevent this
+	 * frame from being submitted under the previous valid configuration.
+	 */
+	amf_apply_pending_update(enc);
 }
 
 static bool amf_encode_tex(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			   encoder_packet *packet, bool *received_packet)
+			   encoder_packet *packet, bool *received_packet, bool *texture_returned)
 try {
 	amf_texencode *enc = (amf_texencode *)data;
 	ID3D11DeviceContext *context = enc->context;
@@ -830,6 +917,9 @@ try {
 	ComPtr<IDXGIKeyedMutex> km;
 	AMFSurfacePtr amf_surf;
 	AMF_RESULT res;
+	HRESULT hr;
+
+	*texture_returned = false;
 
 	if (handle == GS_INVALID_HANDLE) {
 		*next_key = lock_key;
@@ -849,10 +939,22 @@ try {
 	/* ------------------------------------ */
 	/* copy to output tex                   */
 
-	km->AcquireSync(lock_key, INFINITE);
+	hr = km->AcquireSync(lock_key, 0);
+	if (hr != S_OK) {
+		*next_key = lock_key;
+		throw HRError("AcquireSync for shared encoder texture failed", hr);
+	}
+
 	context->CopyResource((ID3D11Resource *)output_tex.Get(), (ID3D11Resource *)input_tex.Get());
 	context->Flush();
-	km->ReleaseSync(*next_key);
+
+	hr = km->ReleaseSync(*next_key);
+	if (hr != S_OK) {
+		*next_key = lock_key;
+		throw HRError("ReleaseSync for shared encoder texture failed", hr);
+	}
+
+	*texture_returned = true;
 
 	/* ------------------------------------ */
 	/* map output tex to amf surface        */
@@ -882,6 +984,7 @@ try {
 } catch (const char *err) {
 	amf_texencode *enc = (amf_texencode *)data;
 	error("%s: %s", __FUNCTION__, err);
+	*received_packet = false;
 	return false;
 
 } catch (const amf_error &err) {
@@ -1221,10 +1324,17 @@ static void check_texture_encode_capability(obs_encoder_t *encoder, amf_codec_ty
 
 /* These are initial recommended settings that may be lowered later once we know more info such as the resolution and
  * frame rate. */
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void amf_avc_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "rate_control", "CBR");
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "preset", "quality");
 	obs_data_set_default_string(settings, "profile", "high");
@@ -1237,7 +1347,7 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	bool cqp = astrcmpi(rc, "CQP") == 0;
 	bool qvbr = astrcmpi(rc, "QVBR") == 0;
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !cqp && !qvbr);
 	p = obs_properties_get(ppts, "cqp");
 	obs_property_set_visible(p, cqp || qvbr);
@@ -1261,8 +1371,8 @@ static obs_properties_t *amf_properties_internal(amf_codec_type codec)
 
 	obs_property_set_modified_callback(p, rate_control_modified);
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, 100000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 100000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	obs_properties_add_int(props, "cqp", obs_module_text("NVENC.CQLevel"), 0,
 			       codec == amf_codec_type::AV1 ? 63 : 51, 1);
@@ -1420,42 +1530,13 @@ static bool amf_avc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t 
 }
 
 static bool amf_avc_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_avc_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_avc_update_data(enc, rc, bitrate * 1000, qp)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, qp);
 }
 
 static inline void adjust_recommended_avc_defaults(amf_base *enc, obs_data_t *settings)
@@ -1463,7 +1544,7 @@ static inline void adjust_recommended_avc_defaults(amf_base *enc, obs_data_t *se
 	int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "rate_control", "CBR");
 		obs_data_set_default_string(settings, "preset", "quality");
@@ -1563,7 +1644,7 @@ static bool amf_avc_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_avc_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -1807,6 +1888,9 @@ static void register_avc()
 	amf_encoder_info.destroy = amf_destroy;
 	amf_encoder_info.update = amf_avc_update;
 	amf_encoder_info.encode_texture = amf_encode_tex;
+#ifdef _WIN32
+	amf_encoder_info.texture_handle_only = true;
+#endif
 	amf_encoder_info.get_defaults = amf_avc_defaults;
 	amf_encoder_info.get_properties = amf_avc_properties;
 	amf_encoder_info.get_extra_data = amf_extra_data;
@@ -1902,42 +1986,13 @@ static bool amf_hevc_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t
 }
 
 static bool amf_hevc_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_hevc_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_hevc_update_data(enc, rc, bitrate * 1000, qp)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, qp);
 }
 
 static inline void adjust_recommended_hevc_defaults(amf_base *enc, obs_data_t *settings)
@@ -1946,7 +2001,7 @@ static inline void adjust_recommended_hevc_defaults(amf_base *enc, obs_data_t *s
 	const int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || is10bit || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "preset", "quality");
 		info("Original base default settings were used according to resolution and framerate.");
@@ -1961,7 +2016,7 @@ static bool amf_hevc_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_hevc_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -2202,7 +2257,7 @@ try {
 static void amf_hevc_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "rate_control", "CBR");
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "preset", "quality");
 }
@@ -2218,6 +2273,9 @@ static void register_hevc()
 	amf_encoder_info.destroy = amf_destroy;
 	amf_encoder_info.update = amf_hevc_update;
 	amf_encoder_info.encode_texture = amf_encode_tex;
+#ifdef _WIN32
+	amf_encoder_info.texture_handle_only = true;
+#endif
 	amf_encoder_info.get_defaults = amf_hevc_defaults;
 	amf_encoder_info.get_properties = amf_hevc_properties;
 	amf_encoder_info.get_extra_data = amf_extra_data;
@@ -2330,42 +2388,13 @@ static bool amf_av1_update_data(amf_base *enc, int rc, int64_t bitrate, int64_t 
 }
 
 static bool amf_av1_update(void *data, obs_data_t *settings)
-try {
+{
 	amf_base *enc = (amf_base *)data;
-
-	if (enc->first_update) {
-		enc->first_update = false;
-		return true;
-	}
-
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	const int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t cq_level = obs_data_get_int(settings, "cqp");
 	const char *rc_str = obs_data_get_string(settings, "rate_control");
 	int rc = get_av1_rate_control(rc_str);
-	AMF_RESULT res = AMF_OK;
-
-	if (amf_av1_update_data(enc, rc, bitrate * 1000, cq_level)) {
-		// Flush the pipeline only when needed
-		res = enc->amf_encoder->Flush();
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::Flush failed", res);
-		}
-
-		res = enc->amf_encoder->ReInit(enc->cx, enc->cy);
-		if (res != AMF_OK) {
-			throw amf_error("AMFComponent::ReInit failed", res);
-		}
-	} else {
-		// A pipeline flush was not requested, however force an IDR frame to align with the bitrate change.
-		enc->force_idr = true;
-	}
-
-	return true;
-
-} catch (const amf_error &err) {
-	amf_base *enc = (amf_base *)data;
-	error("%s: %s: %ls", __FUNCTION__, err.str, amf_trace->GetResultText(err.res));
-	return false;
+	return amf_schedule_update(enc, rc, bitrate * 1000, cq_level);
 }
 
 static inline void adjust_recommended_av1_defaults(amf_base *enc, obs_data_t *settings)
@@ -2374,7 +2403,7 @@ static inline void adjust_recommended_av1_defaults(amf_base *enc, obs_data_t *se
 	const int64_t framerate = enc->fps_num / enc->fps_den;
 	if ((enc->cx * enc->cy > 1920 * 1088) || is10bit || (framerate > 60)) {
 		// Recommended base defaults
-		obs_data_set_default_int(settings, "bitrate", 6000);
+		obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 		obs_data_set_default_int(settings, "cqp", 20);
 		obs_data_set_default_string(settings, "preset", "balanced");
 		obs_data_set_default_string(settings, "profile", "main");
@@ -2391,7 +2420,7 @@ static bool amf_av1_init(void *data, obs_data_t *settings)
 	// Adjust during init based on resolution and framerate.
 	adjust_recommended_av1_defaults(enc, settings);
 
-	int64_t bitrate = obs_data_get_int(settings, "bitrate");
+	int64_t bitrate = legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int64_t qp = obs_data_get_int(settings, "cqp");
 	const char *preset = obs_data_get_string(settings, "preset");
 	const char *profile = obs_data_get_string(settings, "profile");
@@ -2615,7 +2644,7 @@ try {
  * frame rate. */
 static void amf_av1_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "cqp", 20);
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 	obs_data_set_default_string(settings, "preset", "highQuality");
@@ -2633,6 +2662,9 @@ static void register_av1()
 	amf_encoder_info.destroy = amf_destroy;
 	amf_encoder_info.update = amf_av1_update;
 	amf_encoder_info.encode_texture = amf_encode_tex;
+#ifdef _WIN32
+	amf_encoder_info.texture_handle_only = true;
+#endif
 	amf_encoder_info.get_defaults = amf_av1_defaults;
 	amf_encoder_info.get_properties = amf_av1_properties;
 	amf_encoder_info.get_extra_data = amf_extra_data;

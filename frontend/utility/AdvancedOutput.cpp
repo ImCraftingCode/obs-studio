@@ -1,6 +1,8 @@
 #include "AdvancedOutput.hpp"
 
 #include <utility/audio-encoders.hpp>
+#include <utility/EncoderBitrate.hpp>
+#include <util/buffered-file-serializer.h>
 #include <utility/StartMultiTrackVideoStreamingGuard.hpp>
 #include <widgets/OBSBasic.hpp>
 
@@ -209,9 +211,11 @@ void AdvancedOutput::UpdateStreamSettings()
 	ApplyEncoderDefaults(settings, videoStreaming);
 
 	if (applyServiceSettings) {
-		int bitrate = (int)obs_data_get_int(settings, "bitrate");
-		int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
+		const int64_t original_bitrate = obs_frontend::GetVideoBitrateKbps(settings);
+		const int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
+		obs_frontend::SetVideoBitrateKbps(settings, original_bitrate);
 		obs_service_apply_encoder_settings(main->GetService(), settings, nullptr);
+		int64_t applied_bitrate = obs_data_get_int(settings, "bitrate");
 		if (!enforceBitrate) {
 			int maxVideoBitrate;
 			int maxAudioBitrate;
@@ -229,8 +233,9 @@ void AdvancedOutput::UpdateStreamSettings()
 			     "\taudio bitrate: %s",
 			     videoBitRateLogString.c_str(), audioBitRateLogString.c_str());
 
-			obs_data_set_int(settings, "bitrate", bitrate);
+			applied_bitrate = original_bitrate;
 		}
+		obs_frontend::SetVideoBitrateKbps(settings, applied_bitrate);
 
 		int enforced_keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 		if (keyint_sec != 0 && keyint_sec < enforced_keyint_sec) {
@@ -259,7 +264,7 @@ void AdvancedOutput::UpdateStreamSettings()
 
 	obs_encoder_update(videoStreaming, settings);
 	if (whipSimulcastEncoders != nullptr) {
-		whipSimulcastEncoders->Update(settings, obs_data_get_int(settings, "bitrate"));
+		whipSimulcastEncoders->Update(settings, obs_frontend::GetVideoBitrateKbps(settings));
 	}
 }
 
@@ -417,10 +422,20 @@ inline void AdvancedOutput::SetupRecording()
 	}
 
 	obs_data_set_string(settings, "path", path);
-	obs_output_update(fileOutput, settings);
-	if (replayBuffer) {
+
+	/* Replay-buffer settings are independent of the destination drive. */
+	if (replayBuffer)
 		obs_output_update(replayBuffer, settings);
+
+	if (strcmp(recFormat, "hybrid_mp4") == 0 || strcmp(recFormat, "hybrid_mov") == 0) {
+		int storageProfile = config_get_int(main->Config(), "AdvOut", "RecStorageProfile");
+		if (storageProfile < BUFFERED_FILE_STORAGE_BALANCED ||
+		    storageProfile > BUFFERED_FILE_STORAGE_NVME)
+			storageProfile = BUFFERED_FILE_STORAGE_BALANCED;
+		obs_data_set_int(settings, "storage_profile", storageProfile);
 	}
+
+	obs_output_update(fileOutput, settings);
 }
 
 inline void AdvancedOutput::SetupFFmpeg()

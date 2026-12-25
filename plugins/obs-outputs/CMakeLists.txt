@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
+# hybrid_fragmented empty recordings require FFmpeg's movenc no-sample trailer fix (8.1.3+).
+find_package(FFmpeg 8.1.3 REQUIRED avcodec avformat avutil)
 find_package(MbedTLS 3...<4 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(jansson REQUIRED)
@@ -43,9 +45,10 @@ target_sources(
     librtmp/rtmp.c
     librtmp/rtmp.h
     librtmp/rtmp_sys.h
-    mp4-mux-internal.h
     mp4-mux.c
     mp4-mux.h
+    mp4-mux-policy.h
+    mp4-record-budget.h
     mp4-output.c
     net-if.c
     net-if.h
@@ -74,6 +77,9 @@ target_link_libraries(
   obs-outputs
   PRIVATE
     OBS::libobs
+    FFmpeg::avcodec
+    FFmpeg::avformat
+    FFmpeg::avutil
     OBS::happy-eyeballs
     OBS::opts-parser
     OBS::bpm

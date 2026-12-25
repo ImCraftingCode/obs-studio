@@ -1,7 +1,10 @@
 #include "winrt-capture.h"
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <util/platform.h>
 
 #if defined(WDK_NTDDI_VERSION) && (WDK_NTDDI_VERSION >= 0x0A000010)
 #define WINRT_MIN_UPDATE_INTERVAL
@@ -111,6 +114,7 @@ static DXGI_FORMAT get_pixel_format(HWND window, HMONITOR monitor, BOOL force_sd
 }
 
 static constexpr int frame_pool_buffer_count = 2;
+static constexpr uint64_t wgc_stats_log_interval_ns = 5000000000ULL;
 
 struct winrt_capture {
 	HWND window;
@@ -125,6 +129,16 @@ struct winrt_capture {
 	gs_texture_t *texture;
 	bool texture_written;
 	uint64_t last_poll_time = 0;
+	std::atomic<uint64_t> wgc_polls{0};
+	std::atomic<uint64_t> wgc_empty_polls{0};
+	std::atomic<uint64_t> wgc_frames_dequeued{0};
+	std::atomic<uint64_t> wgc_frames_superseded{0};
+	std::atomic<uint64_t> wgc_compositor_age_samples{0};
+	std::atomic<uint64_t> wgc_compositor_age_total_ns{0};
+	std::atomic<uint64_t> wgc_compositor_age_max_ns{0};
+	std::atomic<uint64_t> wgc_compositor_age_last_ns{0};
+	std::atomic<uint64_t> wgc_invalid_compositor_times{0};
+	std::atomic<uint64_t> wgc_last_stats_log_ns{0};
 	winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
 	winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
 	ComPtr<ID3D11DeviceContext> context;
@@ -140,6 +154,44 @@ struct winrt_capture {
 	std::shared_ptr<std::atomic_bool> active = std::make_shared<std::atomic_bool>(false);
 	struct winrt_capture *next;
 
+	static void update_atomic_max(std::atomic<uint64_t> &current_max, uint64_t value)
+	{
+		uint64_t current = current_max.load(std::memory_order_relaxed);
+		while (current < value &&
+		       !current_max.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+		}
+	}
+
+	void log_stats_if_due(bool force = false)
+	{
+		const uint64_t now_ns = os_gettime_ns();
+		uint64_t last_log_ns = wgc_last_stats_log_ns.load(std::memory_order_relaxed);
+		if (!force && last_log_ns && now_ns >= last_log_ns &&
+		    now_ns - last_log_ns < wgc_stats_log_interval_ns)
+			return;
+		if (!force && !wgc_last_stats_log_ns.compare_exchange_strong(last_log_ns, now_ns,
+									      std::memory_order_relaxed))
+			return;
+		if (force)
+			wgc_last_stats_log_ns.store(now_ns, std::memory_order_relaxed);
+
+		const uint64_t age_samples = wgc_compositor_age_samples.load(std::memory_order_relaxed);
+		const uint64_t age_total_ns = wgc_compositor_age_total_ns.load(std::memory_order_relaxed);
+		blog(LOG_INFO,
+		     "WGC capture stats: polls=%llu empty_polls=%llu frames_dequeued=%llu "
+		     "locally_superseded=%llu compositor_to_copy_age_us(avg/max/last)=%llu/%llu/%llu "
+		     "age_samples=%llu invalid_compositor_times=%llu.",
+		     (unsigned long long)wgc_polls.load(std::memory_order_relaxed),
+		     (unsigned long long)wgc_empty_polls.load(std::memory_order_relaxed),
+		     (unsigned long long)wgc_frames_dequeued.load(std::memory_order_relaxed),
+		     (unsigned long long)wgc_frames_superseded.load(std::memory_order_relaxed),
+		     (unsigned long long)(age_samples ? age_total_ns / age_samples / 1000ULL : 0),
+		     (unsigned long long)(wgc_compositor_age_max_ns.load(std::memory_order_relaxed) / 1000ULL),
+		     (unsigned long long)(wgc_compositor_age_last_ns.load(std::memory_order_relaxed) / 1000ULL),
+		     (unsigned long long)age_samples,
+		     (unsigned long long)wgc_invalid_compositor_times.load(std::memory_order_relaxed));
+	}
+
 	void copy_next_frame()
 	{
 		const uint64_t frame_time = obs_get_video_frame_time();
@@ -150,6 +202,7 @@ struct winrt_capture {
 		if (!frame_pool)
 			return;
 
+		wgc_polls.fetch_add(1, std::memory_order_relaxed);
 		bool recreate_frame_pool = false;
 		winrt::Windows::Graphics::SizeInt32 frame_content_size{};
 		DXGI_FORMAT frame_format = format;
@@ -157,8 +210,12 @@ struct winrt_capture {
 		try {
 			{
 				auto frame = frame_pool.TryGetNextFrame();
-				if (!frame)
+				if (!frame) {
+					wgc_empty_polls.fetch_add(1, std::memory_order_relaxed);
+					log_stats_if_due();
 					return;
+				}
+				wgc_frames_dequeued.fetch_add(1, std::memory_order_relaxed);
 
 				/* Drain the bounded pool and retain only its newest frame. */
 				for (int i = 1; i < frame_pool_buffer_count; ++i) {
@@ -166,6 +223,8 @@ struct winrt_capture {
 					if (!next_frame)
 						break;
 
+					wgc_frames_dequeued.fetch_add(1, std::memory_order_relaxed);
+					wgc_frames_superseded.fetch_add(1, std::memory_order_relaxed);
 					frame = next_frame;
 				}
 
@@ -176,6 +235,22 @@ struct winrt_capture {
 				/* GetDesc provides the backing surface size; ContentSize bounds valid content. */
 				D3D11_TEXTURE2D_DESC desc{};
 				frame_surface->GetDesc(&desc);
+
+				/* SystemRelativeTime and os_gettime_ns share the QPC clock domain. */
+				const int64_t compositor_time_100ns = frame.SystemRelativeTime().count();
+				const uint64_t now_time_100ns = os_gettime_ns() / 100ULL;
+				if (compositor_time_100ns > 0 && (uint64_t)compositor_time_100ns <= now_time_100ns &&
+				    now_time_100ns - (uint64_t)compositor_time_100ns <=
+						std::numeric_limits<uint64_t>::max() / 100ULL) {
+					const uint64_t age_ns =
+						(now_time_100ns - (uint64_t)compositor_time_100ns) * 100ULL;
+					wgc_compositor_age_samples.fetch_add(1, std::memory_order_relaxed);
+					wgc_compositor_age_total_ns.fetch_add(age_ns, std::memory_order_relaxed);
+					wgc_compositor_age_last_ns.store(age_ns, std::memory_order_relaxed);
+					update_atomic_max(wgc_compositor_age_max_ns, age_ns);
+				} else {
+					wgc_invalid_compositor_times.fetch_add(1, std::memory_order_relaxed);
+				}
 
 				if (frame_content_size.Width <= 0 || frame_content_size.Height <= 0)
 					return;
@@ -242,11 +317,14 @@ struct winrt_capture {
 				format = frame_format;
 				last_size = frame_content_size;
 			}
+			log_stats_if_due();
 		} catch (const winrt::hresult_error &err) {
+			log_stats_if_due();
 			blog(LOG_ERROR, "WGC frame processing (0x%08X): %s", err.code().value,
 			     winrt::to_string(err.message()).c_str());
 			active->store(false);
 		} catch (...) {
+			log_stats_if_due();
 			blog(LOG_ERROR, "WGC frame processing (0x%08X)", winrt::to_hresult().value);
 			active->store(false);
 		}
@@ -562,6 +640,7 @@ extern "C" EXPORT void winrt_capture_free(struct winrt_capture *capture)
 
 	*link = capture->next;
 	capture->next = nullptr;
+	capture->log_stats_if_due(true);
 
 	obs_enter_graphics();
 	gs_unregister_loss_callbacks(capture);

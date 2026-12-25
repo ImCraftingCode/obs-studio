@@ -38,6 +38,7 @@
 #include "media-io/audio-io.h"
 
 #include "obs.h"
+#include "obs-packet-timebase.h"
 
 #include <obsversion.h>
 #include <caption/caption.h>
@@ -49,12 +50,13 @@
 #define NUM_TEXTURES 2
 #define NUM_CHANNELS 3
 #define MICROSECOND_DEN 1000000
-#define NUM_ENCODE_TEXTURES 10
+#define MAX_ENCODE_TEXTURES 64
+#define GPU_ENCODE_TEXTURE_BUDGET_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define NUM_ENCODE_TEXTURE_FRAMES_TO_WAIT 1
 
-static inline int64_t packet_dts_usec(struct encoder_packet *packet)
+static inline int64_t packet_dts_usec(const struct encoder_packet *packet)
 {
-	return packet->dts * MICROSECOND_DEN / packet->timebase_den;
+	return packet ? obs_packet_timestamp_to_usec(packet->dts, packet->timebase_num, packet->timebase_den) : 0;
 }
 
 struct tick_callback {
@@ -296,6 +298,8 @@ struct obs_display {
 	uint32_t cx, cy;
 	uint32_t next_cx, next_cy;
 	uint32_t background_color;
+	uint32_t frame_rate;
+	uint64_t last_render_time_ns;
 	gs_swapchain_t *swap;
 	pthread_mutex_t draw_callbacks_mutex;
 	pthread_mutex_t draw_info_mutex;
@@ -323,8 +327,88 @@ struct obs_tex_frame {
 	uint32_t handle;
 	uint64_t timestamp;
 	uint64_t lock_key;
+	uint64_t sequence;
+	uint64_t queued_ns; /* Monotonic timestamp set when the frame enters an encoder lane queue. */
 	int count;
 	bool released;
+	bool sync_error_logged;
+	/* True while a shared source descriptor temporarily borrows an unused lane-reserve texture. */
+	bool lane_reserve_loan;
+	/* Used only by encoders opting into completion-backed GPU texture leases. */
+	bool lease_callback_pending;
+	bool lease_released;
+	bool lease_reusable;
+	uint64_t lease_next_key;
+#ifdef _WIN32
+	/* Opened on the isolated GPU fan-out device, never used by the render thread. */
+	void *dispatch_texture;
+	void *dispatch_mutex;
+	/* A zero-timeout dispatcher poll may observe a handoff before its key is visible. */
+	uint64_t dispatch_mutex_timeout_started_ns;
+	uint32_t dispatch_mutex_timeout_count;
+#endif
+};
+
+/*
+ * One ordered execution lane per GPU texture encoder. The lane owns its
+ * texture pool and callback worker; the mix dispatcher only publishes copies.
+ */
+struct obs_gpu_encoder_lane {
+	struct obs_core_video_mix *video;
+	obs_encoder_t *encoder;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	struct deque queue;
+	struct deque available;
+	struct deque retired;
+	struct deque inflight;
+	pthread_t thread;
+	bool mutex_initialized;
+	bool cond_initialized;
+	bool thread_started;
+	bool worker_exited;
+	bool active;
+	bool stop_pending;
+	bool stop_requested;
+	bool overflowed;
+	bool failed;
+	bool failure_reported;
+	bool cleanup_failed;
+	bool worker_processing;
+	bool preallocated_pool;
+	const char *failure_reason;
+	uint64_t stop_sequence;
+	uint64_t dispatched_sequence;
+	uint64_t completed_sequence;
+	uint64_t callback_time_ns_total;
+	uint64_t callback_time_ns_max;
+	uint64_t callback_time_samples;
+	uint64_t worker_service_time_ns_total;
+	uint64_t worker_service_time_ns_max;
+	uint64_t worker_service_time_samples;
+	uint64_t queue_wait_ns_total;
+	uint64_t queue_wait_ns_max;
+	uint64_t queue_wait_samples;
+	uint64_t queue_wait_over_1ms;
+	uint64_t queue_wait_over_4ms;
+	uint64_t queue_wait_over_16ms;
+	uint64_t dispatch_copy_ns_total;
+	uint64_t dispatch_copy_ns_max;
+	uint64_t dispatch_copy_samples;
+	uint64_t dispatch_failures;
+	uint64_t queue_saturations;
+	uint64_t callback_failures;
+	/* Input frames not admitted because this lane had no free texture credit. */
+	uint64_t backpressure_drops;
+	uint64_t last_backpressure_drop_sequence;
+	/* Frames accepted into the lane queue but never submitted after dispatcher failure. */
+	uint64_t accepted_frames_abandoned;
+	uint64_t first_abandoned_sequence;
+	uint64_t last_abandoned_sequence;
+	size_t dispatch_references;
+	uint32_t surface_capacity;
+	uint32_t surface_dispatching;
+	uint32_t queue_peak;
 };
 
 struct obs_task_info {
@@ -332,8 +416,11 @@ struct obs_task_info {
 	void *param;
 };
 
+#define OBS_GPU_ENCODER_LANE_MIN_TEXTURES 2
+
 struct obs_core_video_mix {
 	struct obs_view *view;
+	struct obs_canvas *canvas;
 
 	gs_stagesurf_t *active_copy_surfaces[NUM_TEXTURES][NUM_CHANNELS];
 	gs_stagesurf_t *copy_surfaces[NUM_TEXTURES][NUM_CHANNELS];
@@ -360,13 +447,86 @@ struct obs_core_video_mix {
 	bool raw_was_active;
 	bool was_active;
 	pthread_mutex_t gpu_encoder_mutex;
+	pthread_mutex_t gpu_encoder_lifecycle_mutex;
+	pthread_cond_t gpu_encoder_cond;
+	bool gpu_encoder_mutex_initialized;
+	bool gpu_encoder_lifecycle_mutex_initialized;
+	bool gpu_encoder_cond_initialized;
 	struct deque gpu_encoder_queue;
 	struct deque gpu_encoder_avail_queue;
+	struct deque gpu_encoder_retired_queue;
+	struct deque gpu_encoder_lane_avail_queue;
+	/* Retired preallocated D3D11 lane surfaces are destroyed at mix teardown. */
+	struct deque gpu_encoder_lane_retired_queue;
 	DARRAY(obs_encoder_t *) gpu_encoders;
+	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_lanes;
+	DARRAY(struct obs_gpu_encoder_lane *) gpu_encoder_retired_lanes;
+	uint64_t gpu_encoder_next_sequence;
+	uint64_t gpu_encoder_completed_sequence;
+	uint64_t gpu_encoder_active_sequence;
+	uint64_t gpu_encoder_active_since_ns;
+	size_t gpu_encoder_producers;
+	size_t gpu_encoder_dispatching;
+	size_t gpu_encoder_surface_budget;
+	size_t gpu_encoder_surface_count;
+	size_t gpu_encoder_source_capacity;
+	uint64_t gpu_encoder_adapter_budget_bytes;
+	uint64_t gpu_encoder_adapter_usage_bytes;
+	uint64_t gpu_encoder_adapter_headroom_bytes;
+	uint64_t gpu_encoder_pool_budget_bytes;
+	uint64_t gpu_encoder_frame_bytes;
+	uint64_t gpu_encoder_pool_allocated_bytes;
+	uint64_t gpu_encoder_pool_peak_allocated_bytes;
+	uint64_t gpu_encoder_pool_allocation_count;
+	uint64_t gpu_encoder_pool_release_count;
+	uint64_t gpu_encoder_pool_growth_requests;
+	uint64_t gpu_encoder_pool_growth_successes;
+	uint64_t gpu_encoder_pool_growth_failures;
+	uint64_t gpu_encoder_pool_growth_budget_denials;
+	bool gpu_encoder_memory_budget_valid;
+	volatile bool gpu_encoder_pool_trim_requested;
+	uint64_t gpu_encoder_fanout_time_ns_total;
+	uint64_t gpu_encoder_fanout_time_ns_max;
+	uint64_t gpu_encoder_fanout_samples;
+	uint64_t gpu_encoder_fanout_failures;
+	/* Source frames rejected before acceptance because the shared source pool had no credit. */
+	uint64_t gpu_encoder_source_backpressure_drops;
+	uint64_t gpu_encoder_source_coalesced_intervals;
+	uint64_t gpu_encoder_source_lane_reserve_loans;
+	uint64_t gpu_encoder_source_backpressure_last_ns;
+	/* Accepted source intervals lost when the shared source texture handoff fails. */
+	uint64_t gpu_encoder_source_frames_abandoned;
+	uint64_t gpu_encoder_source_first_abandoned_sequence;
+	uint64_t gpu_encoder_source_last_abandoned_sequence;
+	uint64_t gpu_encoder_source_fanout_failures;
+	bool gpu_encoder_teardown;
+	bool gpu_encoder_preinitialized;
+#ifdef _WIN32
+	void *gpu_dispatch_device;
+	void *gpu_dispatch_context;
+	void *gpu_dispatch_module;
+	void *gpu_dispatch_adapter3;
+	void *gpu_encoder_allocator_growth_event;
+	void *gpu_encoder_allocator_stop_event;
+	void *gpu_encoder_allocator_trim_event;
+	void *gpu_encoder_memory_budget_event;
+	uint32_t gpu_encoder_budget_notification_cookie;
+	pthread_t gpu_encoder_allocator_thread;
+	bool gpu_encoder_allocator_thread_initialized;
+	bool gpu_encoder_allocator_growth_pending;
+#endif
+	volatile bool gpu_encoder_overflowed;
+	volatile bool gpu_encoder_drain_requested;
+	bool gpu_encoder_failure_reported;
 	os_sem_t *gpu_encode_semaphore;
 	os_event_t *gpu_encode_inactive;
 	pthread_t gpu_encode_thread;
 	bool gpu_encode_thread_initialized;
+	bool gpu_encode_thread_exited;
+	bool gpu_encoder_cleanup_failed;
+	/* Kept separate from per-lane cleanup failures so a lane retry cannot clear a dispatcher failure. */
+	bool gpu_encoder_dispatcher_cleanup_failed;
+	uint32_t gpu_encoder_cleanup_failures;
 	volatile bool gpu_encode_stop;
 
 	video_t *video;
@@ -387,7 +547,7 @@ struct obs_core_video_mix {
 };
 
 extern struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi);
-extern void obs_free_video_mix(struct obs_core_video_mix *video);
+extern bool obs_free_video_mix(struct obs_core_video_mix *video);
 
 struct obs_core_video {
 	graphics_t *graphics;
@@ -413,6 +573,9 @@ struct obs_core_video {
 	uint32_t total_frames;
 	uint32_t lagged_frames;
 	bool thread_initialized;
+	pthread_mutex_t performance_mutex;
+	bool performance_mutex_initialized;
+	struct obs_video_performance_stats performance_stats;
 
 	gs_texture_t *transparent_texture;
 
@@ -611,7 +774,8 @@ extern bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in
 extern struct obs_core_video_mix *get_mix_for_video(video_t *video);
 
 extern void start_raw_video(video_t *video, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
-			    void (*callback)(void *param, struct video_data *frame), void *param);
+			    void (*callback)(void *param, struct video_data *frame),
+			    video_output_failure_callback_t failure_callback, void *param);
 extern void stop_raw_video(video_t *video, void (*callback)(void *param, struct video_data *frame), void *param);
 
 /* ------------------------------------------------------------------------- */
@@ -625,6 +789,7 @@ struct obs_weak_ref {
 struct obs_weak_object {
 	struct obs_weak_ref ref;
 	struct obs_context_data *object;
+	bool destroy_deferred;
 };
 
 typedef void (*obs_destroy_cb)(void *obj);
@@ -723,6 +888,7 @@ static inline bool obs_weak_ref_expired(struct obs_weak_ref *ref)
 struct obs_weak_canvas {
 	struct obs_weak_ref ref;
 	struct obs_canvas *canvas;
+	bool destroy_deferred;
 };
 
 struct obs_canvas {
@@ -741,12 +907,13 @@ struct obs_canvas {
 	 * though this may change in the future. */
 	struct obs_view view;
 	struct obs_core_video_mix *mix;
+	bool destroy_pending;
 };
 
 extern obs_canvas_t *obs_create_main_canvas(void);
 extern void obs_canvas_destroy(obs_canvas_t *canvas);
-extern void obs_canvas_clear_mix(obs_canvas_t *canvas);
-extern void obs_free_canvas_mixes(void);
+extern bool obs_canvas_clear_mix(obs_canvas_t *canvas);
+extern bool obs_free_canvas_mixes(void);
 extern bool obs_canvas_has_valid_video_info(obs_canvas_t *canvas);
 extern bool obs_canvas_reset_video_internal(obs_canvas_t *canvas, struct obs_video_info *ovi);
 extern void obs_canvas_insert_source(obs_canvas_t *canvas, obs_source_t *source);
@@ -1235,12 +1402,15 @@ struct obs_output {
 	volatile bool end_data_capture_thread_active;
 	int64_t video_offsets[MAX_OUTPUT_VIDEO_ENCODERS];
 	int64_t audio_offsets[MAX_OUTPUT_AUDIO_ENCODERS];
-	int64_t highest_audio_ts;
+	int64_t highest_audio_ts[MAX_OUTPUT_AUDIO_ENCODERS];
 	int64_t highest_video_ts[MAX_OUTPUT_VIDEO_ENCODERS];
-	pthread_t end_data_capture_thread;
 	os_event_t *stopping_event;
 	pthread_mutex_t interleaved_mutex;
 	DARRAY(struct encoder_packet) interleaved_packets;
+	size_t interleaved_packet_bytes;
+	uint64_t interleaver_rejected_packets;
+	uint64_t interleaver_rejected_bytes;
+	bool interleaver_overflowed;
 	size_t interleaver_max_batch_size;
 	int stop_code;
 
@@ -1380,6 +1550,18 @@ struct obs_encoder {
 	struct obs_encoder_info orig_info;
 
 	pthread_mutex_t init_mutex;
+	pthread_mutex_t audio_stats_mutex;
+	struct obs_encoder_audio_stats audio_stats;
+	pthread_mutex_t video_stats_mutex;
+	bool video_stats_mutex_initialized;
+	/* Detached before destroy so stats readers cannot retain a dying plugin context. */
+	void *video_stats_data;
+	obs_encoder_video_pipeline_stats_cb video_stats_callback;
+	pthread_mutex_t video_packet_stats_mutex;
+	bool video_packet_stats_mutex_initialized;
+	uint64_t video_packet_packets_received, video_packet_bytes_received;
+	uint64_t video_packet_dispatches, video_packet_callback_invocations;
+	uint64_t video_packet_dispatch_time_ns_total, video_packet_dispatch_time_ns_max;
 
 	uint32_t samplerate;
 	size_t planes;
@@ -1401,6 +1583,21 @@ struct obs_encoder {
 	volatile bool active;
 	volatile bool paused;
 	bool initialized;
+
+	/* Identifies the active connection lifetime and deduplicates deferred GPU failure stops. */
+	volatile long connection_generation;
+	volatile long failure_stop_generation;
+	bool gpu_texture_cleanup_failed;
+	/* Backend cleanup may complete just before stop_gpu_encode publishes retention. */
+	bool gpu_texture_cleanup_clear_requested; /* Protected by gpu_encoder_lifecycle_mutex. */
+	bool shutdown_owner_ref_released;
+	/* The lane remains attached when backend texture cleanup must be retried. */
+	struct obs_gpu_encoder_lane *gpu_lane;
+	/* Deferred until after the backend context releases its NVENC resource registrations. */
+	struct obs_core_video_mix *gpu_pool_trim_video;
+	/* Protected by the owning video mix's gpu_encoder_mutex. */
+	bool gpu_encode_stop_pending;
+	uint64_t gpu_encode_stop_sequence;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;
@@ -1480,10 +1677,16 @@ extern void obs_encoder_add_output(struct obs_encoder *encoder, struct obs_outpu
 extern void obs_encoder_remove_output(struct obs_encoder *encoder, struct obs_output *output);
 
 extern bool start_gpu_encode(obs_encoder_t *encoder);
+extern void activate_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
+extern void request_gpu_encoder_pool_trim(struct obs_core_video_mix *video);
+extern bool obs_is_gpu_encoder_lane_thread(void);
+extern void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder);
 
 extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
+extern void send_off_encoder_packet_gpu(obs_encoder_t *encoder, bool success, bool received,
+					struct encoder_packet *pkt);
 
 void obs_encoder_destroy(obs_encoder_t *encoder);
 

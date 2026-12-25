@@ -45,6 +45,97 @@ enum obs_encoder_type {
 	OBS_ENCODER_AUDIO, /**< The encoder provides an audio codec */
 	OBS_ENCODER_VIDEO  /**< The encoder provides a video codec */
 };
+/** Cumulative measurements for the generic libobs audio-encoder path. Time values are nanoseconds. */
+struct obs_encoder_audio_stats {
+	uint64_t input_callbacks, input_samples, paused_samples;
+	uint64_t sync_wait_callbacks, sync_wait_samples;
+	uint64_t buffered_samples, peak_buffered_samples, trailing_samples_on_stop;
+	uint64_t encode_calls, encode_samples, encode_failures;
+	uint64_t encode_time_ns_total, encode_time_ns_max;
+	uint64_t packets_produced, bytes_produced, packet_dispatches, packet_callback_invocations;
+	uint64_t packet_dispatch_time_ns_total, packet_dispatch_time_ns_max;
+	uint64_t receive_callback_time_ns_total, receive_callback_time_ns_max;
+	uint64_t flush_calls, flush_packets, flush_failures, flush_drained;
+	uint64_t flush_time_ns_total, flush_time_ns_max;
+};
+
+/* Live queue and latency snapshot for asynchronous video encoders. */
+enum obs_encoder_video_pipeline_bottleneck {
+	OBS_ENCODER_VIDEO_PIPELINE_NO_PRESSURE,
+	OBS_ENCODER_VIDEO_PIPELINE_WORKER_FAILED,
+	OBS_ENCODER_VIDEO_PIPELINE_INPUT_RETENTION_FULL,
+	OBS_ENCODER_VIDEO_PIPELINE_NVENC_RING_FULL,
+	OBS_ENCODER_VIDEO_PIPELINE_SUBMISSION_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_INPUT_SURFACES_OCCUPIED,
+	OBS_ENCODER_VIDEO_PIPELINE_COMPLETION_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_POOL_EXHAUSTED,
+	OBS_ENCODER_VIDEO_PIPELINE_SHARED_GPU_QUEUE_BACKED_UP,
+	OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_POOL_EXHAUSTED,
+	OBS_ENCODER_VIDEO_PIPELINE_ENCODER_LANE_QUEUE_BACKED_UP,
+};
+
+struct obs_encoder_video_pipeline_stats {
+	bool worker_active;
+	bool output_failed;
+	bool async_completion_enabled;
+	bool iterative;
+	uint32_t input_slots_used, input_slots_capacity;
+	uint32_t deferred_slots_used, deferred_slots_capacity;
+	uint32_t submission_queue_used, submission_queue_capacity;
+	uint32_t nvenc_in_flight, nvenc_capacity, completion_pending;
+	bool completion_processing;
+	uint64_t requests_queued, submissions_accepted;
+	uint64_t packets_produced, bytes_produced;
+	uint64_t callback_failures, submission_errors, completion_timeouts;
+	uint64_t queue_dispatch_avg_us, queue_dispatch_max_us;
+	uint64_t encode_call_avg_us, encode_call_max_us;
+	uint64_t submit_completion_avg_us, submit_completion_max_us;
+	uint64_t bitstream_lock_avg_us, bitstream_lock_max_us;
+	enum obs_encoder_video_pipeline_bottleneck bottleneck;
+
+	/* Mix-wide shared texture pool; repeated on each encoder using this mix. */
+	bool shared_gpu_snapshot_valid;
+	bool shared_gpu_pool_present;
+	bool shared_gpu_overflowed;
+	bool shared_gpu_active_sequence;
+	uint32_t shared_gpu_queue_depth, shared_gpu_surface_capacity;
+	uint32_t shared_gpu_surfaces_in_use, shared_gpu_surfaces_available;
+	uint32_t shared_gpu_surfaces_retired, shared_gpu_producers, shared_gpu_active_encoders;
+	uint64_t shared_gpu_sequence_backlog;
+	uint64_t shared_gpu_fanout_avg_us, shared_gpu_fanout_max_us;
+	uint64_t shared_gpu_fanout_failures;
+	bool shared_gpu_memory_budget_valid;
+	uint64_t shared_gpu_pool_allocated_bytes, shared_gpu_pool_peak_allocated_bytes;
+	uint64_t shared_gpu_pool_budget_bytes;
+	uint64_t shared_gpu_adapter_budget_bytes, shared_gpu_adapter_usage_bytes, shared_gpu_adapter_headroom_bytes;
+	uint64_t shared_gpu_pool_allocation_count, shared_gpu_pool_release_count;
+	uint64_t shared_gpu_pool_growth_requests, shared_gpu_pool_growth_successes;
+	uint64_t shared_gpu_pool_growth_failures, shared_gpu_pool_growth_budget_denials;
+
+	/* Per-encoder isolation lane; the shared source pool is reported separately. */
+	bool lane_snapshot_valid;
+	bool lane_present;
+	bool lane_worker_active;
+	bool lane_worker_processing;
+	bool lane_overflowed;
+	bool lane_failed;
+	uint32_t lane_queue_depth, lane_queue_peak;
+	uint32_t lane_surface_capacity, lane_surfaces_in_use;
+	uint32_t lane_surfaces_available, lane_surfaces_retired;
+	uint32_t lane_dispatch_references;
+	uint64_t lane_dispatched_sequence, lane_completed_sequence;
+	uint64_t lane_callback_avg_us, lane_callback_max_us;
+	uint64_t lane_dispatch_failures, lane_queue_saturations, lane_callback_failures;
+
+	/* Core packet handoff, after NVENC has produced the packet. */
+	bool core_video_snapshot_valid;
+	uint64_t core_video_packets_received, core_video_bytes_received;
+	uint64_t core_video_packet_dispatches, core_video_callback_invocations;
+	uint64_t core_video_dispatch_avg_us, core_video_dispatch_max_us;
+};
+
+typedef bool (*obs_encoder_video_pipeline_stats_cb)(void *data,
+						    struct obs_encoder_video_pipeline_stats *stats);
 
 /* encoder_packet_time is used for timestamping events associated
  * with each video frame. This is useful for deriving absolute
@@ -141,6 +232,7 @@ struct encoder_packet {
 
 	/** Encoder from which the track originated from */
 	obs_encoder_t *encoder;
+
 };
 
 /** Encoder input frame */
@@ -183,6 +275,22 @@ struct encoder_texture {
 	uint32_t handle;
 	/** Textures, length determined by format */
 	struct gs_texture *tex[4];
+	/**
+	 * Core-issued token for asynchronous GPU input ownership. An encoder that
+	 * opts into async_texture_release returns this token with
+	 * obs_encoder_release_gpu_texture() only after the device no longer reads
+	 * the input texture.
+	 */
+	uint64_t lease_id;
+	/**
+	 * Borrowed native D3D11 interfaces for the same opened resource used by
+	 * libobs's GPU dispatcher. They are valid for the lifetime of this input
+	 * lease. A plugin retaining either interface beyond the callback must
+	 * AddRef it and Release that reference after its registration is removed.
+	 * These are NULL outside the Windows D3D11 GPU-texture path.
+	 */
+	void *d3d11_texture;
+	void *d3d11_keyed_mutex;
 };
 
 /**
@@ -340,11 +448,19 @@ struct obs_encoder_info {
 	 */
 	obs_properties_t *(*get_properties2)(void *data, void *type_data);
 
+	/**
+	 * Encodes a shared texture. texture_returned is set only after the
+	 * encoder has completed the input-texture handoff and the producer may
+	 * safely acquire the next key. It is independent of encode success:
+	 * encoding may fail after the texture has been returned.
+	 */
 	bool (*encode_texture)(void *data, uint32_t handle, int64_t pts, uint64_t lock_key, uint64_t *next_key,
-			       struct encoder_packet *packet, bool *received_packet);
+			       struct encoder_packet *packet, bool *received_packet, bool *texture_returned);
 
+	/* Legacy shared-texture callback with the same ownership contract. */
 	bool (*encode_texture2)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
-				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet);
+				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+				bool *texture_returned);
 
 	/** Audio encoder only: Returns padding, in samples, that must be skipped at the start of the stream. */
 	uint32_t (*get_priming_samples)(void *data);
@@ -361,6 +477,49 @@ struct obs_encoder_info {
 	 * @return                       true on success, false on failure.
 	 */
 	bool (*flush)(void *data, struct encoder_packet *packet, bool *received_packet);
+
+	/**
+	 * Called after this encoder has stopped receiving shared-texture callbacks,
+	 * before libobs can destroy the producer texture pool. Release any external
+	 * API registrations that still reference those textures.
+	 */
+	bool (*stop_texture_encode)(void *data);
+
+	/**
+	 * Extended shared-texture callback. frame_submitted is true only when
+	 * the current input was accepted into the encoder's bounded input queue.
+	 * A successful callback may return texture ownership without submitting
+	 * a frame when temporary backpressure prevents accepting more input.
+	 * This extension is appended to preserve existing encoder-info layouts.
+	 */
+	bool (*encode_texture3)(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
+				uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+				bool *texture_returned, bool *frame_submitted);
+
+	/**
+	 * The encoder consumes only encoder_texture.handle and does not require
+	 * encoder_texture.tex[] wrappers. This permits the core to create and
+	 * retain native shared D3D11 lane textures without allocating GS wrappers
+	 * on the output-start thread. Appended for encoder-info ABI compatibility.
+	 */
+	bool texture_handle_only;
+
+	/**
+	 * The encoder may retain a shared GPU input texture after encode_texture3
+	 * returns. It must complete or retire every accepted lease through
+	 * obs_encoder_release_gpu_texture() before the backend is destroyed.
+	 * Appended to preserve older encoder-info layouts.
+	 */
+	bool async_texture_release;
+
+	/**
+	 * Called after a GPU lane stops accepting input and drains its queued
+	 * callbacks, but before libobs joins the lane worker. Encoders retaining
+	 * input textures can submit EOS and wait for completion here so the lane
+	 * leases are returned before the worker is joined.
+	 */
+	bool (*drain_texture_encode)(void *data);
+
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);

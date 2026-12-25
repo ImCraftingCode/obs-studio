@@ -24,6 +24,8 @@
 #include "obs.h"
 #include "obs-internal.h"
 
+static void obs_free_render_textures(struct obs_core_video_mix *video);
+
 struct obs_core *obs = NULL;
 
 static THREAD_LOCAL bool is_ui_thread = false;
@@ -40,7 +42,8 @@ static inline void make_video_info(struct video_output_info *vi, struct obs_vide
 	vi->height = ovi->output_height;
 	vi->range = ovi->range;
 	vi->colorspace = ovi->colorspace;
-	vi->cache_size = 6;
+	/* media-io applies its 192 MiB per-output retention budget. */
+	vi->cache_size = 64;
 }
 
 static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
@@ -602,11 +605,19 @@ static inline void set_video_matrix(struct obs_core_video_mix *video, struct vid
 	memcpy(video->color_matrix, &mat, sizeof(float) * 16);
 }
 
+extern bool init_gpu_encoding(struct obs_core_video_mix *video);
+extern bool stop_gpu_encoding_thread(struct obs_core_video_mix *video);
+extern void free_gpu_encoding(struct obs_core_video_mix *video);
+
 static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_mix *video)
 {
 	struct video_output_info vi;
 
 	pthread_mutex_init_value(&video->gpu_encoder_mutex);
+	pthread_mutex_init_value(&video->gpu_encoder_lifecycle_mutex);
+	video->gpu_encoder_mutex_initialized = false;
+	video->gpu_encoder_lifecycle_mutex_initialized = false;
+	video->gpu_encoder_cond_initialized = false;
 
 	make_video_info(&vi, ovi);
 	video->ovi = *ovi;
@@ -642,6 +653,23 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 
 	if (pthread_mutex_init(&video->gpu_encoder_mutex, NULL) < 0)
 		return OBS_VIDEO_FAIL;
+	video->gpu_encoder_mutex_initialized = true;
+
+	if (pthread_mutex_init(&video->gpu_encoder_lifecycle_mutex, NULL) < 0) {
+		pthread_mutex_destroy(&video->gpu_encoder_mutex);
+		video->gpu_encoder_mutex_initialized = false;
+		return OBS_VIDEO_FAIL;
+	}
+	video->gpu_encoder_lifecycle_mutex_initialized = true;
+
+	if (pthread_cond_init(&video->gpu_encoder_cond, NULL) != 0) {
+		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
+		video->gpu_encoder_lifecycle_mutex_initialized = false;
+		pthread_mutex_destroy(&video->gpu_encoder_mutex);
+		video->gpu_encoder_mutex_initialized = false;
+		return OBS_VIDEO_FAIL;
+	}
+	video->gpu_encoder_cond_initialized = true;
 
 	gs_enter_context(obs->video.graphics);
 
@@ -654,6 +682,20 @@ static int obs_init_video_mix(struct obs_video_info *ovi, struct obs_core_video_
 		return OBS_VIDEO_FAIL;
 	}
 
+#ifdef _WIN32
+	/*
+	 * Only mixes that can actually supply shared NV12/P010 textures need the
+	 * GPU encoder scheduler. Prepare its bounded source/lane pools before an
+	 * output is started, so the recording-start path only leases surfaces.
+	 */
+	if (video->using_nv12_tex || video->using_p010_tex) {
+		video->gpu_encoder_preinitialized = init_gpu_encoding(video);
+		if (!video->gpu_encoder_preinitialized)
+			blog(LOG_WARNING,
+			     "GPU encoder dispatcher preinitialization failed; shared-texture encoders will be unavailable for this video mix.");
+	}
+#endif
+
 	gs_leave_context();
 
 	return OBS_VIDEO_SUCCESS;
@@ -663,6 +705,17 @@ struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi)
 {
 	struct obs_core_video_mix *video = bzalloc(sizeof(struct obs_core_video_mix));
 	if (obs_init_video_mix(ovi, video) != OBS_VIDEO_SUCCESS) {
+		if (video->video) {
+			video_output_close(video->video);
+			video->video = NULL;
+		}
+		obs_free_render_textures(video);
+		if (video->gpu_encoder_cond_initialized)
+			pthread_cond_destroy(&video->gpu_encoder_cond);
+		if (video->gpu_encoder_lifecycle_mutex_initialized)
+			pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
+		if (video->gpu_encoder_mutex_initialized)
+			pthread_mutex_destroy(&video->gpu_encoder_mutex);
 		bfree(video);
 		video = NULL;
 	}
@@ -697,6 +750,15 @@ static int obs_init_video(struct obs_video_info *ovi)
 	struct obs_core_video *video = &obs->video;
 	video->video_frame_interval_ns = util_mul_div64(1000000000ULL, ovi->fps_den, ovi->fps_num);
 	video->video_half_frame_interval_ns = util_mul_div64(500000000ULL, ovi->fps_den, ovi->fps_num);
+
+	if (!video->performance_mutex_initialized) {
+		if (pthread_mutex_init(&video->performance_mutex, NULL) < 0)
+			return OBS_VIDEO_FAIL;
+		video->performance_mutex_initialized = true;
+	}
+	pthread_mutex_lock(&video->performance_mutex);
+	video->performance_stats = (struct obs_video_performance_stats){0};
+	pthread_mutex_unlock(&video->performance_mutex);
 
 	if (pthread_mutex_init(&video->task_mutex, NULL) < 0)
 		return OBS_VIDEO_FAIL;
@@ -779,7 +841,10 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 #endif
 	}
 
-	gs_texture_destroy(video->render_texture);
+	if (video->render_texture) {
+		gs_texture_destroy(video->render_texture);
+		video->render_texture = NULL;
+	}
 
 	for (size_t c = 0; c < NUM_CHANNELS; c++) {
 		if (video->convert_textures[c]) {
@@ -792,15 +857,55 @@ static void obs_free_render_textures(struct obs_core_video_mix *video)
 		}
 	}
 
-	gs_texture_destroy(video->output_texture);
+	if (video->output_texture) {
+		gs_texture_destroy(video->output_texture);
+		video->output_texture = NULL;
+	}
 	video->render_texture = NULL;
-	video->output_texture = NULL;
 
 	gs_leave_context();
 }
 
-void obs_free_video_mix(struct obs_core_video_mix *video)
+bool obs_free_video_mix(struct obs_core_video_mix *video)
 {
+	/*
+	 * A live lane can still be present in a dispatcher snapshot, so retain the
+	 * entire mix and leave the dispatcher running in that case. Retired lanes
+	 * have already been unlinked and have no dispatcher references; stop the
+	 * mix-owned dispatcher after it drains accepted source descriptors, but
+	 * retain all texture and synchronization resources until backend cleanup
+	 * succeeds. This prevents an idle worker from surviving OBS teardown.
+	 */
+	const bool active_gpu_lanes = video->gpu_encoder_lanes.num != 0;
+	const bool retained_gpu_resources =
+		video->gpu_encoder_retired_lanes.num != 0 || video->gpu_encoder_cleanup_failed;
+	if (active_gpu_lanes || retained_gpu_resources) {
+		/*
+		 * A first teardown attempt can stop the dispatcher while retaining the
+		 * source/lane pools for a backend unregister retry. Keep the mix alive,
+		 * but remember that the dispatcher may already be stopped. A later
+		 * cleanup retry will reach the common pool-release block below.
+		 */
+		if (!active_gpu_lanes && video->gpu_encode_thread_initialized &&
+		    !stop_gpu_encoding_thread(video))
+			blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+		blog(LOG_ERROR,
+		     "Retaining a video mix because GPU encoder lanes or external texture registrations remain active.");
+		return false;
+	}
+
+	/* A dispatcher may have been stopped by a previous retained-resource
+	 * shutdown attempt. Always release its remaining pool on the final retry. */
+	if (video->gpu_encode_thread_initialized && !stop_gpu_encoding_thread(video)) {
+		blog(LOG_ERROR, "Retaining a video mix because its GPU dispatcher did not stop cleanly.");
+		return false;
+	}
+	obs_enter_graphics();
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	free_gpu_encoding(video);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	obs_leave_graphics();
+
 	if (video->video) {
 		video_output_close(video->video);
 		video->video = NULL;
@@ -814,30 +919,54 @@ void obs_free_video_mix(struct obs_core_video_mix *video)
 		memset(video->textures_copied, 0, sizeof(video->textures_copied));
 		video->texture_converted = false;
 
-		pthread_mutex_destroy(&video->gpu_encoder_mutex);
-		pthread_mutex_init_value(&video->gpu_encoder_mutex);
-		da_free(video->gpu_encoders);
-
-		video->gpu_encoder_active = 0;
-		video->cur_texture = 0;
 	}
+
+	if (video->gpu_encoder_cond_initialized) {
+		pthread_cond_destroy(&video->gpu_encoder_cond);
+		video->gpu_encoder_cond_initialized = false;
+	}
+	if (video->gpu_encoder_lifecycle_mutex_initialized) {
+		pthread_mutex_destroy(&video->gpu_encoder_lifecycle_mutex);
+		video->gpu_encoder_lifecycle_mutex_initialized = false;
+	}
+	if (video->gpu_encoder_mutex_initialized) {
+		pthread_mutex_destroy(&video->gpu_encoder_mutex);
+		video->gpu_encoder_mutex_initialized = false;
+	}
+	da_free(video->gpu_encoders);
+	da_free(video->gpu_encoder_lanes);
+	da_free(video->gpu_encoder_retired_lanes);
+
+	video->gpu_encoder_active = 0;
+	video->cur_texture = 0;
+	if (video->canvas && video->canvas->mix == video)
+		video->canvas->mix = NULL;
 	bfree(video);
+	return true;
 }
 
-static void obs_free_video(void)
+static bool obs_free_video(void)
 {
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	size_t num_views = 0;
+	size_t retained_mixes = 0;
 	for (size_t i = 0; i < obs->video.mixes.num; i++) {
 		struct obs_core_video_mix *video = obs->video.mixes.array[i];
 		if (video && video->view)
 			num_views++;
-		obs_free_video_mix(video);
-		obs->video.mixes.array[i] = NULL;
+		if (video && !obs_free_video_mix(video))
+			obs->video.mixes.array[retained_mixes++] = video;
 	}
-	da_free(obs->video.mixes);
+	obs->video.mixes.num = retained_mixes;
 	if (num_views > 0)
 		blog(LOG_WARNING, "Number of remaining views: %ld", num_views);
+	if (retained_mixes) {
+		blog(LOG_ERROR, "Retaining %zu video mix(es); GPU resources have not reached a safe destruction boundary.",
+		     retained_mixes);
+		pthread_mutex_unlock(&obs->video.mixes_mutex);
+		return false;
+	}
+	da_free(obs->video.mixes);
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 
 	pthread_mutex_destroy(&obs->video.mixes_mutex);
@@ -854,6 +983,7 @@ static void obs_free_video(void)
 	pthread_mutex_destroy(&obs->video.task_mutex);
 	pthread_mutex_init_value(&obs->video.task_mutex);
 	deque_free(&obs->video.tasks);
+	return true;
 }
 
 static void obs_free_graphics(void)
@@ -1042,7 +1172,7 @@ void obs_main_view_free(struct obs_view *view)
 			blog(LOG_INFO, "\t%d " #type "(s) were remaining", unfreed); \
 	} while (false)
 
-static void obs_free_data(void)
+static bool obs_free_data(void)
 {
 	struct obs_core_data *data = &obs->data;
 
@@ -1050,18 +1180,63 @@ static void obs_free_data(void)
 
 	blog(LOG_INFO, "Freeing OBS context data");
 
-	/* Free main canvas */
-	obs_canvas_release(data->main_canvas);
+	/* Release the core's main-canvas owner reference exactly once. If its
+	 * destruction is deferred, the UUID registry below owns the retry path. */
+	if (data->main_canvas) {
+		obs_canvas_t *main_canvas = data->main_canvas;
+		data->main_canvas = NULL;
+		obs_canvas_release(main_canvas);
+	}
 
 	FREE_OBS_LINKED_LIST(output);
-	FREE_OBS_LINKED_LIST(encoder);
+
+	/*
+	 * Encoders can retain a strong reference while a GPU lane is completing
+	 * backend cleanup. Release OBS's owner reference instead of forcibly
+	 * destroying the object; if it remains registered, keep every core
+	 * registry/mutex alive so the retained lane can still finish safely.
+	 */
+	while (data->first_encoder) {
+		struct obs_encoder *encoder = data->first_encoder;
+		if (!encoder->shutdown_owner_ref_released) {
+			encoder->shutdown_owner_ref_released = true;
+			obs_encoder_release(encoder);
+		}
+		if (data->first_encoder == encoder) {
+			blog(LOG_ERROR,
+			     "OBS shutdown deferred because encoder '%s' is still retained by a GPU worker or backend cleanup.",
+			     encoder->context.name);
+			/* Drain work queued by output teardown before allowing a retry. */
+			os_task_queue_wait(obs->destruction_task_thread);
+			data->valid = true;
+			return false;
+		}
+	}
+
 	FREE_OBS_LINKED_LIST(display);
 	FREE_OBS_LINKED_LIST(service);
 
 	FREE_OBS_HASH_TABLE(hh, &data->public_sources, source);
 	FREE_OBS_HASH_TABLE(hh_uuid, &data->sources, source);
-	FREE_OBS_HASH_TABLE(hh, &data->named_canvases, canvas);
-	FREE_OBS_HASH_TABLE(hh_uuid, &data->canvases, canvas);
+
+	/* Canvas destruction can be deferred while a GPU mix retains its view.
+	 * Do not destroy canvases_mutex or discard either hash table until all
+	 * canvas-owned mixes have crossed the successful teardown boundary. */
+	struct obs_context_data *ctx, *tmp;
+	HASH_ITER(hh_uuid, (struct obs_context_data *)data->canvases, ctx, tmp) {
+		obs_canvas_t *canvas = (obs_canvas_t *)ctx;
+		if (canvas->destroy_pending)
+			obs_canvas_release(canvas);
+		else
+			obs_canvas_destroy(canvas);
+	}
+	if (data->canvases || data->named_canvases) {
+		blog(LOG_ERROR, "OBS shutdown deferred because one or more canvases still own retained GPU video mixes.");
+		/* Source destruction is asynchronous and can still reference canvases. */
+		os_task_queue_wait(obs->destruction_task_thread);
+		data->valid = true;
+		return false;
+	}
 
 	os_task_queue_wait(obs->destruction_task_thread);
 
@@ -1082,6 +1257,7 @@ static void obs_free_data(void)
 		bfree(data->protocols.array[i]);
 	da_free(data->protocols);
 	da_free(data->sources_to_tick);
+	return true;
 }
 
 static const char *obs_signals[] = {
@@ -1392,6 +1568,30 @@ void obs_shutdown(void)
 
 	obs_wait_for_destroy_queue();
 
+	stop_video();
+	stop_audio();
+	stop_hotkeys();
+
+	/*
+	 * Destroy data objects and their encoders while plugin code is still
+	 * loaded. A GPU lane may retain an encoder reference after an unregister
+	 * failure; in that case stop shutdown before unloading the backend module
+	 * or destroying the registries that its cleanup callback still needs.
+	 */
+	if (!obs_free_data()) {
+		blog(LOG_ERROR, "OBS shutdown retained its core context until GPU encoder cleanup can complete.");
+		return;
+	}
+	obs_free_audio();
+	if (!obs_free_video()) {
+		blog(LOG_ERROR,
+		     "OBS shutdown retained its core context because GPU encoder resources could not be released safely.");
+		return;
+	}
+
+	/* Only free registered plugin type data after every object that can call
+	 * those callbacks has been destroyed successfully. Modules remain loaded
+	 * until after this block. */
 	for (size_t i = 0; i < obs->source_types.num; i++) {
 		struct obs_source_info *item = &obs->source_types.array[i];
 		if (item->type_data && item->free_type_data)
@@ -1421,10 +1621,6 @@ void obs_shutdown(void)
 	da_free(obs->filter_types);
 	da_free(obs->transition_types);
 
-	stop_video();
-	stop_audio();
-	stop_hotkeys();
-
 	module = obs->first_module;
 	while (module) {
 		struct obs_module *next = module->next;
@@ -1441,9 +1637,6 @@ void obs_shutdown(void)
 	}
 	obs->first_disabled_module = NULL;
 
-	obs_free_data();
-	obs_free_audio();
-	obs_free_video();
 	os_task_queue_destroy(obs->destruction_task_thread);
 	obs_free_hotkeys();
 	obs_free_graphics();
@@ -1472,6 +1665,10 @@ void obs_shutdown(void)
 
 	bfree(obs->module_config_path);
 	bfree(obs->locale);
+	if (obs->video.performance_mutex_initialized) {
+		pthread_mutex_destroy(&obs->video.performance_mutex);
+		obs->video.performance_mutex_initialized = false;
+	}
 	bfree(obs);
 	obs = NULL;
 	bfree(cmdline_args.argv);
@@ -1540,8 +1737,14 @@ int obs_reset_video(struct obs_video_info *ovi)
 		return OBS_VIDEO_INVALID_PARAM;
 
 	stop_video();
-	obs_free_canvas_mixes();
-	obs_free_video();
+	if (!obs_free_canvas_mixes()) {
+		blog(LOG_ERROR, "Video reset aborted because one or more canvas mixes still own unreleased GPU resources.");
+		return OBS_VIDEO_FAIL;
+	}
+	if (!obs_free_video()) {
+		blog(LOG_ERROR, "Video reset aborted because a GPU encoder mix still owns resources that cannot be released safely.");
+		return OBS_VIDEO_FAIL;
+	}
 
 	/* align to multiple-of-two and SSE alignment sizes */
 	ovi->output_width &= 0xFFFFFFFC;
@@ -1850,6 +2053,12 @@ void obs_set_output_source(uint32_t channel, obs_source_t *source)
 
 void obs_enum_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	/* Module unload runs after obs_free_data() on the GPU-safe shutdown path.
+	 * The registries and their mutexes are no longer available at that point;
+	 * plugins that enumerate during unload must observe an empty registry. */
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_source_t *source;
 
 	pthread_mutex_lock(&obs->data.sources_mutex);
@@ -1878,6 +2087,9 @@ void obs_enum_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 
 void obs_canvas_enum_scenes(obs_canvas_t *canvas, bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !canvas || !enum_proc)
+		return;
+
 	obs_source_t *source;
 
 	pthread_mutex_lock(&canvas->sources_mutex);
@@ -1901,6 +2113,9 @@ void obs_canvas_enum_scenes(obs_canvas_t *canvas, bool (*enum_proc)(void *, obs_
 
 void obs_enum_scenes(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !obs->data.main_canvas || !enum_proc)
+		return;
+
 	obs_canvas_enum_scenes(obs->data.main_canvas, enum_proc, param);
 }
 
@@ -1947,26 +2162,41 @@ static inline void obs_enum_uuid(void *pstart, pthread_mutex_t *mutex, void *pro
 
 void obs_enum_all_sources(bool (*enum_proc)(void *, obs_source_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum_uuid(&obs->data.sources, &obs->data.sources_mutex, enum_proc, param);
 }
 
 void obs_enum_outputs(bool (*enum_proc)(void *, obs_output_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_output, &obs->data.outputs_mutex, enum_proc, param);
 }
 
 void obs_enum_encoders(bool (*enum_proc)(void *, obs_encoder_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_encoder, &obs->data.encoders_mutex, enum_proc, param);
 }
 
 void obs_enum_services(bool (*enum_proc)(void *, obs_service_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	obs_enum(&obs->data.first_service, &obs->data.services_mutex, enum_proc, param);
 }
 
 void obs_enum_canvases(bool (*enum_proc)(void *, obs_canvas_t *), void *param)
 {
+	if (!obs || !obs->data.valid || !enum_proc)
+		return;
+
 	struct obs_context_data *start = (struct obs_context_data *)obs->data.named_canvases;
 	struct obs_context_data *context, *tmp;
 
@@ -3101,6 +3331,20 @@ uint32_t obs_get_lagged_frames(void)
 	return obs->video.lagged_frames;
 }
 
+void obs_get_video_performance_stats(struct obs_video_performance_stats *stats)
+{
+	if (!stats)
+		return;
+
+	*stats = (struct obs_video_performance_stats){0};
+	if (!obs || !obs->video.performance_mutex_initialized)
+		return;
+
+	pthread_mutex_lock(&obs->video.performance_mutex);
+	*stats = obs->video.performance_stats;
+	pthread_mutex_unlock(&obs->video.performance_mutex);
+}
+
 struct obs_core_video_mix *get_mix_for_video(video_t *v)
 {
 	struct obs_core_video_mix *result = NULL;
@@ -3120,14 +3364,15 @@ struct obs_core_video_mix *get_mix_for_video(video_t *v)
 }
 
 void start_raw_video(video_t *v, const struct video_scale_info *conversion, uint32_t frame_rate_divisor,
-		     void (*callback)(void *param, struct video_data *frame), void *param)
+		     void (*callback)(void *param, struct video_data *frame),
+		     video_output_failure_callback_t failure_callback, void *param)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(v);
 
 	// TODO: Make affected outputs use views/canvasses, and revert this later.
 	// https://github.com/obsproject/obs-studio/pull/12379
 	// https://github.com/obsproject/obs-studio/issues/12366
-	if (video_output_connect2(v, conversion, frame_rate_divisor, callback, param) && video)
+	if (video_output_connect3(v, conversion, frame_rate_divisor, callback, failure_callback, param) && video)
 		os_atomic_inc_long(&video->raw_active);
 }
 
@@ -3138,7 +3383,7 @@ void stop_raw_video(video_t *v, void (*callback)(void *param, struct video_data 
 	// TODO: Make affected outputs use views/canvasses, and revert this later.
 	// https://github.com/obsproject/obs-studio/pull/12379
 	// https://github.com/obsproject/obs-studio/issues/12366
-	if (video_output_disconnect2(v, callback, param) && video)
+	if (video_output_disconnect3(v, callback, param, true) && video)
 		os_atomic_dec_long(&video->raw_active);
 }
 
@@ -3152,7 +3397,7 @@ void obs_add_raw_video_callback2(const struct video_scale_info *conversion, uint
 				 void (*callback)(void *param, struct video_data *frame), void *param)
 {
 	struct obs_core_video_mix *video = obs->data.main_canvas->mix;
-	start_raw_video(video->video, conversion, frame_rate_divisor, callback, param);
+	start_raw_video(video->video, conversion, frame_rate_divisor, callback, NULL, param);
 }
 
 void obs_remove_raw_video_callback(void (*callback)(void *param, struct video_data *frame), void *param)
@@ -3197,60 +3442,751 @@ obs_data_t *obs_get_private_data(void)
 }
 
 extern bool init_gpu_encoding(struct obs_core_video_mix *video);
-extern void stop_gpu_encoding_thread(struct obs_core_video_mix *video);
+extern bool stop_gpu_encoding_thread(struct obs_core_video_mix *video);
 extern void free_gpu_encoding(struct obs_core_video_mix *video);
+extern struct obs_gpu_encoder_lane *create_gpu_encoder_lane(struct obs_core_video_mix *video,
+						      obs_encoder_t *encoder);
+extern void gpu_encoder_lane_activate(struct obs_gpu_encoder_lane *lane);
+extern void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane);
+extern bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane);
+extern obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane);
+/* Caller holds video->gpu_encoder_mutex while taking this coherent snapshot. */
+extern void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, const char *reason);
+
+static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane *lane)
+{
+	/* Preallocated Windows lanes transfer safe surfaces back to the pool and
+	 * defer retired-surface destruction until mix teardown. */
+	return lane && !lane->preallocated_pool;
+}
+
+/* Caller holds gpu_encoder_mutex. Reset only between fully drained recordings. */
+static bool reset_gpu_encoder_recording_stats_locked(struct obs_core_video_mix *video)
+{
+	if (!video || video->gpu_encoder_lanes.num || video->gpu_encoder_producers ||
+	    video->gpu_encoder_dispatching || video->gpu_encoder_queue.size ||
+	    video->gpu_encoder_completed_sequence != video->gpu_encoder_next_sequence)
+		return false;
+
+	video->gpu_encoder_next_sequence = 0;
+	video->gpu_encoder_completed_sequence = 0;
+	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_active_since_ns = 0;
+	video->gpu_encoder_fanout_time_ns_total = 0;
+	video->gpu_encoder_fanout_time_ns_max = 0;
+	video->gpu_encoder_fanout_samples = 0;
+	video->gpu_encoder_fanout_failures = 0;
+	video->gpu_encoder_source_backpressure_drops = 0;
+	video->gpu_encoder_source_coalesced_intervals = 0;
+	video->gpu_encoder_source_lane_reserve_loans = 0;
+	video->gpu_encoder_source_backpressure_last_ns = 0;
+	video->gpu_encoder_source_frames_abandoned = 0;
+	video->gpu_encoder_source_first_abandoned_sequence = 0;
+	video->gpu_encoder_source_last_abandoned_sequence = 0;
+	video->gpu_encoder_source_fanout_failures = 0;
+	video->gpu_encoder_failure_reported = false;
+	return true;
+}
 
 bool start_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
 	bool success = true;
+	bool graphics_entered = false;
+#ifndef _WIN32
+	bool initialized_here = false;
+#endif
 
-	obs_enter_graphics();
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-
-	if (!video->gpu_encoders.num)
-		success = init_gpu_encoding(video);
-	if (success)
-		da_push_back(video->gpu_encoders, &encoder);
-	else
-		free_gpu_encoding(video);
-
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	obs_leave_graphics();
-
-	if (success) {
-		os_atomic_inc_long(&video->gpu_encoder_active);
-		video_output_inc_texture_encoders(video->video);
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	if (video->gpu_encoder_teardown) {
+		obs_encoder_set_last_error(encoder,
+					   "The GPU encoder scheduler is completing a previous shutdown. Restart after it finishes.");
+		success = false;
+	} else if (video->gpu_encoder_cleanup_failed) {
+		obs_encoder_set_last_error(encoder,
+					   "The previous GPU encoder could not release its shared texture resources safely.");
+		blog(LOG_ERROR, "Refusing GPU texture encoder restart because prior shared texture cleanup failed.");
+		success = false;
 	}
 
+#ifdef _WIN32
+	/*
+	 * The shared source and lane pools are initialized with the video mix,
+	 * before the UI can start an output. Do not fall back to allocating them
+	 * on the synchronous output-start path if initialization failed.
+	 */
+	if (success && (!video->gpu_encoder_preinitialized || !video->gpu_encode_thread_initialized ||
+			   video->gpu_encode_thread_exited)) {
+		obs_encoder_set_last_error(
+			encoder, "The D3D11 GPU dispatcher could not be initialized during video-mix setup.");
+		success = false;
+	}
+
+	/*
+	 * A source-pool overflow is recoverable only after every accepted sequence
+	 * has been dispatched and all original source surfaces have returned. A
+	 * retired source texture means the mix no longer has its promised capacity;
+	 * require the mix to be recreated instead of silently starting with less.
+	 */
+	if (success && os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		const size_t available =
+			video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame);
+		const bool drained = !video->gpu_encoder_lanes.num && !video->gpu_encoder_retired_lanes.num &&
+				     !video->gpu_encoder_producers && !video->gpu_encoder_dispatching &&
+				     video->gpu_encoder_queue.size == 0 && video->gpu_encoder_retired_queue.size == 0 &&
+				     available == video->gpu_encoder_source_capacity &&
+				     video->gpu_encoder_completed_sequence == video->gpu_encoder_next_sequence;
+		if (drained) {
+			os_atomic_set_bool(&video->gpu_encoder_overflowed, false);
+			video->gpu_encoder_failure_reported = false;
+		} else {
+			obs_encoder_set_last_error(
+				encoder,
+				"A previous GPU source-pool overflow did not recover every accepted frame and source texture. Recreate the video mix before starting another recording.");
+			success = false;
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
+#else
+	if (success) {
+		obs_enter_graphics();
+		graphics_entered = true;
+	}
+#endif
+
+	/*
+	 * Begin a fresh accounting epoch only after the previous recording's source
+	 * descriptors have drained. Sequence IDs are local to one recording, which
+	 * keeps accepted/drop counts and final stop summaries directly comparable.
+	 */
+	if (success) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (!video->gpu_encoder_lanes.num && !reset_gpu_encoder_recording_stats_locked(video)) {
+			obs_encoder_set_last_error(
+				encoder, "The previous GPU recording has not completed its source-texture drain boundary.");
+			success = false;
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	}
+
+	/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
+
+#ifndef _WIN32
+	if (success && !video->gpu_encode_thread_initialized) {
+		/* No encoders are active yet, so this initialization does not contend
+		 * with frame publication. Keep it outside gpu_encoder_mutex. */
+		success = init_gpu_encoding(video);
+		initialized_here = success;
+	}
+#endif
+
+	/*
+	 * Keep lifecycle ownership to serialize start/stop, but do not hold the
+	 * scheduler mutex while creating a worker or leasing lane surfaces. On
+	 * Windows the lane surfaces are already allocated with the video mix.
+	 */
+	struct obs_gpu_encoder_lane *lane = success ? create_gpu_encoder_lane(video, encoder) : NULL;
+	if (lane) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		encoder->gpu_lane = lane;
+		encoder->gpu_encode_stop_pending = false;
+		encoder->gpu_encode_stop_sequence = 0;
+		da_push_back(video->gpu_encoder_lanes, &lane);
+		da_push_back(video->gpu_encoders, &encoder);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	} else if (success) {
+		success = false;
+	}
+
+	if (graphics_entered)
+		obs_leave_graphics();
+
+	/* A failed first-lane allocation on non-Windows must not leave an idle
+	 * dispatcher or source pool resident. The Windows dispatcher is mix-owned
+	 * and intentionally remains initialized after one lane allocation fails. */
+#ifndef _WIN32
+	if (!success && initialized_here) {
+		if (stop_gpu_encoding_thread(video)) {
+			obs_enter_graphics();
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			free_gpu_encoding(video);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
+		} else {
+			video->gpu_encoder_dispatcher_cleanup_failed = true;
+			video->gpu_encoder_cleanup_failed = true;
+			video->gpu_encoder_teardown = true;
+		}
+	}
+#endif
+
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
 	return success;
+}
+bool obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
+{
+	if (!obs_encoder_valid(encoder, "obs_encoder_clear_gpu_texture_cleanup_failure") ||
+	    encoder->info.type != OBS_ENCODER_VIDEO)
+		return false;
+
+	/* A failed encoder-only mix may already be detached from encoder->media. */
+	struct obs_gpu_encoder_lane *retained_lane = encoder->gpu_lane;
+	struct obs_core_video_mix *video =
+		retained_lane ? retained_lane->video : (encoder->media ? get_mix_for_video(encoder->media) : NULL);
+	if (!video)
+		return encoder->gpu_lane == NULL;
+	obs_canvas_t *retained_canvas = video->canvas;
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	obs_encoder_t *lane_encoder_ref = NULL;
+
+	bool stop_pending = false;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	stop_pending = encoder->gpu_encode_stop_pending;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	if (stop_pending) {
+		encoder->gpu_texture_cleanup_clear_requested = true;
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return false;
+	}
+	if (!encoder->gpu_texture_cleanup_failed) {
+		const bool released = encoder->gpu_lane == NULL;
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return released;
+	}
+	encoder->gpu_texture_cleanup_clear_requested = false;
+	if (encoder->gpu_texture_cleanup_failed) {
+		struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+		bool lane_thread_started = false;
+		if (lane) {
+			pthread_mutex_lock(&lane->mutex);
+			lane_thread_started = lane->thread_started;
+			pthread_mutex_unlock(&lane->mutex);
+		}
+		if (lane_thread_started) {
+			/* The lane has not completed its worker join/detach boundary.
+			 * Do not clear the failure or sever the recovery reference. */
+			blog(LOG_ERROR, "Retaining encoder lane '%s' because its worker join is incomplete.",
+			     encoder->context.name);
+			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+			return false;
+		}
+
+		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
+		if (graphics_cleanup)
+			obs_enter_graphics();
+		if (lane) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			da_erase_item(video->gpu_encoder_retired_lanes, &lane);
+			encoder->gpu_lane = NULL;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			lane_encoder_ref = destroy_gpu_encoder_lane(video, lane);
+		}
+
+		encoder->gpu_texture_cleanup_failed = false;
+		if (video->gpu_encoder_cleanup_failures) {
+			video->gpu_encoder_cleanup_failures--;
+		} else {
+			blog(LOG_ERROR, "GPU texture cleanup failure accounting underflow for encoder '%s'.",
+			     encoder->context.name);
+		}
+		video->gpu_encoder_cleanup_failed = video->gpu_encoder_cleanup_failures != 0 ||
+						 video->gpu_encoder_dispatcher_cleanup_failed;
+
+		/* The source pool and dispatcher device back every retired lane. Release
+		 * them only after every backend has confirmed that its registrations are gone. */
+		if (!video->gpu_encoder_cleanup_failed && !video->gpu_encoder_lanes.num &&
+		    !video->gpu_encoder_retired_lanes.num && !video->gpu_encode_thread_initialized &&
+		    video->gpu_encoder_mutex_initialized) {
+			/*
+			 * The dispatcher can already have been stopped by a deferred mix
+			 * teardown. Its remaining source and retired-lane surfaces are GS
+			 * resources and must still be released with the graphics context
+			 * current, even when the individual lane used native D3D11 handles.
+			 */
+			obs_enter_graphics();
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			free_gpu_encoding(video);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
+		}
+		if (graphics_cleanup)
+			obs_leave_graphics();
+	}
+
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	/* The lane's strong encoder reference is released only after both locks
+	 * have been dropped, so final encoder destruction cannot re-enter them. */
+	if (lane_encoder_ref)
+		obs_encoder_release(lane_encoder_ref);
+
+	/* A backend may need its detached cleanup-retry worker to release the
+	 * final retired lane after obs_encoder_shutdown_internal has already
+	 * requested a trim. Re-signal at the successful cleanup boundary so the
+	 * now-safe idle reserve is actually returned to DXGI. */
+	if (video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized &&
+	    !video->gpu_encoder_cleanup_failed) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		const bool final_idle_lane =
+			video->gpu_encoder_lanes.num == 0 && video->gpu_encoder_retired_lanes.num == 0 &&
+			os_atomic_load_long(&video->gpu_encoder_active) == 0;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		if (final_idle_lane)
+			request_gpu_encoder_pool_trim(video);
+	}
+
+	/*
+	 * maybe_clear_encoder_core_video_mix() keeps an encoder-only mix registered
+	 * when this cleanup could not complete. If this was its final retired lane,
+	 * make one more attempt now that its external registrations are gone.
+	 */
+	if (video->encoder_only_mix || (retained_canvas && retained_canvas->destroy_pending)) {
+		bool mix_freed = false;
+		pthread_mutex_lock(&obs->video.mixes_mutex);
+		for (size_t i = 0; i < obs->video.mixes.num; i++) {
+			if (obs->video.mixes.array[i] != video)
+				continue;
+			if (!video->encoder_refs && obs_free_video_mix(video)) {
+				da_erase(obs->video.mixes, i);
+				mix_freed = true;
+			}
+			break;
+		}
+		pthread_mutex_unlock(&obs->video.mixes_mutex);
+
+		/* The mix teardown clears canvas->mix before releasing the mix. Drop
+		 * the deferred final canvas reference only after the registry lock ends. */
+		if (mix_freed && retained_canvas && retained_canvas->destroy_pending)
+			obs_canvas_release(retained_canvas);
+	}
+
+	return true;
+}
+
+void activate_gpu_encode(obs_encoder_t *encoder)
+{
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (lane && da_find(video->gpu_encoder_lanes, &lane, 0) != DARRAY_INVALID) {
+		pthread_mutex_lock(&lane->mutex);
+		const bool was_active = lane->active;
+		pthread_mutex_unlock(&lane->mutex);
+		if (!was_active) {
+			gpu_encoder_lane_activate(lane);
+			os_atomic_inc_long(&video->gpu_encoder_active);
+			video_output_inc_texture_encoders(video->video);
+		}
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+}
+
+static bool wait_gpu_encode_sequence(struct obs_core_video_mix *video, uint64_t sequence)
+{
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	while (video->gpu_encoder_completed_sequence < sequence && video->gpu_encode_thread_initialized &&
+	       !video->gpu_encode_thread_exited)
+		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
+	const bool completed = video->gpu_encoder_completed_sequence >= sequence;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return completed;
 }
 
 void stop_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
-	bool call_free = false;
+	bool was_active = false;
+	uint64_t drain_sequence = 0;
 
-	os_atomic_dec_long(&video->gpu_encoder_active);
-	video_output_dec_texture_encoders(video->video);
-
+	/*
+	 * Close this lane to future producer frames first. UINT64_MAX is a
+	 * temporary boundary: it admits descriptors already being published.
+	 * The final sequence boundary is captured after those producers leave.
+	 */
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	if (!lane) {
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return;
+	}
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	da_erase_item(video->gpu_encoders, &encoder);
-	if (!video->gpu_encoders.num)
-		call_free = true;
+	if (da_find(video->gpu_encoder_lanes, &lane, 0) == DARRAY_INVALID) {
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return;
+	}
+
+	pthread_mutex_lock(&lane->mutex);
+	was_active = lane->active;
+	lane->active = false;
+	if (!lane->stop_pending) {
+		lane->stop_pending = true;
+		lane->stop_sequence = UINT64_MAX;
+	}
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+
+	if (was_active) {
+		os_atomic_dec_long(&video->gpu_encoder_active);
+		video_output_dec_texture_encoders(video->video);
+	}
+	encoder->gpu_encode_stop_pending = true;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	/* This wait is not protected by the global lifecycle lock. The lane's
+	 * provisional stop boundary allows producers already in flight to publish. */
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	while (video->gpu_encoder_producers)
+		pthread_cond_wait(&video->gpu_encoder_cond, &video->gpu_encoder_mutex);
+
+	pthread_mutex_lock(&lane->mutex);
+	if (!lane->overflowed)
+		lane->stop_sequence = video->gpu_encoder_next_sequence;
+	drain_sequence = lane->stop_sequence;
+	pthread_mutex_unlock(&lane->mutex);
 	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
-	os_event_wait(video->gpu_encode_inactive);
-
-	if (call_free) {
-		stop_gpu_encoding_thread(video);
-
-		obs_enter_graphics();
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		free_gpu_encoding(video);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		obs_leave_graphics();
+	os_sem_post(video->gpu_encode_semaphore);
+	const bool dispatch_drained = wait_gpu_encode_sequence(video, drain_sequence);
+	if (!dispatch_drained) {
+		obs_encoder_set_last_error(
+			encoder, "The shared GPU dispatcher stopped before it delivered this encoder's accepted frame boundary.");
+		pthread_mutex_lock(&lane->mutex);
+		lane->failed = true;
+		lane->failure_reason = "The shared GPU dispatcher stopped before the lane input queue was complete.";
+		pthread_mutex_unlock(&lane->mutex);
 	}
+
+	/*
+	 * Remove the lane from future dispatcher snapshots, then wait only for
+	 * snapshots that already hold this lane. No encoder callback is run here.
+	 */
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	da_erase_item(video->gpu_encoder_lanes, &lane);
+	da_erase_item(video->gpu_encoders, &encoder);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	pthread_mutex_lock(&lane->mutex);
+	while (lane->dispatch_references)
+		pthread_cond_wait(&lane->cond, &lane->mutex);
+	pthread_mutex_unlock(&lane->mutex);
+
+	gpu_encoder_lane_request_stop(lane);
+
+	/*
+	 * Let every callback already admitted to this lane reach its submission
+	 * boundary before asking the backend to drain. The lane worker remains
+	 * alive while completion-backed texture leases exist; drain_texture_encode
+	 * (for example, NVENC EOS) releases those leases so the worker can exit.
+	 */
+	pthread_mutex_lock(&lane->mutex);
+	while ((lane->queue.size || lane->worker_processing) && !lane->worker_exited)
+		pthread_cond_wait(&lane->cond, &lane->mutex);
+	pthread_mutex_unlock(&lane->mutex);
+
+	bool drain_success = true;
+	if (encoder->info.drain_texture_encode && encoder->context.data)
+		drain_success = encoder->info.drain_texture_encode(encoder->context.data);
+
+	/*
+	 * An async backend must return every core lease after the lane callbacks
+	 * have reached their submission boundary. Do not trust a successful drain
+	 * result alone: destroying a lane with an entry still in inflight would
+	 * lose the texture descriptor while the backend may still reference it.
+	 */
+	pthread_mutex_lock(&lane->mutex);
+	const size_t outstanding_leases =
+		encoder->info.async_texture_release ? lane->inflight.size / sizeof(struct obs_tex_frame) : 0;
+	pthread_mutex_unlock(&lane->mutex);
+	if (outstanding_leases) {
+		blog(LOG_ERROR,
+		     "GPU encoder '%s' reported drain %s with %zu completion-backed texture lease(s) still outstanding; "
+		     "retaining the lane and registered resources.",
+		     encoder->context.name, drain_success ? "success" : "failure", outstanding_leases);
+		obs_encoder_set_last_error(encoder, "The encoder left completion-backed GPU texture leases outstanding after drain.");
+		drain_success = false;
+	}
+
+	if (!drain_success) {
+		obs_encoder_set_last_error(encoder, "The encoder could not drain completion-backed GPU input textures.");
+		pthread_mutex_lock(&lane->mutex);
+		lane->overflowed = true;
+		lane->stop_pending = true;
+		lane->failure_reason = "The encoder failed to drain GPU input textures during shutdown.";
+		pthread_cond_broadcast(&lane->cond);
+		pthread_mutex_unlock(&lane->mutex);
+	}
+	const bool worker_joined = gpu_encoder_lane_join(lane);
+	bool cleanup_success = worker_joined && drain_success;
+	/*
+	 * Only unregister texture resources after all completion-backed core leases
+	 * are gone. A failed/incomplete drain retains the backend registration for
+	 * the encoder's later cleanup path.
+	 */
+	if (worker_joined && drain_success && encoder->info.stop_texture_encode && encoder->context.data)
+		cleanup_success = encoder->info.stop_texture_encode(encoder->context.data) && cleanup_success;
+
+	pthread_mutex_lock(&lane->mutex);
+	const uint64_t abandoned_frames = lane->accepted_frames_abandoned;
+	const uint64_t first_abandoned_sequence = lane->first_abandoned_sequence;
+	const uint64_t last_abandoned_sequence = lane->last_abandoned_sequence;
+	pthread_mutex_unlock(&lane->mutex);
+	if (abandoned_frames) {
+		blog(LOG_ERROR,
+		     "GPU encoder lane '%s' abandoned %llu already-accepted frame(s) after the shared dispatcher failed "
+		     "(source sequences %llu..%llu). These are separate from unaccepted backpressure drops.",
+		     encoder->context.name, (unsigned long long)abandoned_frames,
+		     (unsigned long long)first_abandoned_sequence,
+		     (unsigned long long)last_abandoned_sequence);
+	}
+
+	bool final_lane = false;
+	bool teardown_dispatcher = false;
+	bool cleanup_clear_requested = false;
+	obs_encoder_t *destroyed_lane_encoder_ref = NULL;
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+
+	if (!cleanup_success) {
+		if (!encoder->gpu_texture_cleanup_failed) {
+			encoder->gpu_texture_cleanup_failed = true;
+			video->gpu_encoder_cleanup_failures++;
+		}
+		video->gpu_encoder_cleanup_failed = true;
+		lane->cleanup_failed = true;
+		encoder->gpu_lane = lane;
+		da_push_back(video->gpu_encoder_retired_lanes, &lane);
+		/* Keep the lane's strong encoder reference with the retired resources.
+		 * The backend may retry unregistering them and still needs a valid encoder
+		 * object when it calls obs_encoder_clear_gpu_texture_cleanup_failure(). */
+		blog(LOG_ERROR,
+		     "Encoder '%s' could not complete its GPU lane cleanup; retaining that lane's textures and the dispatcher device.",
+		     encoder->context.name);
+	} else {
+		encoder->gpu_lane = NULL;
+	}
+
+	final_lane = video->gpu_encoder_lanes.num == 0;
+#ifdef _WIN32
+	/* The dispatcher/source pool belongs to the video mix and is reused by the
+	 * next recording. It is destroyed only when the mix itself is destroyed. */
+	if (final_lane && video->gpu_encode_thread_initialized && !video->gpu_encoder_preinitialized) {
+		video->gpu_encoder_teardown = true;
+		teardown_dispatcher = true;
+	}
+#else
+	if (final_lane && video->gpu_encode_thread_initialized) {
+		video->gpu_encoder_teardown = true;
+		teardown_dispatcher = true;
+	}
+#endif
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	/*
+	 * Keep lifecycle ownership until lane resources and their budget have been
+	 * returned. A concurrent start must not see a transiently exhausted pool
+	 * between lane unlink and destruction. Lifecycle -> graphics -> scheduler
+	 * is the established order for non-native plugin lanes.
+	 */
+	if (cleanup_success) {
+		const bool graphics_cleanup = gpu_encoder_lane_needs_graphics_cleanup(lane);
+		if (graphics_cleanup)
+			obs_enter_graphics();
+		destroyed_lane_encoder_ref = destroy_gpu_encoder_lane(video, lane);
+		if (graphics_cleanup)
+			obs_leave_graphics();
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	if (!cleanup_success && !worker_joined) {
+		/* Joining failed: the worker may still reference the lane and encoder.
+		 * Keep both alive rather than freeing resources it could still touch. */
+		blog(LOG_ERROR, "Retaining GPU encoder lane '%s' after worker join failure.",
+		     encoder->context.name);
+	}
+
+	if (teardown_dispatcher) {
+		/* All lanes are removed and the final source sequence is dispatched.
+		 * Joining this dispatcher cannot wait on an encoder callback. */
+		const bool dispatcher_joined = stop_gpu_encoding_thread(video);
+		if (!dispatcher_joined) {
+			pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+			video->gpu_encoder_dispatcher_cleanup_failed = true;
+			video->gpu_encoder_cleanup_failed = true;
+			video->gpu_encoder_teardown = true;
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			encoder->gpu_encode_stop_pending = false;
+			cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
+			encoder->gpu_texture_cleanup_clear_requested = false;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+			obs_encoder_set_last_error(
+				encoder, "The GPU fan-out dispatcher did not stop cleanly; its resources have been retained.");
+			if (cleanup_clear_requested)
+				obs_encoder_clear_gpu_texture_cleanup_failure(encoder);
+			if (destroyed_lane_encoder_ref)
+				obs_encoder_release(destroyed_lane_encoder_ref);
+			return;
+		}
+
+		if (!video->gpu_encoder_cleanup_failed) {
+			obs_enter_graphics();
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			free_gpu_encoding(video);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			obs_leave_graphics();
+		}
+
+		pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+		video->gpu_encoder_teardown = false;
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	}
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+#ifdef _WIN32
+	/*
+	 * A preinitialized Windows dispatcher is deliberately kept alive for the
+	 * next recording. Its pool summary must therefore be emitted at this
+	 * final-lane boundary, after the lane has drained and returned its surfaces,
+	 * rather than waiting for video-mix teardown.
+	 */
+	if (final_lane && video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized) {
+		/* Backend destroy unregisters all cached NVENC input textures later in
+		 * obs_encoder_shutdown_internal. Defer physical reclamation until after it. */
+		encoder->gpu_pool_trim_video = video;
+		log_gpu_encoder_source_pool_stats_locked(video, "recording_stop");
+	}
+#endif
+	encoder->gpu_encode_stop_pending = false;
+	cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
+	encoder->gpu_texture_cleanup_clear_requested = false;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+
+	if (cleanup_clear_requested)
+		obs_encoder_clear_gpu_texture_cleanup_failure(encoder);
+
+	if (destroyed_lane_encoder_ref)
+		obs_encoder_release(destroyed_lane_encoder_ref);
+}
+
+bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, uint64_t next_key,
+					    bool reusable)
+{
+	if (!encoder || !lease_id || !encoder->info.async_texture_release)
+		return false;
+
+	/*
+	 * A stopping encoder can already be detached from encoder->media while its
+	 * retained lane still owns outstanding texture leases. The lane is the
+	 * authoritative owner for those leases; use it before the mutable media
+	 * association.
+	 */
+	struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
+	struct obs_core_video_mix *video =
+		lane ? lane->video : (encoder->media ? get_mix_for_video(encoder->media) : NULL);
+	if (!video)
+		return lane == NULL;
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	lane = encoder->gpu_lane;
+	if (!lane) {
+		/* The lane has already been destroyed, so its leases are no longer owned. */
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return true;
+	}
+	if (lane->video != video) {
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return false;
+	}
+
+	pthread_mutex_lock(&lane->mutex);
+	struct obs_tex_frame *lease = NULL;
+	for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+		struct obs_tex_frame *candidate = deque_data(&lane->inflight, offset);
+		if (candidate && candidate->sequence == lease_id) {
+			lease = candidate;
+			break;
+		}
+	}
+
+	/*
+	 * Release is idempotent. A duplicate completion can race terminal
+	 * retirement, and an already-removed lease is no longer owned by libobs.
+	 * Treat both cases as completed rather than asking the backend to retain
+	 * a stale lease ID forever.
+	 */
+	if (!lease || lease->lease_released) {
+		pthread_mutex_unlock(&lane->mutex);
+		pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+		return true;
+	}
+
+	lease->lease_released = true;
+	lease->lease_reusable = reusable;
+	lease->lease_next_key = next_key;
+	if (!lease->lease_callback_pending) {
+		struct obs_tex_frame frame = {0};
+		bool removed = false;
+		for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
+			struct obs_tex_frame *candidate = deque_data(&lane->inflight, offset);
+			if (candidate && candidate->sequence == lease_id) {
+				/*
+				 * Capture the requested lease before compacting the deque.
+				 * Copying the tail after shifting would return the next
+				 * in-flight frame whenever the removed entry was not the tail.
+				 */
+				memcpy(&frame, candidate, sizeof(frame));
+				if (offset + sizeof(frame) < lane->inflight.size) {
+					for (size_t move = offset; move + sizeof(frame) < lane->inflight.size;
+					     move += sizeof(frame)) {
+						memcpy(deque_data(&lane->inflight, move),
+						       deque_data(&lane->inflight, move + sizeof(frame)), sizeof(frame));
+					}
+				}
+				lane->inflight.size -= sizeof(frame);
+				if (!lane->inflight.size) {
+					lane->inflight.start_pos = 0;
+					lane->inflight.end_pos = 0;
+				} else if (lane->inflight.end_pos < sizeof(frame)) {
+					lane->inflight.end_pos = lane->inflight.capacity -
+								(sizeof(frame) - lane->inflight.end_pos);
+				} else {
+					lane->inflight.end_pos -= sizeof(frame);
+				}
+				removed = true;
+				break;
+			}
+		}
+		if (!removed) {
+			pthread_mutex_unlock(&lane->mutex);
+			pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+			return false;
+		}
+		if (reusable) {
+			frame.lock_key = next_key;
+			frame.released = true;
+			deque_push_back(&lane->available, &frame, sizeof(frame));
+		} else {
+			deque_push_back(&lane->retired, &frame, sizeof(frame));
+			lane->overflowed = true;
+			lane->stop_pending = true;
+			if (!lane->failure_reason)
+				lane->failure_reason = "An asynchronous GPU input texture could not be safely reused.";
+		}
+	}
+	pthread_cond_broadcast(&lane->cond);
+	pthread_mutex_unlock(&lane->mutex);
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	return true;
 }
 
 bool obs_video_active(void)
@@ -3424,7 +4360,15 @@ void obs_object_release(obs_object_t *object)
 
 	obs_weak_object_t *control = object->control;
 	if (obs_ref_release(&control->ref)) {
+		control->destroy_deferred = false;
 		object->destroy(object);
+		if (control->destroy_deferred) {
+			/* The object refused destruction because a dependent GPU resource
+			 * is still retained. Restore its final owner reference. */
+			control->destroy_deferred = false;
+			obs_ref_addref(&control->ref);
+			return;
+		}
 		obs_weak_object_release(control);
 	}
 }

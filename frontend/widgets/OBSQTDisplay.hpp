@@ -12,6 +12,7 @@ class OBSQTDisplay : public QWidget {
 			   SetDisplayBackgroundColor)
 
 	OBSDisplay display;
+	uint32_t displayFrameRate = 0;
 	bool destroying = false;
 
 protected:
@@ -38,6 +39,7 @@ public:
 	void SetDisplayBackgroundColor(const QColor &color);
 	void UpdateDisplayBackgroundColor();
 	void CreateDisplay();
+	void SetDisplayFrameRate(uint32_t frameRate);
 	void DestroyDisplay()
 	{
 		display = nullptr;

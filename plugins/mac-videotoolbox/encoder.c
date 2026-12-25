@@ -327,9 +327,9 @@ static OSStatus session_set_bitrate(VTCompressionSessionRef session, const char 
 	if (limit_bitrate && can_limit_bitrate) {
 		double cpb_size = max_bitrate * 125 * max_bitrate_window;
 
-		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &cpb_size);
+		CFNumberRef cf_cpb_size = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &cpb_size);
 		CFNumberRef cf_cpb_window_size =
-			CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &max_bitrate_window);
+			CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_bitrate_window);
 
 		CFTypeRef values[2] = {cf_cpb_size, cf_cpb_window_size};
 
@@ -705,6 +705,8 @@ static SetVideoFormatResult set_video_format(struct vt_encoder *enc, enum video_
 	return kResultColorFormatUnsupported;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key);
+
 static bool update_params(struct vt_encoder *enc, obs_data_t *settings)
 {
 	video_t *video = obs_encoder_video(enc->encoder);
@@ -740,11 +742,11 @@ static bool update_params(struct vt_encoder *enc, obs_data_t *settings)
 	enc->fps_den = voi->fps_den;
 	enc->keyint = (uint32_t)obs_data_get_int(settings, "keyint_sec");
 	enc->rate_control = obs_data_get_string(settings, "rate_control");
-	enc->bitrate = (uint32_t)obs_data_get_int(settings, "bitrate");
+	enc->bitrate = (uint32_t)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	enc->quality = ((float)obs_data_get_int(settings, "quality")) / 100;
 	enc->profile = obs_data_get_string(settings, "profile");
 	enc->limit_bitrate = obs_data_get_bool(settings, "limit_bitrate");
-	enc->rc_max_bitrate = (uint32_t)obs_data_get_int(settings, "max_bitrate");
+	enc->rc_max_bitrate = (uint32_t)legacy_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
 	enc->rc_max_bitrate_window = obs_data_get_double(settings, "max_bitrate_window");
 	enc->bframes = obs_data_get_bool(settings, "bframes");
 
@@ -764,11 +766,23 @@ static bool vt_update(void *data, obs_data_t *settings)
 	struct vt_encoder *enc = data;
 
 	uint32_t old_bitrate = enc->bitrate;
+	uint32_t old_max_bitrate = enc->rc_max_bitrate;
+	double old_max_bitrate_window = enc->rc_max_bitrate_window;
+	float old_quality = enc->quality;
 	bool old_limit_bitrate = enc->limit_bitrate;
+	bool old_cbr = strcmp(enc->rate_control, "CBR") == 0;
+	bool old_abr = strcmp(enc->rate_control, "ABR") == 0;
+	bool old_crf = strcmp(enc->rate_control, "CRF") == 0;
 
-	update_params(enc, settings);
+	if (!update_params(enc, settings))
+		return false;
 
-	if (old_bitrate == enc->bitrate && old_limit_bitrate == enc->limit_bitrate)
+	bool rate_control_changed = old_cbr != (strcmp(enc->rate_control, "CBR") == 0) ||
+				    old_abr != (strcmp(enc->rate_control, "ABR") == 0) ||
+				    old_crf != (strcmp(enc->rate_control, "CRF") == 0);
+	if (old_bitrate == enc->bitrate && old_max_bitrate == enc->rc_max_bitrate &&
+	    old_max_bitrate_window == enc->rc_max_bitrate_window && old_quality == enc->quality &&
+	    old_limit_bitrate == enc->limit_bitrate && !rate_control_changed)
 		return true;
 
 	OSStatus code = session_set_bitrate(enc->session, enc->rate_control, enc->bitrate, enc->quality,
@@ -1201,6 +1215,13 @@ static const char *vt_getname(void *data)
 	return type_data->disp_name;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static bool rate_control_limit_bitrate_modified(obs_properties_t *ppts, obs_property_t *p, obs_data_t *settings)
 {
 	bool has_bitrate = true;
@@ -1221,12 +1242,12 @@ static bool rate_control_limit_bitrate_modified(obs_properties_t *ppts, obs_prop
 
 	p = obs_properties_get(ppts, "limit_bitrate");
 	obs_property_set_visible(p, can_limit_bitrate);
-	p = obs_properties_get(ppts, "max_bitrate");
+	p = obs_properties_get(ppts, "max_bitrate_mibs");
 	obs_property_set_visible(p, can_limit_bitrate && use_limit_bitrate);
 	p = obs_properties_get(ppts, "max_bitrate_window");
 	obs_property_set_visible(p, can_limit_bitrate && use_limit_bitrate);
 
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, has_bitrate);
 	p = obs_properties_get(ppts, "quality");
 	obs_property_set_visible(p, !has_bitrate);
@@ -1257,15 +1278,15 @@ static obs_properties_t *vt_properties_h26x(void *data __unused, void *type_data
 
 	obs_property_set_modified_callback(p, rate_control_limit_bitrate_modified);
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, 10000000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 	obs_properties_add_int_slider(props, "quality", obs_module_text("Quality"), 0, 100, 1);
 
 	p = obs_properties_add_bool(props, "limit_bitrate", obs_module_text("UseMaxBitrate"));
 	obs_property_set_modified_callback(p, rate_control_limit_bitrate_modified);
 
-	p = obs_properties_add_int(props, "max_bitrate", obs_module_text("MaxBitrate"), 50, 10000000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "max_bitrate_mibs", obs_module_text("MaxBitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_float(props, "max_bitrate_window", obs_module_text("MaxBitrateWindow"), 0.10f, 10.0f,
 				     0.25f);
@@ -1376,10 +1397,10 @@ static void vt_defaults(obs_data_t *settings, void *data)
 			obs_data_set_default_string(settings, "rate_control", "CBR");
 		}
 	}
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "quality", 60);
 	obs_data_set_default_bool(settings, "limit_bitrate", false);
-	obs_data_set_default_int(settings, "max_bitrate", 6000);
+	obs_data_set_default_double(settings, "max_bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_double(settings, "max_bitrate_window", 1.5f);
 	obs_data_set_default_int(settings, "keyint_sec", 2);
 	obs_data_set_default_string(settings, "profile",

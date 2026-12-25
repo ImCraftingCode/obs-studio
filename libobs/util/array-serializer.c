@@ -14,6 +14,8 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <stdint.h>
+
 #include "darray.h"
 #include "array-serializer.h"
 
@@ -48,26 +50,44 @@ static int64_t array_output_get_pos(void *param)
 static int64_t array_output_seek(void *param, int64_t offset, enum serialize_seek_type seek_type)
 {
 	struct array_output_data *output = param;
-
-	size_t new_pos = 0;
+	uint64_t base_pos = 0;
+	uint64_t new_pos = 0;
 
 	switch (seek_type) {
 	case SERIALIZE_SEEK_START:
-		new_pos = offset;
+		if (offset < 0)
+			return -1;
+		new_pos = (uint64_t)offset;
 		break;
 	case SERIALIZE_SEEK_CURRENT:
-		new_pos = output->cur_pos + offset;
-		break;
+		base_pos = output->cur_pos;
+		goto seek_relative;
 	case SERIALIZE_SEEK_END:
-		new_pos = output->bytes.num - offset;
+		base_pos = output->bytes.num;
+seek_relative:
+		if (base_pos > INT64_MAX)
+			return -1;
+		if (offset < 0) {
+			/* Avoid negating INT64_MIN. */
+			const uint64_t magnitude = (uint64_t)(-(offset + 1)) + 1;
+			if (magnitude > base_pos)
+				return -1;
+			new_pos = base_pos - magnitude;
+		} else {
+			const uint64_t magnitude = (uint64_t)offset;
+			if (magnitude > (uint64_t)INT64_MAX - base_pos)
+				return -1;
+			new_pos = base_pos + magnitude;
+		}
 		break;
+	default:
+		return -1;
 	}
 
-	if (new_pos > output->bytes.num)
+	if (new_pos > output->bytes.num || new_pos > INT64_MAX)
 		return -1;
 
-	output->cur_pos = new_pos;
-
+	output->cur_pos = (size_t)new_pos;
 	return (int64_t)new_pos;
 }
 

@@ -23,6 +23,7 @@
 #include "graphics/math-extra.h"
 #include "obs.h"
 #include "obs-internal.h"
+#include "obs-output-interleaver.h"
 #include "obs-av1.h"
 
 #include <caption/caption.h>
@@ -266,6 +267,7 @@ static inline void free_packets(struct obs_output *output)
 	for (size_t i = 0; i < output->interleaved_packets.num; i++)
 		obs_encoder_packet_release(output->interleaved_packets.array + i);
 	da_free(output->interleaved_packets);
+	output->interleaved_packet_bytes = 0;
 }
 
 static inline void clear_raw_audio_buffers(obs_output_t *output)
@@ -300,8 +302,6 @@ void obs_output_destroy(obs_output_t *output)
 			obs_output_actual_stop(output, true, 0);
 
 		os_event_wait(output->stopping_event);
-		if (data_capture_ending(output))
-			pthread_join(output->end_data_capture_thread, NULL);
 
 		if (output->service)
 			output->service->output = NULL;
@@ -1468,16 +1468,18 @@ static inline void apply_interleaved_packet_offset(struct obs_output *output, st
 
 static inline bool has_higher_opposing_ts(struct obs_output *output, struct encoder_packet *packet)
 {
-	bool has_higher = true;
+	bool active_video[MAX_OUTPUT_VIDEO_ENCODERS] = {0};
+	bool active_audio[MAX_OUTPUT_AUDIO_ENCODERS] = {0};
 
-	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
-		if (!output->video_encoders[i] || (packet->type == OBS_ENCODER_VIDEO && i == packet->track_idx))
-			continue;
-		has_higher = has_higher && output->highest_video_ts[i] > packet->dts_usec;
-	}
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++)
+		active_video[i] = output->video_encoders[i] != NULL;
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
+		active_audio[i] = output->audio_encoders[i] != NULL;
 
-	return packet->type == OBS_ENCODER_AUDIO ? has_higher
-						 : (has_higher && output->highest_audio_ts > packet->dts_usec);
+	return obs_output_interleaver_can_emit(
+		output->highest_video_ts, active_video, MAX_OUTPUT_VIDEO_ENCODERS,
+		output->highest_audio_ts, active_audio, MAX_OUTPUT_AUDIO_ENCODERS,
+		packet->type == OBS_ENCODER_VIDEO, packet->track_idx, packet->dts_usec);
 }
 
 static size_t extract_buffer_from_sei(sei_t *sei, uint8_t **data_out)
@@ -1679,12 +1681,52 @@ static bool add_caption(struct obs_output *output, struct encoder_packet *out)
 	return avc || hevc || av1;
 }
 
+static inline void send_packet_callbacks(struct obs_output *output, struct encoder_packet *packet,
+						struct encoder_packet_time *packet_time)
+{
+	pthread_mutex_lock(&output->pkt_callbacks_mutex);
+	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
+		struct packet_callback *const callback = &output->pkt_callbacks.array[i];
+		struct encoder_packet_time ept_local;
+		struct encoder_packet_time *ept = NULL;
+
+		if (packet_time) {
+			ept_local = *packet_time;
+			ept_local.pir = os_gettime_ns();
+			ept = &ept_local;
+		}
+
+		callback->packet_cb(output, packet, ept, callback->param);
+	}
+	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+}
+
+static inline void send_interleaved(struct obs_output *output);
+
+static void flush_interleaved_packets(struct obs_output *output)
+{
+	/*
+	 * The look-ahead rule intentionally retains the newest packet from one
+	 * or more tracks during normal capture. Once every encoder has completed
+	 * its drain, no later timestamp can arrive; release the remaining packets
+	 * in the already sorted order instead of losing the tail on reset.
+	 */
+	pthread_mutex_lock(&output->interleaved_mutex);
+	while (output->interleaved_packets.num)
+		send_interleaved(output);
+	pthread_mutex_unlock(&output->interleaved_mutex);
+}
+
 static inline void send_interleaved(struct obs_output *output)
 {
 	struct encoder_packet out = output->interleaved_packets.array[0];
 	struct encoder_packet_time ept_local = {0};
 	bool found_ept = false;
 
+	if (out.size <= output->interleaved_packet_bytes)
+		output->interleaved_packet_bytes -= out.size;
+	else
+		output->interleaved_packet_bytes = 0;
 	da_erase(output->interleaved_packets, 0);
 
 	if (out.type == OBS_ENCODER_VIDEO) {
@@ -1741,18 +1783,8 @@ static inline void send_interleaved(struct obs_output *output)
 		}
 	}
 
-	/* Iterate the registered packet callback(s) and invoke
-	 * each one. The caption track logic further above should
-	 * eventually migrate to the packet callback mechanism.
-	 */
-	pthread_mutex_lock(&output->pkt_callbacks_mutex);
-	for (size_t i = 0; i < output->pkt_callbacks.num; ++i) {
-		struct packet_callback *const callback = &output->pkt_callbacks.array[i];
-		// Packet interleave request timestamp
-		ept_local.pir = os_gettime_ns();
-		callback->packet_cb(output, &out, found_ept ? &ept_local : NULL, callback->param);
-	}
-	pthread_mutex_unlock(&output->pkt_callbacks_mutex);
+	/* Packet callbacks run before forwarding on both interleaved and direct paths. */
+	send_packet_callbacks(output, &out, found_ept ? &ept_local : NULL);
 
 	output->info.encoded_packet(output->context.data, &out);
 	obs_encoder_packet_release(&out);
@@ -1763,9 +1795,8 @@ static inline void set_higher_ts(struct obs_output *output, struct encoder_packe
 	if (packet->type == OBS_ENCODER_VIDEO) {
 		if (output->highest_video_ts[packet->track_idx] < packet->dts_usec)
 			output->highest_video_ts[packet->track_idx] = packet->dts_usec;
-	} else {
-		if (output->highest_audio_ts < packet->dts_usec)
-			output->highest_audio_ts = packet->dts_usec;
+	} else if (output->highest_audio_ts[packet->track_idx] < packet->dts_usec) {
+		output->highest_audio_ts[packet->track_idx] = packet->dts_usec;
 	}
 }
 
@@ -1894,6 +1925,10 @@ static void discard_to_idx(struct obs_output *output, size_t idx)
 		if (packet->type == OBS_ENCODER_VIDEO) {
 			da_pop_front(output->encoder_packet_times[packet->track_idx]);
 		}
+		if (packet->size <= output->interleaved_packet_bytes)
+			output->interleaved_packet_bytes -= packet->size;
+		else
+			output->interleaved_packet_bytes = 0;
 		obs_encoder_packet_release(packet);
 	}
 
@@ -2059,8 +2094,11 @@ static bool initialize_interleaved_packets(struct obs_output *output)
 	     output->context.name, v, a, diff / 1000LL);
 #endif
 
-	/* subtract offsets from highest TS offset variables */
-	output->highest_audio_ts -= audio[first_audio_idx]->dts_usec;
+	/*
+	 * resort_interleaved_packets() runs immediately after this function and
+	 * rebuilds every per-track high-water mark from packets after their
+	 * individual timestamp offsets have been applied.
+	 */
 
 	/* apply new offsets to all existing packet DTS/PTS values */
 	for (size_t i = 0; i < output->interleaved_packets.num; i++) {
@@ -2233,6 +2271,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 
 	packet->track_idx = get_encoder_index(output, packet);
 
+	bool signal_interleaver_overflow = false;
 	pthread_mutex_lock(&output->interleaved_mutex);
 
 	/* if first video frame is not a keyframe, discard until received */
@@ -2249,6 +2288,66 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		if (output->video_encoders[i])
 			received_video = received_video && output->received_video[i];
+	}
+
+	if (output->interleaver_overflowed ||
+	    !obs_output_interleaver_can_retain(output->interleaved_packets.num, output->interleaved_packet_bytes,
+					       packet->size)) {
+		if (!output->interleaver_overflowed) {
+			output->interleaver_overflowed = true;
+			signal_interleaver_overflow = true;
+		}
+		output->interleaver_rejected_packets++;
+		output->interleaver_rejected_bytes += packet->size;
+		if (signal_interleaver_overflow) {
+			const struct encoder_packet *oldest =
+				output->interleaved_packets.num ? &output->interleaved_packets.array[0] : NULL;
+			const struct encoder_packet *newest = output->interleaved_packets.num
+								      ? &output->interleaved_packets.array[
+										output->interleaved_packets.num - 1]
+								      : NULL;
+			blog(LOG_ERROR,
+			     "Output '%s': interleaver state at overflow: incoming=%s track=%zu dts=%" PRId64
+			     " dts_usec=%" PRId64 " size=%zu; retained=%zu packets/%zu bytes; "
+			     "oldest=%s track=%zu dts_usec=%" PRId64 "; newest=%s track=%zu dts_usec=%" PRId64 ".",
+			     output->context.name, packet->type == OBS_ENCODER_VIDEO ? "video" : "audio",
+			     packet->track_idx, packet->dts, packet->dts_usec, packet->size,
+			     output->interleaved_packets.num, output->interleaved_packet_bytes,
+			     oldest ? (oldest->type == OBS_ENCODER_VIDEO ? "video" : "audio") : "none",
+			     oldest ? oldest->track_idx : 0, oldest ? oldest->dts_usec : INT64_MIN,
+			     newest ? (newest->type == OBS_ENCODER_VIDEO ? "video" : "audio") : "none",
+			     newest ? newest->track_idx : 0, newest ? newest->dts_usec : INT64_MIN);
+			for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+				if (output->video_encoders[i]) {
+					blog(LOG_ERROR,
+					     "Output '%s': video track %zu encoder='%s' received=%s highest_dts_usec=%" PRId64 ".",
+					     output->context.name, i, obs_encoder_get_name(output->video_encoders[i]),
+					     output->received_video[i] ? "true" : "false", output->highest_video_ts[i]);
+				}
+			}
+			for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+				if (output->audio_encoders[i]) {
+					blog(LOG_ERROR,
+					     "Output '%s': audio track %zu encoder='%s' highest_dts_usec=%" PRId64 ".",
+					     output->context.name, i, obs_encoder_get_name(output->audio_encoders[i]),
+					     output->highest_audio_ts[i]);
+				}
+			}
+		}
+		pthread_mutex_unlock(&output->interleaved_mutex);
+
+		/* Delayed capture transfers packet ownership to this callback. */
+		if (output->active_delay_ns)
+			obs_encoder_packet_release(packet);
+		if (signal_interleaver_overflow) {
+			blog(LOG_ERROR,
+			     "Output '%s': encoded interleaver reached its bounded retention limit "
+			     "(%u packets / %llu bytes); stopping this output and draining retained packets.",
+			     output->context.name, OBS_OUTPUT_INTERLEAVER_MAX_PACKETS,
+			     (unsigned long long)OBS_OUTPUT_INTERLEAVER_MAX_BYTES);
+			obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		}
+		return;
 	}
 
 	check_encoder_group_keyframe_alignment(output, packet);
@@ -2271,6 +2370,7 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		check_received(output, packet);
 
 	insert_interleaved_packet(output, &out);
+	output->interleaved_packet_bytes += out.size;
 
 	received_video = true;
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
@@ -2310,11 +2410,11 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 static void default_encoded_callback(void *param, struct encoder_packet *packet,
 				     struct encoder_packet_time *packet_time)
 {
-	UNUSED_PARAMETER(packet_time);
 	struct obs_output *output = param;
 
 	if (data_active(output)) {
 		packet->track_idx = get_encoder_index(output, packet);
+		send_packet_callbacks(output, packet, packet_time);
 
 		output->info.encoded_packet(output->context.data, packet);
 
@@ -2336,6 +2436,34 @@ static void default_raw_video_callback(void *param, struct video_data *frame)
 	if (data_active(output) && !os_atomic_load_bool(&output->draining))
 		output->info.raw_video(output->context.data, frame);
 	output->total_frames++;
+}
+
+/*
+ * Raw-video cache exhaustion is reported from video-io's worker while it
+ * protects its input list. Defer output shutdown so disconnect/drain cannot
+ * re-enter that same input mutex from the failure callback.
+ */
+static void raw_video_cache_failure_task(void *data)
+{
+	obs_output_t *output = data;
+
+	if (data_active(output) && !os_atomic_load_bool(&output->draining)) {
+		obs_output_set_last_error(output,
+					  "The raw video frame cache was exhausted. Previously accepted frames were drained, but new frames could not be retained.");
+		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+	}
+
+	obs_output_release(output);
+}
+
+static void raw_video_cache_failure_callback(void *param)
+{
+	obs_output_t *output = param;
+	obs_output_t *output_ref = obs_output_get_ref(output);
+	if (!output_ref)
+		return;
+
+	obs_queue_task(OBS_TASK_DESTROY, raw_video_cache_failure_task, output_ref, false);
 }
 
 static bool prepare_audio(struct obs_output *output, const struct audio_data *old, struct audio_data *new)
@@ -2479,7 +2607,13 @@ static inline void start_raw_audio(obs_output_t *output)
 static void reset_packet_data(obs_output_t *output)
 {
 	output->received_audio = false;
-	output->highest_audio_ts = 0;
+	output->interleaver_max_batch_size = 0;
+	output->interleaved_packet_bytes = 0;
+	output->interleaver_rejected_packets = 0;
+	output->interleaver_rejected_bytes = 0;
+	output->interleaver_overflowed = false;
+	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++)
+		output->highest_audio_ts[i] = INT64_MIN;
 
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		output->encoder_packet_times[i].num = 0;
@@ -2534,7 +2668,7 @@ static void hook_data_capture(struct obs_output *output)
 	} else {
 		if (has_video)
 			start_raw_video(output->video, obs_output_get_video_conversion(output), 1,
-					default_raw_video_callback, output);
+					default_raw_video_callback, raw_video_cache_failure_callback, output);
 		if (has_audio)
 			start_raw_audio(output);
 	}
@@ -2582,13 +2716,16 @@ bool obs_output_can_begin_data_capture(const obs_output_t *output, uint32_t flag
 	if (!obs_output_valid(output, "obs_output_can_begin_data_capture"))
 		return false;
 
+	/* A stop may still be draining delayed encoder output. Never make the
+	 * caller (normally the UI thread) wait for that worker; the caller can
+	 * retry once the stop event has completed. */
+	if (data_capture_ending(output))
+		return false;
+
 	if (delay_active(output))
 		return true;
 	if (active(output))
 		return false;
-
-	if (data_capture_ending(output))
-		pthread_join(output->end_data_capture_thread, NULL);
 
 	return can_begin_data_capture(output);
 }
@@ -2823,8 +2960,13 @@ static inline void stop_audio_encoders(obs_output_t *output, encoded_callback_t 
 {
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		obs_encoder_t *audio = output->audio_encoders[i];
-		if (audio)
-			obs_encoder_stop(audio, encoded_callback, output);
+		if (!audio)
+			continue;
+		blog(LOG_INFO, "Output '%s': beginning drain of audio encoder '%s' (track %zu).",
+		     output->context.name, obs_encoder_get_name(audio), i);
+		obs_encoder_stop(audio, encoded_callback, output);
+		blog(LOG_INFO, "Output '%s': audio encoder '%s' (track %zu) drain returned.",
+		     output->context.name, obs_encoder_get_name(audio), i);
 	}
 }
 
@@ -2832,8 +2974,13 @@ static inline void stop_video_encoders(obs_output_t *output, encoded_callback_t 
 {
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *video = output->video_encoders[i];
-		if (video)
-			obs_encoder_stop(video, encoded_callback, output);
+		if (!video)
+			continue;
+		blog(LOG_INFO, "Output '%s': beginning drain of video encoder '%s' (track %zu).",
+		     output->context.name, obs_encoder_get_name(video), i);
+		obs_encoder_stop(video, encoded_callback, output);
+		blog(LOG_INFO, "Output '%s': video encoder '%s' (track %zu) drain returned.",
+		     output->context.name, obs_encoder_get_name(video), i);
 	}
 }
 
@@ -2854,10 +3001,9 @@ static inline void stop_raw_audio(obs_output_t *output)
 	}
 }
 
-static void *end_data_capture_thread(void *data)
+static void end_data_capture_work(obs_output_t *output, bool task_queue)
 {
 	encoded_callback_t encoded_callback;
-	obs_output_t *output = data;
 	bool has_video = flag_video(output);
 	bool has_audio = flag_audio(output);
 
@@ -2871,6 +3017,15 @@ static void *end_data_capture_thread(void *data)
 			stop_video_encoders(output, encoded_callback);
 		if (has_audio)
 			stop_audio_encoders(output, encoded_callback);
+		if (has_video && has_audio && !output->active_delay_ns)
+			flush_interleaved_packets(output);
+		if (output->interleaver_overflowed) {
+			blog(LOG_ERROR,
+			     "Output '%s': interleaver retention limit stopped capture; %llu packets (%llu bytes) "
+			     "could not be retained. Previously retained packets were drained.",
+			     output->context.name, (unsigned long long)output->interleaver_rejected_packets,
+			     (unsigned long long)output->interleaver_rejected_bytes);
+		}
 		/* Drain complete; now stop delivering packets. */
 		os_atomic_set_bool(&output->data_active, false);
 		os_atomic_set_bool(&output->draining, false);
@@ -2891,11 +3046,38 @@ static void *end_data_capture_thread(void *data)
 		obs_output_cleanup_delay(output);
 
 	do_output_signal(output, "deactivate");
-	os_atomic_set_bool(&output->active, false);
-	os_event_signal(output->stopping_event);
-	os_atomic_set_bool(&output->end_data_capture_thread_active, false);
 
+	/* Keep capture unavailable until both stop-state markers have been
+	 * published. The detached pthread owns an output reference through its
+	 * final access, so destruction needs no join; the event remains the
+	 * externally visible stop-completion boundary. */
+	if (task_queue) {
+		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
+		os_event_signal(output->stopping_event);
+		os_atomic_set_bool(&output->active, false);
+	} else {
+		os_atomic_set_bool(&output->active, false);
+		os_event_signal(output->stopping_event);
+		os_atomic_set_bool(&output->end_data_capture_thread_active, false);
+	}
+}
+
+static void *end_data_capture_thread(void *data)
+{
+	obs_output_t *output = data;
+	end_data_capture_work(output, false);
+	/* The worker owns this reference until it has finished every access to
+	 * the output. Its detached lifetime therefore cannot race destruction. */
+	obs_output_release(output);
 	return NULL;
+}
+
+static void end_data_capture_task(void *data)
+{
+	obs_output_t *output = data;
+
+	end_data_capture_work(output, true);
+	obs_output_release(output);
 }
 
 static void obs_output_end_data_capture_internal(obs_output_t *output, bool signal)
@@ -2932,17 +3114,44 @@ static void obs_output_end_data_capture_internal(obs_output_t *output, bool sign
 	if (flag_video(output))
 		log_frame_info(output);
 
-	if (data_capture_ending(output))
-		pthread_join(output->end_data_capture_thread, NULL);
-
 	os_atomic_set_bool(&output->end_data_capture_thread_active, true);
-	ret = pthread_create(&output->end_data_capture_thread, NULL, end_data_capture_thread, output);
+	obs_output_t *output_ref = obs_output_get_ref(output);
+	pthread_attr_t attr;
+	bool attr_initialized = false;
+	ret = output_ref ? pthread_attr_init(&attr) : -1;
+	if (ret == 0) {
+		attr_initialized = true;
+		ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	}
+	if (ret == 0) {
+		pthread_t thread;
+		ret = pthread_create(&thread, &attr, end_data_capture_thread, output_ref);
+	}
+	if (attr_initialized)
+		pthread_attr_destroy(&attr);
+
 	if (ret != 0) {
 		blog(LOG_WARNING,
-		     "Failed to create end_data_capture_thread "
-		     "for output '%s'!",
-		     output->context.name);
-		end_data_capture_thread(output);
+		     "Failed to create detached end_data_capture_thread "
+		     "for output '%s' (error %d)!",
+		     output->context.name, ret);
+		/* If detached-thread setup fails, transfer the same reference to
+		 * OBS's destruction worker instead of draining on the caller. */
+		if (output_ref && obs->destruction_task_thread &&
+		    os_task_queue_queue_task(obs->destruction_task_thread, end_data_capture_task, output_ref)) {
+			blog(LOG_WARNING,
+			     "Deferred end_data_capture for output '%s' to the OBS destruction task queue.",
+			     output->context.name);
+		} else {
+			blog(LOG_ERROR,
+			     "Unable to queue end_data_capture for output '%s'; running the drain synchronously as a last resort.",
+			     output->context.name);
+			/* Keep the acquired reference through the synchronous fallback;
+			 * releasing it first could destroy the output before the drain. */
+			end_data_capture_work(output, false);
+			if (output_ref)
+				obs_output_release(output_ref);
+		}
 	}
 
 	if (signal) {

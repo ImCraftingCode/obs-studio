@@ -35,13 +35,16 @@ target_sources(
   PRIVATE
     $<$<PLATFORM_ID:Linux>:nvenc-opengl.c>
     $<$<PLATFORM_ID:Windows>:nvenc-d3d11.c>
+    nvenc-d3d11-ownership.h
     cuda-helpers.c
     cuda-helpers.h
     nvenc-compat.c
+    nvenc-codec-helpers.h
     nvenc-cuda.c
     nvenc-helpers.c
     nvenc-helpers.h
     nvenc-internal.h
+    nvenc-iterative-selection.h
     nvenc-opts-parser.c
     nvenc-properties.c
     nvenc.c
@@ -51,7 +54,7 @@ target_sources(
 
 target_link_libraries(
   obs-nvenc
-  PRIVATE OBS::libobs OBS::opts-parser FFnvcodec::FFnvcodec $<$<PLATFORM_ID:Linux>:OBS::glad>
+  PRIVATE OBS::libobs OBS::opts-parser FFnvcodec::FFnvcodec $<$<PLATFORM_ID:Linux>:OBS::glad> $<$<PLATFORM_ID:Linux>:m>
 )
 
 target_compile_definitions(obs-nvenc PRIVATE $<$<BOOL:${ENABLE_NVENC_FFMPEG_IDS}>:REGISTER_FFMPEG_IDS>)

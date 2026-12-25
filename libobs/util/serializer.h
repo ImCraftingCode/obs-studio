@@ -27,6 +27,11 @@
 extern "C" {
 #endif
 
+/*
+ * Relative seek offsets follow file-seek semantics: CURRENT is relative to
+ * the current cursor and END is relative to the logical end of the stream.
+ * Negative offsets move backwards; positive offsets move forwards.
+ */
 enum serialize_seek_type { SERIALIZE_SEEK_START, SERIALIZE_SEEK_CURRENT, SERIALIZE_SEEK_END };
 
 struct serializer {

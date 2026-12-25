@@ -45,6 +45,7 @@ struct enc_encoder {
 	uint8_t *samples[MAX_AV_PLANES];
 	AVFrame *aframe;
 	int64_t total_samples;
+	bool flush_sent;
 
 	DARRAY(uint8_t) packet_buffer;
 
@@ -339,9 +340,26 @@ static void *flac_create(obs_data_t *settings, obs_encoder_t *encoder)
 	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S16);
 }
 
-static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bool *received_packet)
+static void enc_output_packet(struct enc_encoder *enc, AVPacket *avpacket, struct encoder_packet *packet)
 {
 	AVRational time_base = {1, enc->context->sample_rate};
+
+	da_resize(enc->packet_buffer, 0);
+	da_push_back_array(enc->packet_buffer, avpacket->data, avpacket->size);
+
+	packet->pts = rescale_ts(avpacket->pts, enc->context, time_base);
+	packet->dts = rescale_ts(avpacket->dts, enc->context, time_base);
+	packet->data = enc->packet_buffer.array;
+	packet->size = avpacket->size;
+	packet->type = OBS_ENCODER_AUDIO;
+	packet->keyframe = true;
+	packet->timebase_num = 1;
+	packet->timebase_den = (int32_t)enc->context->sample_rate;
+	av_packet_unref(avpacket);
+}
+
+static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bool *received_packet)
+{
 	AVPacket avpacket = {0};
 	int got_packet;
 	int ret;
@@ -378,18 +396,7 @@ static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bo
 	if (!got_packet)
 		return true;
 
-	da_resize(enc->packet_buffer, 0);
-	da_push_back_array(enc->packet_buffer, avpacket.data, avpacket.size);
-
-	packet->pts = rescale_ts(avpacket.pts, enc->context, time_base);
-	packet->dts = rescale_ts(avpacket.dts, enc->context, time_base);
-	packet->data = enc->packet_buffer.array;
-	packet->size = avpacket.size;
-	packet->type = OBS_ENCODER_AUDIO;
-	packet->keyframe = true;
-	packet->timebase_num = 1;
-	packet->timebase_den = (int32_t)enc->context->sample_rate;
-	av_packet_unref(&avpacket);
+	enc_output_packet(enc, &avpacket, packet);
 	return true;
 }
 
@@ -401,6 +408,67 @@ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_p
 		memcpy(enc->samples[i], frame->data[i], enc->frame_size_bytes);
 
 	return do_encode(enc, packet, received_packet);
+}
+
+/*
+ * libobs calls flush repeatedly until no packet is returned. Submit FFmpeg's
+ * end-of-stream frame once, then drain every delayed packet before the codec
+ * context is destroyed.
+ */
+static bool enc_flush(void *data, struct encoder_packet *packet, bool *received_packet)
+{
+	struct enc_encoder *enc = data;
+	AVPacket avpacket = {0};
+	int ret;
+
+	*received_packet = false;
+
+	if (!enc->flush_sent) {
+		ret = avcodec_send_frame(enc->context, NULL);
+		if (ret == AVERROR(EAGAIN)) {
+			/*
+			 * FFmpeg did not accept the flush frame because output is still
+			 * pending. Retrieve that output and retry the flush next call.
+			 */
+			ret = avcodec_receive_packet(enc->context, &avpacket);
+			if (ret == 0) {
+				enc_output_packet(enc, &avpacket, packet);
+				*received_packet = true;
+				return true;
+			}
+			if (ret == AVERROR_EOF) {
+				enc->flush_sent = true;
+				return true;
+			}
+
+			warn("Unable to drain pending audio output before flushing: %s", av_err2str(ret));
+			return false;
+		}
+		if (ret == AVERROR_EOF)
+			return true;
+		if (ret < 0) {
+			warn("Failed to submit audio encoder flush frame: %s", av_err2str(ret));
+			return false;
+		}
+
+		enc->flush_sent = true;
+	}
+
+	ret = avcodec_receive_packet(enc->context, &avpacket);
+	if (ret == AVERROR_EOF)
+		return true;
+	if (ret == AVERROR(EAGAIN)) {
+		warn("Audio encoder requested more input after its flush frame was accepted");
+		return false;
+	}
+	if (ret < 0) {
+		warn("Failed to receive delayed audio packet: %s", av_err2str(ret));
+		return false;
+	}
+
+	enc_output_packet(enc, &avpacket, packet);
+	*received_packet = true;
+	return true;
 }
 
 static void enc_defaults(obs_data_t *settings)
@@ -465,6 +533,7 @@ struct obs_encoder_info aac_encoder_info = {
 	.create = aac_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -481,6 +550,7 @@ struct obs_encoder_info opus_encoder_info = {
 	.create = opus_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -497,6 +567,7 @@ struct obs_encoder_info pcm_encoder_info = {
 	.create = pcm_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -512,6 +583,7 @@ struct obs_encoder_info pcm24_encoder_info = {
 	.create = pcm24_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -527,6 +599,7 @@ struct obs_encoder_info pcm32_encoder_info = {
 	.create = pcm32_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -542,6 +615,7 @@ struct obs_encoder_info alac_encoder_info = {
 	.create = alac_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,
@@ -557,6 +631,7 @@ struct obs_encoder_info flac_encoder_info = {
 	.create = flac_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
+	.flush = enc_flush,
 	.get_frame_size = enc_frame_size,
 	.get_defaults = enc_defaults,
 	.get_properties = enc_properties,

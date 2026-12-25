@@ -34,6 +34,15 @@ class Auth;
 class OBSBasic;
 class OBSHotkeyWidget;
 class OBSPropertiesView;
+class QComboBox;
+class QFrame;
+class QGroupBox;
+class QLabel;
+class QListWidget;
+class QResizeEvent;
+class QSplitter;
+class QStackedWidget;
+class QWidget;
 struct FFmpegFormat;
 struct OBSTheme;
 
@@ -132,6 +141,29 @@ private:
 	QPointer<QLabel> advOutRecWarning;
 	QPointer<QLabel> simpleOutRecWarning;
 
+	QSplitter *outputRecordingSplitter = nullptr;
+	QListWidget *outputRecordingSectionList = nullptr;
+	QComboBox *outputRecordingSectionSelector = nullptr;
+	QStackedWidget *outputRecordingSectionPages = nullptr;
+	QLabel *outputRecordingEncoderEmptyState = nullptr;
+	bool outputRecordingCompactNavigation = false;
+	bool outputRecordingWorkspaceInitialized = false;
+
+	QSplitter *settingsWorkspaceSplitter = nullptr;
+	QWidget *settingsWorkspaceSectionPanel = nullptr;
+	QListWidget *settingsWorkspaceSectionList = nullptr;
+	QComboBox *settingsWorkspaceSectionSelector = nullptr;
+	QComboBox *settingsWorkspacePageSelector = nullptr;
+	QFrame *settingsWorkspaceInspector = nullptr;
+	QLabel *settingsWorkspacePageTitle = nullptr;
+	QLabel *settingsWorkspacePageDescription = nullptr;
+	QLabel *settingsWorkspaceInspectorTitle = nullptr;
+	QLabel *settingsWorkspaceInspectorDescription = nullptr;
+	QLabel *settingsWorkspaceInspectorSummary = nullptr;
+	QPointer<QGroupBox> settingsWorkspaceSelectedSection;
+	std::vector<QPointer<QGroupBox>> settingsWorkspaceSections;
+	bool settingsDialogGeometryInitialized = false;
+
 	QString curPreset;
 	QString curQSVPreset;
 	QString curNVENCPreset;
@@ -224,6 +256,17 @@ private:
 	void LoadGeneralSettings();
 	void LoadStream1Settings();
 	void LoadOutputSettings();
+	void UpdateOutputGuidance();
+	void InitializeSettingsWorkspace();
+	void UpdateSettingsWorkspaceLayout();
+	void UpdateSettingsWorkspacePage();
+	void UpdateSettingsWorkspaceSections();
+	void UpdateSettingsWorkspaceInspector(QWidget *focusedWidget = nullptr);
+	void NavigateToSettingsSection(int row);
+	void SaveSettingsDialogGeometry();
+	void InitializeOutputRecordingWorkspace();
+	void UpdateOutputRecordingWorkspaceLayout();
+	void UpdateOutputRecordingWorkspaceDetails();
 	void LoadAudioSettings();
 	void LoadVideoSettings();
 	void LoadHotkeySettings(obs_hotkey_id ignoreKey = OBS_INVALID_HOTKEY_ID);
@@ -486,6 +529,7 @@ private slots:
 protected:
 	virtual void closeEvent(QCloseEvent *event) override;
 	virtual void showEvent(QShowEvent *event) override;
+	void resizeEvent(QResizeEvent *event) override;
 	void reject() override;
 
 public:

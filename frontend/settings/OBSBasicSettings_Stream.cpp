@@ -209,7 +209,7 @@ void OBSBasicSettings::LoadStream1Settings()
 		config_get_bool(main->Config(), "Stream1", "MultitrackVideoMaximumAggregateBitrateAuto"));
 	if (config_has_user_value(main->Config(), "Stream1", "MultitrackVideoMaximumAggregateBitrate")) {
 		ui->multitrackVideoMaximumAggregateBitrate->setValue(
-			config_get_int(main->Config(), "Stream1", "MultitrackVideoMaximumAggregateBitrate"));
+			(double)config_get_int(main->Config(), "Stream1", "MultitrackVideoMaximumAggregateBitrate") / 8388.608);
 	}
 
 	ui->multitrackVideoMaximumVideoTracksAuto->setChecked(
@@ -421,7 +421,8 @@ void OBSBasicSettings::SaveStream1Settings()
 	}
 	SaveCheckBox(ui->multitrackVideoMaximumAggregateBitrateAuto, "Stream1",
 		     "MultitrackVideoMaximumAggregateBitrateAuto");
-	SaveSpinBox(ui->multitrackVideoMaximumAggregateBitrate, "Stream1", "MultitrackVideoMaximumAggregateBitrate");
+	config_set_int(main->Config(), "Stream1", "MultitrackVideoMaximumAggregateBitrate",
+		       qRound64(ui->multitrackVideoMaximumAggregateBitrate->value() * 8388.608));
 	SaveCheckBox(ui->multitrackVideoMaximumVideoTracksAuto, "Stream1", "MultitrackVideoMaximumVideoTracksAuto");
 	SaveSpinBox(ui->multitrackVideoMaximumVideoTracks, "Stream1", "MultitrackVideoMaximumVideoTracks");
 	SaveCheckBox(ui->multitrackVideoStreamDumpEnable, "Stream1", "MultitrackVideoStreamDumpEnabled");
@@ -1163,7 +1164,7 @@ void OBSBasicSettings::UpdateServiceRecommendations()
 
 #define ENFORCE_TEXT(x) QTStr("Basic.Settings.Stream.Recommended." x)
 	if (vbitrate) {
-		text += ENFORCE_TEXT("MaxVideoBitrate").arg(QString::number(vbitrate));
+		text += ENFORCE_TEXT("MaxVideoBitrate").arg(QString::number((double)vbitrate / 8388.608, 'f', 3));
 	}
 	if (abitrate) {
 		if (!text.isEmpty()) {

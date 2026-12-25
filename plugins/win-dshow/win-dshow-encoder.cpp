@@ -76,6 +76,13 @@ static inline void FindDevice(DeviceId &id, const wchar_t *name)
 static const double standardAspect = 1024.0 / 768.0;
 static const double wideAspect = 1280.0 / 720.0;
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 inline bool DShowEncoder::Update(obs_data_t *settings)
 {
 	DStr deviceName;
@@ -86,7 +93,7 @@ inline bool DShowEncoder::Update(obs_data_t *settings)
 	video_t *video = obs_encoder_video(context);
 	const struct video_output_info *voi = video_output_get_info(video);
 
-	int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	int width = (int)obs_encoder_get_width(context);
 	int height = (int)obs_encoder_get_height(context);
@@ -311,14 +318,15 @@ static void GetDShowVideoInfo(void *data, struct video_scale_info *info)
 
 static void GetDShowEncoderDefauts(obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 1000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 1000.0 / 8388.608);
 }
 
 static obs_properties_t *GetDShowEncoderProperties(void *data)
 {
 	obs_properties_t *ppts = obs_properties_create();
 
-	obs_properties_add_int(ppts, "bitrate", obs_module_text("Bitrate"), 1000, 60000, 1);
+	obs_properties_add_float(ppts, "bitrate_mibs", obs_module_text("Bitrate"), 1000.0 / 8388.608, 60000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(obs_properties_get(ppts, "bitrate_mibs"), " MiB/s");
 
 	UNUSED_PARAMETER(data);
 	return ppts;

@@ -17,6 +17,7 @@
 
 #include <time.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "obs.h"
 #include "obs-internal.h"
@@ -27,6 +28,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <errno.h>
 #endif
 
 static uint64_t tick_sources(uint64_t cur_time, uint64_t last_time)
@@ -442,69 +444,275 @@ static inline void stage_output_texture(struct obs_core_video_mix *video, int cu
 	profile_end(stage_output_texture_name);
 }
 
+/* Signal the GPU worker to drain accepted frames and stop encoders if the
+ * bounded shared-texture pool cannot retain the next composed frame. */
+static inline void mark_gpu_encoder_overflow(struct obs_core_video_mix *video, int skipped_count)
+{
+	for (int i = 0; i < skipped_count; i++)
+		video_output_inc_texture_skipped_frames(video->video);
+	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		os_atomic_set_bool(&video->gpu_encoder_overflowed, true);
+		blog(LOG_ERROR,
+		     "GPU encoder texture retention exhausted; stopping encoders after draining accepted frames "
+		     "(new_intervals=%d next_sequence=%llu completed_sequence=%llu active_sequence=%llu "
+		     "queued_descriptors=%zu available_surfaces=%zu/%zu retired_surfaces=%zu producers_in_flight=%zu "
+		     "active_dispatch_us=%llu fanout_us(avg/max)=%llu/%llu).",
+		     skipped_count, (unsigned long long)video->gpu_encoder_next_sequence,
+		     (unsigned long long)video->gpu_encoder_completed_sequence,
+		     (unsigned long long)video->gpu_encoder_active_sequence,
+		     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_source_capacity,
+		     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_producers,
+		     (unsigned long long)(video->gpu_encoder_active_since_ns
+					  ? (os_gettime_ns() - video->gpu_encoder_active_since_ns) / 1000
+					  : 0),
+		     (unsigned long long)(video->gpu_encoder_fanout_samples
+					  ? video->gpu_encoder_fanout_time_ns_total / video->gpu_encoder_fanout_samples / 1000
+					  : 0),
+		     (unsigned long long)(video->gpu_encoder_fanout_time_ns_max / 1000));
+		os_sem_post(video->gpu_encode_semaphore);
+	}
+}
+
+/*
+ * Record source-pool pressure without declaring the encoder subsystem failed.
+ * No source texture was reserved, so this frame interval was never accepted
+ * into the shared GPU recording queue and can be accounted as an explicit
+ * admission drop. The caller holds gpu_encoder_mutex.
+ */
+static inline void mark_gpu_encoder_source_backpressure_drop_locked(struct obs_core_video_mix *video,
+							    int skipped_count)
+{
+	if (skipped_count <= 0)
+		return;
+
+	for (int i = 0; i < skipped_count; i++)
+		video_output_inc_texture_skipped_frames(video->video);
+
+	video->gpu_encoder_source_backpressure_drops += (uint64_t)skipped_count;
+	video->gpu_encoder_source_backpressure_last_ns = os_gettime_ns();
+	const uint64_t drops = video->gpu_encoder_source_backpressure_drops;
+	if (drops == (uint64_t)skipped_count || (drops / 60) != ((drops - (uint64_t)skipped_count) / 60)) {
+		blog(LOG_WARNING,
+		     "GPU recording source pool has no free texture credit; rejecting %d unaccepted frame interval(s) "
+		     "without stopping encoders (total source admission drops=%llu, queued=%zu, available=%zu/%zu, "
+		     "retired=%zu, producers=%zu).",
+		     skipped_count, (unsigned long long)drops,
+		     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_source_capacity,
+		     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
+		     video->gpu_encoder_producers);
+	}
+}
+
 static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active, struct obs_vframe_info *vframe_info)
 {
-	bool duplicate = !video->gpu_encoder_avail_queue.size ||
-			 (video->gpu_encoder_queue.size && vframe_info->count > 1);
+	struct obs_tex_frame tf = {0};
+	size_t attempts = 0;
 
-	if (duplicate) {
-		struct obs_tex_frame *tf =
-			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*tf));
+	/*
+	 * Queue ownership is protected only while reserving/publishing a surface.
+	 * GPU copies and keyed-mutex operations happen outside the mutex. A stop
+	 * waits for gpu_encoder_producers before taking its sequence boundary.
+	 */
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (os_atomic_load_long(&video->gpu_encoder_active) <= 0 ||
+	    os_atomic_load_bool(&video->gpu_encoder_overflowed)) {
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
 
-		/* texture-based encoding is stopping */
-		if (!tf) {
+	/*
+	 * Scheduler catch-up timestamps can reuse the last queued composition;
+	 * a new single-count composition must never be replaced with stale data.
+	 */
+	if (vframe_info->count > 1 && video->gpu_encoder_queue.size) {
+		struct obs_tex_frame *queued =
+			deque_data(&video->gpu_encoder_queue, video->gpu_encoder_queue.size - sizeof(*queued));
+		if (!queued) {
+			mark_gpu_encoder_overflow(video, vframe_info->count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			return false;
+		}
+		const int duplicate_count = vframe_info->count - 1;
+		if (queued->count > INT_MAX - duplicate_count ||
+		    video->gpu_encoder_next_sequence > UINT64_MAX - (uint64_t)duplicate_count) {
+			mark_gpu_encoder_overflow(video, duplicate_count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
 			return false;
 		}
 
-		tf->count++;
+		/*
+		 * All remaining scheduler catch-up intervals reuse this retained
+		 * composition. Account for them in one descriptor update and one wake
+		 * rather than taking the render-thread mutex once per duplicate.
+		 */
+		queued->count += duplicate_count;
+		video->gpu_encoder_source_coalesced_intervals += (uint64_t)duplicate_count;
+		video->gpu_encoder_next_sequence += (uint64_t)duplicate_count;
+		vframe_info->count = 1;
+		/* Publish the wake before stop can destroy the semaphore. */
 		os_sem_post(video->gpu_encode_semaphore);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		goto finish;
 	}
 
-	struct obs_tex_frame tf;
-	deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
-
-	if (tf.released) {
-#ifdef _WIN32
-		gs_texture_acquire_sync(tf.tex, tf.lock_key, GS_WAIT_INFINITE);
-#endif
-		tf.released = false;
+	/* Sequence zero is reserved; never wrap the accepted-frame boundary. */
+	if (video->gpu_encoder_next_sequence == UINT64_MAX) {
+		mark_gpu_encoder_overflow(video, vframe_info->count);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
 	}
 
-	/* the vframe_info->count > 1 case causing a copy can only happen if by
-	 * some chance the very first frame has to be duplicated for whatever
-	 * reason.  otherwise, it goes to the 'duplicate' case above, which
-	 * will ensure better performance. */
+	/*
+	 * A short source burst must not be rejected while the mix still has
+	 * unassigned lane textures. Borrow only when the source pool is empty and
+	 * preserve one baseline pair for a subsequently started encoder. Active
+	 * lanes already own their minimum surfaces in their own pools, so counting
+	 * those surfaces again here would strand usable credits away from source
+	 * retention. The descriptor is returned to the lane reserve after fan-out;
+	 * this is a temporary transfer, not a pool resize.
+	 */
+	if (!video->gpu_encoder_avail_queue.size) {
+#ifdef _WIN32
+		const size_t lane_reserve_available =
+			video->gpu_encoder_lane_avail_queue.size / sizeof(tf);
+		const size_t lane_reserve_floor = OBS_GPU_ENCODER_LANE_MIN_TEXTURES;
+		if (lane_reserve_available > lane_reserve_floor) {
+			deque_pop_front(&video->gpu_encoder_lane_avail_queue, &tf, sizeof(tf));
+			tf.lane_reserve_loan = true;
+			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			video->gpu_encoder_source_lane_reserve_loans++;
+		}
+#endif
+		if (!video->gpu_encoder_avail_queue.size) {
+			mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			return false;
+		}
+	}
+
+	attempts = video->gpu_encoder_avail_queue.size / sizeof(tf);
+	video->gpu_encoder_producers++;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	bool acquired = false;
+	bool terminal_sync_error = false;
+	for (size_t i = 0; i < attempts; i++) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (!video->gpu_encoder_avail_queue.size) {
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			break;
+		}
+		deque_pop_front(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+#ifdef _WIN32
+		/*
+		 * init_gpu_encoding releases the GS constructor's initial key-zero
+		 * acquisition for every shared surface. Acquire that free key on first
+		 * use as well as the returned key on reuse, then publish this same
+		 * resource to the dispatcher through its opened D3D11 interface.
+		 */
+		const int sync_result = gs_texture_acquire_sync(tf.tex, tf.lock_key, 0);
+		if (sync_result != 0) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			if (sync_result == ETIMEDOUT) {
+				if (!tf.sync_error_logged) {
+					blog(LOG_WARNING,
+					     "Shared encoder texture is still owned by the fan-out dispatcher; trying another retained surface.");
+					tf.sync_error_logged = true;
+				}
+				deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			} else {
+				blog(LOG_ERROR,
+				     "Failed to acquire shared encoder texture (error %d); retiring the texture.",
+				     sync_result);
+				deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+				terminal_sync_error = true;
+			}
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			continue;
+		}
+#endif
+		tf.released = false;
+		acquired = true;
+		break;
+	}
+
+	if (!acquired) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (terminal_sync_error) {
+			/* A non-timeout keyed-mutex failure indicates a damaged resource. */
+			mark_gpu_encoder_overflow(video, vframe_info->count);
+		} else {
+			/* All remaining surfaces were temporarily owned by the dispatcher
+			 * or another producer. Reject this interval before acceptance and
+			 * keep the shared GPU pipeline active for the next interval. */
+			mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
+		}
+		video->gpu_encoder_producers--;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+
+	/* The source composition is consumed here, but no queue mutex is held. */
+#ifdef _WIN32
+	/*
+	 * Keep the source GS wrappers, shared handle and dispatcher-opened COM
+	 * resource bound to the same texture for the entire queued-frame lifetime.
+	 * Swapping only the GS pointers leaves the dispatcher reading the former
+	 * render target and acquiring a keyed-mutex key belonging to another object.
+	 */
+	gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
+#else
 	if (raw_active || vframe_info->count > 1) {
 		gs_copy_texture(tf.tex, video->convert_textures_encode[0]);
-#ifndef _WIN32
-		/* Y and UV textures are views of the same texture on D3D, and
-		 * gs_copy_texture will copy all views of the underlying
-		 * texture. On other platforms, these are two distinct textures
-		 * that must be copied separately. */
 		gs_copy_texture(tf.tex_uv, video->convert_textures_encode[1]);
-#endif
 	} else {
 		gs_texture_t *tex = video->convert_textures_encode[0];
 		gs_texture_t *tex_uv = video->convert_textures_encode[1];
-
 		video->convert_textures_encode[0] = tf.tex;
 		video->convert_textures_encode[1] = tf.tex_uv;
-
 		tf.tex = tex;
 		tf.tex_uv = tex_uv;
 	}
+#endif
 
 	tf.count = 1;
 	tf.timestamp = vframe_info->timestamp;
-	tf.released = true;
 #ifdef _WIN32
+	const uint64_t next_lock_key = tf.lock_key + 1;
+	const int sync_result = gs_texture_release_sync(tf.tex, next_lock_key);
+	if (sync_result != 0) {
+		blog(LOG_ERROR,
+		     "Failed to release shared encoder texture (error %d); retiring the texture.",
+		     sync_result);
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		deque_push_back(&video->gpu_encoder_retired_queue, &tf, sizeof(tf));
+		mark_gpu_encoder_overflow(video, vframe_info->count);
+		video->gpu_encoder_producers--;
+		pthread_cond_broadcast(&video->gpu_encoder_cond);
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+	tf.lock_key = next_lock_key;
 	tf.handle = gs_texture_get_shared_handle(tf.tex);
-	gs_texture_release_sync(tf.tex, ++tf.lock_key);
 #endif
-	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
+	tf.released = true;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	tf.sequence = ++video->gpu_encoder_next_sequence;
+	deque_push_back(&video->gpu_encoder_queue, &tf, sizeof(tf));
+	/* The producer remains in-flight until its semaphore publication completes. */
 	os_sem_post(video->gpu_encode_semaphore);
+	video->gpu_encoder_producers--;
+	pthread_cond_broadcast(&video->gpu_encoder_cond);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 
 finish:
 	return --vframe_info->count;
@@ -531,9 +739,10 @@ static void output_gpu_encoders(struct obs_core_video_mix *video, bool raw_activ
 	struct obs_vframe_info vframe_info;
 	deque_pop_front(&video->vframe_info_buffer_gpu, &vframe_info, sizeof(vframe_info));
 
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	encode_gpu(video, raw_active, &vframe_info);
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	/* queue_frame reserves/publishes under a short mutex section; graphics
+	 * copies and keyed-mutex operations never hold encoder queue ownership. */
+	if (!os_atomic_load_bool(&video->gpu_encoder_overflowed))
+		encode_gpu(video, raw_active, &vframe_info);
 
 end:
 	profile_end(output_gpu_encoders_name);
@@ -1094,10 +1303,58 @@ static inline bool stop_requested(void)
 	return success;
 }
 
+static bool get_graphics_thread_cpu_time_ns(uint64_t *time_ns)
+{
+	if (!time_ns)
+		return false;
+
+#ifdef _WIN32
+	FILETIME creation_time, exit_time, kernel_time, user_time;
+	if (!GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_time, &user_time))
+		return false;
+
+	ULARGE_INTEGER kernel = {0}, user = {0};
+	kernel.LowPart = kernel_time.dwLowDateTime;
+	kernel.HighPart = kernel_time.dwHighDateTime;
+	user.LowPart = user_time.dwLowDateTime;
+	user.HighPart = user_time.dwHighDateTime;
+	const uint64_t cpu_time_100ns = kernel.QuadPart + user.QuadPart;
+	if (cpu_time_100ns > UINT64_MAX / 100ULL)
+		return false;
+	*time_ns = cpu_time_100ns * 100ULL;
+	return true;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec cpu_time;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time) != 0 || cpu_time.tv_sec < 0)
+		return false;
+	const uint64_t seconds = (uint64_t)cpu_time.tv_sec;
+	if (seconds > (UINT64_MAX - (uint64_t)cpu_time.tv_nsec) / 1000000000ULL)
+		return false;
+	*time_ns = seconds * 1000000000ULL + (uint64_t)cpu_time.tv_nsec;
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void update_video_performance_max(uint64_t *current_max, uint64_t value)
+{
+	if (value > *current_max)
+		*current_max = value;
+}
+
 bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 {
-	uint64_t frame_start = os_gettime_ns();
+	const uint64_t scheduled_frame_start = obs->video.video_time;
+	const uint64_t frame_start = os_gettime_ns();
+	uint64_t cpu_start_ns = 0;
+	const bool cpu_start_valid = get_graphics_thread_cpu_time_ns(&cpu_start_ns);
 	uint64_t frame_time_ns;
+	uint64_t tick_time_ns = 0;
+	uint64_t output_frame_time_ns = 0;
+	uint64_t render_displays_time_ns = 0;
+	uint64_t graphics_tasks_time_ns = 0;
+	uint64_t stage_start_ns;
 
 	update_active_states();
 
@@ -1109,7 +1366,9 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	gs_leave_context();
 
 	profile_start(tick_sources_name);
+	stage_start_ns = os_gettime_ns();
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);
+	tick_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(tick_sources_name);
 
 #ifdef _WIN32
@@ -1122,17 +1381,78 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 
 	source_profiler_render_begin();
 	profile_start(output_frame_name);
+	stage_start_ns = os_gettime_ns();
 	output_frames();
+	output_frame_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(output_frame_name);
 
 	profile_start(render_displays_name);
+	stage_start_ns = os_gettime_ns();
 	render_displays();
+	render_displays_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(render_displays_name);
 	source_profiler_render_end();
 
+	stage_start_ns = os_gettime_ns();
 	execute_graphics_tasks();
+	graphics_tasks_time_ns = os_gettime_ns() - stage_start_ns;
 
-	frame_time_ns = os_gettime_ns() - frame_start;
+	uint64_t cpu_end_ns = 0;
+	const bool cpu_end_valid = get_graphics_thread_cpu_time_ns(&cpu_end_ns);
+	const bool cpu_time_valid = cpu_start_valid && cpu_end_valid && cpu_end_ns >= cpu_start_ns;
+	const uint64_t frame_cpu_time_ns = cpu_time_valid ? cpu_end_ns - cpu_start_ns : 0;
+	const uint64_t frame_end_ns = os_gettime_ns();
+	frame_time_ns = frame_end_ns >= frame_start ? frame_end_ns - frame_start : 0;
+	const uint64_t wake_lateness_ns =
+		frame_start > scheduled_frame_start ? frame_start - scheduled_frame_start : 0;
+	const uint64_t available_work_ns =
+		wake_lateness_ns < context->interval ? context->interval - wake_lateness_ns : 0;
+	const bool deadline_already_missed_at_start = wake_lateness_ns >= context->interval;
+	const bool frame_deadline_missed =
+		!deadline_already_missed_at_start && frame_time_ns > available_work_ns;
+
+	pthread_mutex_lock(&obs->video.performance_mutex);
+	struct obs_video_performance_stats *stats = &obs->video.performance_stats;
+	stats->frame_samples++;
+	stats->frame_wall_ns_total += frame_time_ns;
+	update_video_performance_max(&stats->frame_wall_ns_max, frame_time_ns);
+	if (cpu_time_valid) {
+		stats->frame_cpu_samples++;
+		stats->frame_cpu_ns_total += frame_cpu_time_ns;
+		update_video_performance_max(&stats->frame_cpu_ns_max, frame_cpu_time_ns);
+	}
+	if (wake_lateness_ns) {
+		stats->frame_wake_late_frames++;
+		stats->frame_wake_lateness_ns_total += wake_lateness_ns;
+		update_video_performance_max(&stats->frame_wake_lateness_ns_max, wake_lateness_ns);
+	}
+	if (deadline_already_missed_at_start)
+		stats->frame_deadlines_missed_before_work++;
+	if (frame_deadline_missed) {
+		stats->frame_deadline_misses++;
+		if (!cpu_time_valid) {
+			stats->frame_unknown_attribution_misses++;
+		} else if (frame_cpu_time_ns > available_work_ns) {
+			/* A millisecond of non-CPU time is material at common video rates. */
+			const uint64_t non_cpu_time_ns =
+				frame_time_ns > frame_cpu_time_ns ? frame_time_ns - frame_cpu_time_ns : 0;
+			if (non_cpu_time_ns >= 1000000ULL)
+				stats->frame_mixed_misses++;
+			else
+				stats->frame_cpu_dominated_misses++;
+		} else {
+			stats->frame_wall_only_misses++;
+		}
+	}
+	stats->tick_ns_total += tick_time_ns;
+	update_video_performance_max(&stats->tick_ns_max, tick_time_ns);
+	stats->output_frame_ns_total += output_frame_time_ns;
+	update_video_performance_max(&stats->output_frame_ns_max, output_frame_time_ns);
+	stats->render_displays_ns_total += render_displays_time_ns;
+	update_video_performance_max(&stats->render_displays_ns_max, render_displays_time_ns);
+	stats->graphics_tasks_ns_total += graphics_tasks_time_ns;
+	update_video_performance_max(&stats->graphics_tasks_ns_max, graphics_tasks_time_ns);
+	pthread_mutex_unlock(&obs->video.performance_mutex);
 
 	source_profiler_frame_collect();
 	profile_end(context->video_thread_name);
@@ -1193,6 +1513,37 @@ void *obs_graphics_thread(void *param)
 	while (obs_graphics_thread_loop(&context))
 #endif
 		;
+
+	struct obs_video_performance_stats stats = {0};
+	obs_get_video_performance_stats(&stats);
+	const uint64_t avg_wall_us = stats.frame_samples ? stats.frame_wall_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_cpu_us = stats.frame_cpu_samples ? stats.frame_cpu_ns_total / stats.frame_cpu_samples / 1000ULL : 0;
+	const uint64_t avg_tick_us = stats.frame_samples ? stats.tick_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_output_us = stats.frame_samples ? stats.output_frame_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_render_us = stats.frame_samples ? stats.render_displays_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_tasks_us = stats.frame_samples ? stats.graphics_tasks_ns_total / stats.frame_samples / 1000ULL : 0;
+	blog(LOG_INFO,
+	     "Graphics thread summary: frames=%llu wall_us(avg/max)=%llu/%llu cpu_us(avg/max)=%llu/%llu "
+	     "cpu_samples=%llu wake_late=%llu wake_lateness_us(avg/max)=%llu/%llu "
+	     "work_deadline_misses=%llu prework_deadline_misses=%llu "
+	     "attribution(cpu/wall_only/mixed/unknown)=%llu/%llu/%llu/%llu "
+	     "stage_avg_us(tick/output/render/tasks)=%llu/%llu/%llu/%llu.",
+	     (unsigned long long)stats.frame_samples, (unsigned long long)avg_wall_us,
+	     (unsigned long long)(stats.frame_wall_ns_max / 1000ULL),
+	     (unsigned long long)avg_cpu_us, (unsigned long long)(stats.frame_cpu_ns_max / 1000ULL),
+	     (unsigned long long)stats.frame_cpu_samples,
+	     (unsigned long long)stats.frame_wake_late_frames,
+	     (unsigned long long)(stats.frame_wake_late_frames
+					  ? stats.frame_wake_lateness_ns_total / stats.frame_wake_late_frames / 1000ULL
+					  : 0),
+	     (unsigned long long)(stats.frame_wake_lateness_ns_max / 1000ULL),
+	     (unsigned long long)stats.frame_deadline_misses,
+	     (unsigned long long)stats.frame_deadlines_missed_before_work,
+	     (unsigned long long)stats.frame_cpu_dominated_misses,
+	     (unsigned long long)stats.frame_wall_only_misses,
+	     (unsigned long long)stats.frame_mixed_misses,
+	     (unsigned long long)stats.frame_unknown_attribution_misses, (unsigned long long)avg_tick_us,
+	     (unsigned long long)avg_output_us, (unsigned long long)avg_render_us, (unsigned long long)avg_tasks_us);
 
 #ifdef _WIN32
 	uninit_winrt_state(&winrt);

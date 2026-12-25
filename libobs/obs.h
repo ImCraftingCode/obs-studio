@@ -933,6 +933,33 @@ EXPORT void obs_add_raw_audio_callback(size_t mix_idx, const struct audio_conver
 				       audio_output_callback_t callback, void *param);
 EXPORT void obs_remove_raw_audio_callback(size_t mix_idx, audio_output_callback_t callback, void *param);
 
+struct obs_video_performance_stats {
+	uint64_t frame_samples;
+	uint64_t frame_wall_ns_total;
+	uint64_t frame_wall_ns_max;
+	uint64_t frame_cpu_samples;
+	uint64_t frame_cpu_ns_total;
+	uint64_t frame_cpu_ns_max;
+	uint64_t frame_wake_late_frames;
+	uint64_t frame_wake_lateness_ns_total;
+	uint64_t frame_wake_lateness_ns_max;
+	uint64_t frame_deadline_misses;
+	uint64_t frame_deadlines_missed_before_work;
+	uint64_t frame_cpu_dominated_misses;
+	uint64_t frame_wall_only_misses;
+	uint64_t frame_mixed_misses;
+	uint64_t frame_unknown_attribution_misses;
+	uint64_t tick_ns_total;
+	uint64_t tick_ns_max;
+	uint64_t output_frame_ns_total;
+	uint64_t output_frame_ns_max;
+	uint64_t render_displays_ns_total;
+	uint64_t render_displays_ns_max;
+	uint64_t graphics_tasks_ns_total;
+	uint64_t graphics_tasks_ns_max;
+};
+
+EXPORT void obs_get_video_performance_stats(struct obs_video_performance_stats *stats);
 EXPORT uint64_t obs_get_video_frame_time(void);
 
 EXPORT double obs_get_active_fps(void);
@@ -1049,6 +1076,9 @@ EXPORT void obs_display_remove_draw_callback(obs_display_t *display,
 
 EXPORT void obs_display_set_enabled(obs_display_t *display, bool enable);
 EXPORT bool obs_display_enabled(obs_display_t *display);
+
+/** Sets the maximum presentation frame rate for a display. A value of zero disables the cap. */
+EXPORT void obs_display_set_frame_rate(obs_display_t *display, uint32_t frame_rate);
 
 EXPORT void obs_display_set_background_color(obs_display_t *display, uint32_t color);
 
@@ -2186,12 +2216,12 @@ EXPORT const char *obs_get_output_supported_video_codecs(const char *id);
 
 EXPORT const char *obs_get_output_supported_audio_codecs(const char *id);
 
-/* Add/remove packet-processing callbacks that are invoked in
- * send_interleaved(), before forwarding packets to the output service.
- * This provides a mechanism to perform packet processing outside of
- * libobs, however any callback function registering with this API should keep
- * keep code to a minimum and understand it is running synchronously with the
- * calling thread.
+/*
+ * Add/remove packet-processing callbacks invoked before encoded packets are
+ * forwarded to an output service. Callbacks run on the packet-forwarding
+ * thread for both interleaved and direct encoded-output paths. They are
+ * synchronous and must keep processing minimal; packet_time is available for
+ * video packets when OBS matched the source-frame timing record.
  */
 EXPORT void obs_output_add_packet_callback(obs_output_t *output,
 					   void (*packet_cb)(obs_output_t *output, struct encoder_packet *pkt,
@@ -2384,6 +2414,25 @@ EXPORT size_t obs_encoder_get_frame_size(const obs_encoder_t *encoder);
 
 /** For audio encoders, returns the mixer index */
 EXPORT size_t obs_encoder_get_mixer_index(const obs_encoder_t *encoder);
+EXPORT bool obs_encoder_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
+/** Non-blocking audio stats snapshot; false means the snapshot lock was busy. */
+EXPORT bool obs_encoder_try_get_audio_stats(const obs_encoder_t *encoder, struct obs_encoder_audio_stats *stats);
+EXPORT bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
+						 struct obs_encoder_video_pipeline_stats *stats);
+
+/**
+ * Completes or retires an asynchronous GPU input texture lease issued through
+ * encoder_texture. A reusable lease returns the texture to the encoder lane at
+ * next_key. A non-reusable lease retires the texture and fails that lane.
+ *
+ * Call only after the encoder has stopped using the underlying GPU resource.
+ */
+EXPORT bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, uint64_t next_key,
+					    bool reusable);
+EXPORT bool obs_encoder_set_video_pipeline_stats_callback(obs_encoder_t *encoder,
+							   obs_encoder_video_pipeline_stats_cb callback,
+							   void *data);
+EXPORT void obs_encoder_reset_audio_stats(obs_encoder_t *encoder);
 
 /* For audio encoders, returns the number of samples to skip at the beginning of the stream */
 EXPORT uint32_t obs_encoder_get_priming_samples(const obs_encoder_t *encoder);
@@ -2456,6 +2505,15 @@ EXPORT void obs_encoder_set_audio(obs_encoder_t *encoder, audio_t *audio);
 EXPORT video_t *obs_encoder_video(const obs_encoder_t *encoder);
 
 /**
+ * Returns an AddRef'd ID3D11Device as an opaque pointer for Windows GPU texture
+ * encoders. The device is shared with the libobs GPU encoder dispatcher so
+ * keyed-mutex hand-offs use one D3D11 device. The caller must call Release on
+ * the returned COM interface. Returns NULL when no D3D11 GPU dispatcher exists.
+ * On non-Windows platforms, always returns NULL.
+ */
+EXPORT void *obs_encoder_get_gpu_d3d11_device(obs_encoder_t *encoder);
+
+/**
  * Returns the parent video output context used with this encoder, or NULL if not
  * a video context. Used when an FPS divisor is set, where the original video
  * context would not otherwise be gettable.
@@ -2491,6 +2549,10 @@ EXPORT bool obs_encoder_paused(const obs_encoder_t *output);
 
 EXPORT const char *obs_encoder_get_last_error(obs_encoder_t *encoder);
 EXPORT void obs_encoder_set_last_error(obs_encoder_t *encoder, const char *message);
+/* Returns true only after the retained GPU lane has been released. */
+EXPORT bool obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder);
+/** Queue a deferred stop after an asynchronous encoder failure. Safe on worker threads. */
+EXPORT void obs_encoder_signal_failure(obs_encoder_t *encoder);
 
 EXPORT uint64_t obs_encoder_get_pause_offset(const obs_encoder_t *encoder);
 

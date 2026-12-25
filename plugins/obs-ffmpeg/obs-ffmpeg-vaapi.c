@@ -235,6 +235,8 @@ static const rc_mode_t *get_rc_mode(const char *name)
 	return rc_mode ? rc_mode : RC_MODES;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key);
+
 static bool vaapi_update(void *data, obs_data_t *settings)
 {
 	struct vaapi_encoder *enc = data;
@@ -252,8 +254,8 @@ static bool vaapi_update(void *data, obs_data_t *settings)
 	enc->context->global_quality = enc->codec == CODEC_AV1 ? qp * 5 : qp;
 
 	int level = (int)obs_data_get_int(settings, "level");
-	int bitrate = rc_mode->bitrate ? (int)obs_data_get_int(settings, "bitrate") : 0;
-	int maxrate = rc_mode->maxrate ? (int)obs_data_get_int(settings, "maxrate") : 0;
+	int bitrate = rc_mode->bitrate ? (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate") : 0;
+	int maxrate = rc_mode->maxrate ? (int)legacy_bitrate_kbps(settings, "maxrate_mibs", "maxrate") : 0;
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 
 	/* For Rate Control which allows maxrate, FFMPEG will give
@@ -760,10 +762,12 @@ fail:
 }
 
 static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_t pts, uint64_t lock_key,
-			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet)
+			     uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			     bool *texture_returned)
 {
 	UNUSED_PARAMETER(lock_key);
 	UNUSED_PARAMETER(next_key);
+	*texture_returned = false;
 
 	struct vaapi_encoder *enc = data;
 	struct vaapi_surface surface;
@@ -793,6 +797,7 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
 	gs_flush();
 
 	obs_leave_graphics();
+	*texture_returned = true;
 
 	enc->vframe->pts = pts;
 
@@ -847,6 +852,13 @@ static inline const char *vaapi_default_device(enum codec_type codec)
 	return NULL;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static void vaapi_defaults_internal(obs_data_t *settings, enum codec_type codec)
 {
 	const char *const device = vaapi_default_device(codec);
@@ -861,11 +873,11 @@ static void vaapi_defaults_internal(obs_data_t *settings, enum codec_type codec)
 	else if (codec == CODEC_AV1)
 		obs_data_set_default_int(settings, "profile", AV_PROFILE_AV1_MAIN);
 	obs_data_set_default_int(settings, "level", AV_LEVEL_UNKNOWN);
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_int(settings, "keyint_sec", 0);
 	obs_data_set_default_int(settings, "bf", 0);
 	obs_data_set_default_int(settings, "qp", 20);
-	obs_data_set_default_int(settings, "maxrate", 0);
+	obs_data_set_default_double(settings, "maxrate_mibs", 0.0);
 
 	int drm_fd = -1;
 	VADisplay va_dpy = vaapi_open_device(&drm_fd, device, "vaapi_defaults");
@@ -977,8 +989,8 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 
 	/* Set options visibility per Rate Control */
 	set_visible(ppts, "qp", rc_mode->qp);
-	set_visible(ppts, "bitrate", rc_mode->bitrate);
-	set_visible(ppts, "maxrate", rc_mode->maxrate);
+	set_visible(ppts, "bitrate_mibs", rc_mode->bitrate);
+	set_visible(ppts, "maxrate_mibs", rc_mode->maxrate);
 
 	return true;
 }
@@ -1147,11 +1159,11 @@ static obs_properties_t *vaapi_properties_internal(enum codec_type codec)
 	obs_property_set_modified_callback(list, rate_control_modified);
 
 	obs_property_t *p;
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 0, 300000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 0.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
-	p = obs_properties_add_int(props, "maxrate", obs_module_text("MaxBitrate"), 0, 300000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "maxrate_mibs", obs_module_text("MaxBitrate"), 0.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	obs_properties_add_int(props, "qp", "QP", 0, 51, 1);
 

@@ -7,6 +7,7 @@
 
 #include <obs-module.h>
 #include <ffnvcodec/nvEncodeAPI.h>
+#include "nvenc-codec-helpers.h"
 
 #define NVCODEC_CONFIGURED_VERSION ((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION)
 
@@ -26,27 +27,10 @@
 #define NVENC_13_1_OR_LATER
 #endif
 
-enum codec_type {
-	CODEC_H264,
-	CODEC_HEVC,
-	CODEC_AV1,
-};
-
-static const char *get_codec_name(enum codec_type type)
-{
-	switch (type) {
-	case CODEC_H264:
-		return "H264";
-	case CODEC_HEVC:
-		return "HEVC";
-	case CODEC_AV1:
-		return "AV1";
-	}
-
-	return "Unknown";
-}
-
 struct encoder_caps {
+	bool codec_supported;
+	int rate_control_modes;
+	uint32_t profile_mask;
 	int bframes;
 	int bref_modes;
 	int engines;
@@ -61,7 +45,14 @@ struct encoder_caps {
 	bool lookahead;
 	bool lossless;
 	bool temporal_aq;
+	bool iterative_encoding;
+	bool recon_output;
 	bool uhq;
+	uint32_t tune_preset_mask[3]; /* HQ, LL, ULL */
+	uint32_t zero_reorder_delay_preset_mask[3];
+	uint32_t uhq_preset_mask;
+	uint32_t uhq_hierarchical_preset_mask;
+	int uhq_bframes[7];
 
 	/* Yeah... */
 	bool ten_bit;
@@ -81,9 +72,11 @@ bool nv_fail2(obs_encoder_t *encoder, void *session, const char *format, ...);
 bool nv_failed2(obs_encoder_t *encoder, void *session, NVENCSTATUS err, const char *func, const char *call);
 
 struct encoder_caps *get_encoder_caps(enum codec_type codec);
+struct encoder_caps *get_encoder_caps_for_device(enum codec_type codec, int encoder_device_index);
 int num_encoder_devices(void);
 int encoder_cuda_device_index(int encoder_device_index);
 bool is_codec_supported(enum codec_type codec);
+bool is_codec_supported_for_device(enum codec_type codec, int encoder_device_index);
 bool has_broken_split_encoding(void);
 
 void register_encoders(void);

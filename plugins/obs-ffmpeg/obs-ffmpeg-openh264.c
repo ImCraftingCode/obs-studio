@@ -51,10 +51,17 @@ static void openh264_video_info(void *data, struct video_scale_info *info)
 	info->format = VIDEO_FORMAT_I420;
 }
 
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
 static bool openh264_update(struct openh264_encoder *enc, obs_data_t *settings)
 {
 	const char *profile = obs_data_get_string(settings, "profile");
-	int bitrate = (int)obs_data_get_int(settings, "bitrate");
+	int bitrate = (int)legacy_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
 	int keyint_sec = (int)obs_data_get_int(settings, "keyint_sec");
 	const char *rc_mode = "quality"; // We only want to use quality mode
 	int allow_skip_frames = 1;       // This is required for quality mode
@@ -193,7 +200,7 @@ static bool openh264_encode(void *data, struct encoder_frame *frame, struct enco
 
 void openh264_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_int(settings, "bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_string(settings, "profile", "main");
 }
 
@@ -209,8 +216,8 @@ obs_properties_t *h264_properties(enum openh264_encoder_type type)
 	obs_property_list_add_string(p, "main", "main");
 	obs_property_list_add_string(p, "high", "high");
 
-	p = obs_properties_add_int(props, "bitrate", obs_module_text("Bitrate"), 50, 300000, 50);
-	obs_property_int_set_suffix(p, " Kbps");
+	p = obs_properties_add_float(props, "bitrate_mibs", obs_module_text("Bitrate"), 50000.0 / 8388608.0, 300000.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(p, " MiB/s");
 
 	p = obs_properties_add_int(props, "keyint_sec", obs_module_text("KeyframeIntervalSec"), 0, 20, 1);
 	obs_property_int_set_suffix(p, " s");

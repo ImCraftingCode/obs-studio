@@ -82,7 +82,13 @@ void obs_canvas_release(obs_canvas_t *canvas)
 
 	obs_weak_canvas_t *control = (obs_weak_canvas_t *)canvas->context.control;
 	if (obs_ref_release(&control->ref)) {
+		control->destroy_deferred = false;
 		obs_canvas_destroy(canvas);
+		if (control->destroy_deferred) {
+			control->destroy_deferred = false;
+			obs_ref_addref(&control->ref);
+			return;
+		}
 		obs_weak_canvas_release(control);
 	}
 }
@@ -170,6 +176,7 @@ static obs_canvas_t *obs_canvas_create_internal(const char *name, const char *uu
 		canvas->mix = obs_create_video_mix(ovi);
 		if (canvas->mix) {
 			canvas->mix->view = &canvas->view;
+			canvas->mix->canvas = canvas;
 			canvas->mix->mix_audio = (flags & MIX_AUDIO) != 0;
 
 			pthread_mutex_lock(&obs->video.mixes_mutex);
@@ -210,9 +217,16 @@ obs_canvas_t *obs_canvas_create_private(const char *name, struct obs_video_info 
 
 void obs_canvas_destroy(obs_canvas_t *canvas)
 {
-	canvas_dosignal(canvas, "canvas_destroy", "destroy");
+	if (!obs_canvas_clear_mix(canvas)) {
+		canvas->destroy_pending = true;
+		((obs_weak_canvas_t *)canvas->context.control)->destroy_deferred = true;
+		blog(LOG_WARNING,
+		     "Deferring destruction of canvas '%s' because its GPU video mix still owns encoder resources.",
+		     canvas->context.name);
+		return;
+	}
 
-	obs_canvas_clear_mix(canvas);
+	canvas_dosignal(canvas, "canvas_destroy", "destroy");
 
 	obs_source_t *source = canvas->sources;
 	while (source) {
@@ -268,35 +282,66 @@ obs_canvas_t *obs_load_canvas(obs_data_t *data)
 /*** Internal API ***/
 
 /* Free canvas mix (if any) */
-void obs_canvas_clear_mix(obs_canvas_t *canvas)
+bool obs_canvas_clear_mix(obs_canvas_t *canvas)
 {
 	if (!canvas->mix)
-		return;
+		return true;
 
+	bool found = false;
+	bool cleared = false;
+	struct obs_core_video_mix *mix = canvas->mix;
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	for (size_t i = 0; i < obs->video.mixes.num; i++) {
-		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
-		if (mix == canvas->mix) {
+		if (obs->video.mixes.array[i] != mix)
+			continue;
+
+		found = true;
+		if (obs_free_video_mix(mix)) {
 			da_erase(obs->video.mixes, i);
-			obs_free_video_mix(mix);
-			break;
+			cleared = true;
 		}
+		break;
 	}
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 
-	canvas->mix = NULL;
+	if (!found)
+		blog(LOG_ERROR, "Canvas '%s' references a video mix that is missing from the global mix registry.",
+		     canvas->context.name);
+	return cleared;
 }
 
 /* Clear mixes attached to canvases */
-void obs_free_canvas_mixes(void)
+bool obs_free_canvas_mixes(void)
 {
+	DARRAY(obs_canvas_t *) canvases;
+	da_init(canvases);
+
+	/* Snapshot strong references, then clear mixes without holding the canvas
+	 * table mutex. A deferred canvas may complete destruction in this pass. */
 	pthread_mutex_lock(&obs->data.canvases_mutex);
 	struct obs_context_data *ctx, *tmp;
 	HASH_ITER (hh, (struct obs_context_data *)obs->data.canvases, ctx, tmp) {
-		obs_canvas_t *canvas = (obs_canvas_t *)ctx;
-		obs_canvas_clear_mix(canvas);
+		obs_canvas_t *canvas = obs_canvas_get_ref((obs_canvas_t *)ctx);
+		if (canvas)
+			da_push_back(canvases, &canvas);
 	}
 	pthread_mutex_unlock(&obs->data.canvases_mutex);
+
+	bool success = true;
+	for (size_t i = 0; i < canvases.num; i++) {
+		obs_canvas_t *canvas = canvases.array[i];
+		const bool cleared = obs_canvas_clear_mix(canvas);
+		if (!cleared)
+			success = false;
+
+		/* A previous last-release attempt restored one deferred owner ref.
+		 * Release that ref only after its mix is gone, then release our snapshot. */
+		if (cleared && canvas->destroy_pending)
+			obs_canvas_release(canvas);
+		obs_canvas_release(canvas);
+	}
+	da_free(canvases);
+	return success;
 }
 
 bool obs_canvas_has_valid_video_info(obs_canvas_t *canvas)
@@ -308,12 +353,14 @@ bool obs_canvas_has_valid_video_info(obs_canvas_t *canvas)
 
 bool obs_canvas_reset_video_internal(obs_canvas_t *canvas, struct obs_video_info *ovi)
 {
-	obs_canvas_clear_mix(canvas);
+	if (!obs_canvas_clear_mix(canvas))
+		return false;
 
 	canvas->ovi = *ovi;
 	canvas->mix = obs_create_video_mix(&canvas->ovi);
 	if (canvas->mix) {
 		canvas->mix->view = &canvas->view;
+		canvas->mix->canvas = canvas;
 		canvas->mix->mix_audio = (canvas->flags & MIX_AUDIO) != 0;
 
 		pthread_mutex_lock(&obs->video.mixes_mutex);

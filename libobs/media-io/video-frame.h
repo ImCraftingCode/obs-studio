@@ -29,6 +29,7 @@ struct video_frame {
 	uint32_t linesize[MAX_AV_PLANES];
 };
 
+EXPORT size_t video_frame_get_buffer_size(enum video_format format, uint32_t width, uint32_t height);
 EXPORT void video_frame_init(struct video_frame *frame, enum video_format format, uint32_t width, uint32_t height);
 
 static inline void video_frame_free(struct video_frame *frame)

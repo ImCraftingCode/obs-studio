@@ -187,6 +187,36 @@ void video_frame_get_plane_heights(uint32_t heights[MAX_AV_PLANES], enum video_f
 	}
 }
 
+size_t video_frame_get_buffer_size(enum video_format format, uint32_t width, uint32_t height)
+{
+	uint32_t linesizes[MAX_AV_PLANES] = {0};
+	uint32_t heights[MAX_AV_PLANES] = {0};
+	const size_t alignment = (size_t)base_get_alignment();
+	size_t total = 0;
+
+	if (!alignment || (alignment & (alignment - 1)))
+		return 0;
+
+	video_frame_get_linesizes(linesizes, format, width);
+	video_frame_get_plane_heights(heights, format, height);
+
+	for (uint32_t i = 0; i < MAX_AV_PLANES; i++) {
+		if (!linesizes[i] || !heights[i])
+			continue;
+		if ((size_t)heights[i] > SIZE_MAX / (size_t)linesizes[i])
+			return 0;
+
+		size_t plane_size = (size_t)linesizes[i] * (size_t)heights[i];
+		if (plane_size > SIZE_MAX - (alignment - 1))
+			return 0;
+		align_size(&plane_size, alignment);
+		if (total > SIZE_MAX - plane_size)
+			return 0;
+		total += plane_size;
+	}
+	return total;
+}
+
 void video_frame_init(struct video_frame *frame, enum video_format format, uint32_t width, uint32_t height)
 {
 	size_t size = 0;

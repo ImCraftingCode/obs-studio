@@ -89,6 +89,16 @@ struct obs_qsv {
 	qsv_param_t params;
 	qsv_t *context;
 
+	/* QSV session state is per encoder. Independent lanes must not share a
+	 * process-wide lock around steady-state encode operations. */
+	pthread_mutex_t encode_mutex;
+	bool encode_mutex_initialized;
+	pthread_mutex_t update_mutex;
+	bool update_mutex_initialized;
+	bool update_pending;
+	mfxU16 pending_target_bitrate;
+	mfxU16 pending_max_bitrate;
+
 	DARRAY(uint8_t) packet_data;
 
 	uint8_t *extra_data;
@@ -134,18 +144,30 @@ static const char *obs_qsv_getname_hevc(void *type_data)
 
 static void clear_data(struct obs_qsv *obsqsv)
 {
+	if (!obsqsv || !obsqsv->encode_mutex_initialized)
+		return;
+
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 	if (obsqsv->context) {
+		/* Only the QSV runtime's shared device/allocator accounting remains
+		 * globally serialized; other sessions keep encoding independently. */
 		pthread_mutex_lock(&g_QsvLock);
 		qsv_encoder_close(obsqsv->context);
 		obsqsv->context = NULL;
 		pthread_mutex_unlock(&g_QsvLock);
 
-		// bfree(obsqsv->sei);
 		bfree(obsqsv->extra_data);
-
-		// obsqsv->sei = NULL;
 		obsqsv->extra_data = NULL;
+		obsqsv->extra_data_size = 0;
+		obsqsv->sei = NULL;
+		obsqsv->sei_size = 0;
 	}
+	if (obsqsv->update_mutex_initialized) {
+		pthread_mutex_lock(&obsqsv->update_mutex);
+		obsqsv->update_pending = false;
+		pthread_mutex_unlock(&obsqsv->update_mutex);
+	}
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
 }
 
 static void obs_qsv_destroy(void *data)
@@ -156,15 +178,59 @@ static void obs_qsv_destroy(void *data)
 		os_end_high_performance(obsqsv->performance_token);
 		clear_data(obsqsv);
 		da_free(obsqsv->packet_data);
+		if (obsqsv->update_mutex_initialized) {
+			pthread_mutex_destroy(&obsqsv->update_mutex);
+			obsqsv->update_mutex_initialized = false;
+		}
+		if (obsqsv->encode_mutex_initialized) {
+			pthread_mutex_destroy(&obsqsv->encode_mutex);
+			obsqsv->encode_mutex_initialized = false;
+		}
 		bfree(obsqsv);
 	}
+}
+
+static void obs_qsv_destroy_uninitialized(struct obs_qsv *obsqsv)
+{
+	if (!obsqsv)
+		return;
+	if (obsqsv->update_mutex_initialized) {
+		pthread_mutex_destroy(&obsqsv->update_mutex);
+		obsqsv->update_mutex_initialized = false;
+	}
+	if (obsqsv->encode_mutex_initialized) {
+		pthread_mutex_destroy(&obsqsv->encode_mutex);
+		obsqsv->encode_mutex_initialized = false;
+	}
+	bfree(obsqsv);
+}
+
+static int64_t legacy_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	if (!obs_data_has_user_value(settings, new_key) && obs_data_has_user_value(settings, legacy_key))
+		obs_data_set_double(settings, new_key, (double)obs_data_get_int(settings, legacy_key) / 8388.608);
+	return (int64_t)(obs_data_get_double(settings, new_key) * 8388.608 + 0.5);
+}
+
+static mfxU16 qsv_bitrate_kbps(obs_data_t *settings, const char *new_key, const char *legacy_key)
+{
+	int64_t bitrate = legacy_bitrate_kbps(settings, new_key, legacy_key);
+	if (bitrate > 65535) {
+		blog(LOG_WARNING,
+		     "[qsv encoder] Requested bitrate of %lld Kbps exceeds the QSV 16-bit limit; clamping to 65535 Kbps",
+		     (long long)bitrate);
+		bitrate = 65535;
+	}
+	if (bitrate < 0)
+		bitrate = 0;
+	return (mfxU16)bitrate;
 }
 
 static void obs_qsv_defaults(obs_data_t *settings, int ver, enum qsv_codec codec)
 {
 	obs_data_set_default_string(settings, "target_usage", "TU4");
-	obs_data_set_default_int(settings, "bitrate", 5000);
-	obs_data_set_default_int(settings, "max_bitrate", 6000);
+	obs_data_set_default_double(settings, "bitrate_mibs", 5000.0 / 8388.608);
+	obs_data_set_default_double(settings, "max_bitrate_mibs", 6000.0 / 8388.608);
 	obs_data_set_default_string(settings, "profile", codec == QSV_CODEC_AVC ? "high" : "main");
 	obs_data_set_default_string(settings, "rate_control", "CBR");
 
@@ -315,11 +381,11 @@ static bool rate_control_modified(obs_properties_t *ppts, obs_property_t *p, obs
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 
 	bool bVisible = astrcmpi(rate_control, "VBR") == 0;
-	p = obs_properties_get(ppts, "max_bitrate");
+	p = obs_properties_get(ppts, "max_bitrate_mibs");
 	obs_property_set_visible(p, bVisible);
 
 	bVisible = astrcmpi(rate_control, "CQP") == 0 || astrcmpi(rate_control, "ICQ") == 0;
-	p = obs_properties_get(ppts, "bitrate");
+	p = obs_properties_get(ppts, "bitrate_mibs");
 	obs_property_set_visible(p, !bVisible);
 
 	bVisible = astrcmpi(rate_control, "CQP") == 0;
@@ -371,11 +437,11 @@ static obs_properties_t *obs_qsv_props(enum qsv_codec codec, void *unused, int v
 
 	obs_property_set_modified_callback(prop, rate_control_modified);
 
-	prop = obs_properties_add_int(props, "bitrate", TEXT_TARGET_BITRATE, 50, 10000000, 50);
-	obs_property_int_set_suffix(prop, " Kbps");
+	prop = obs_properties_add_float(props, "bitrate_mibs", TEXT_TARGET_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(prop, " MiB/s");
 
-	prop = obs_properties_add_int(props, "max_bitrate", TEXT_MAX_BITRATE, 50, 10000000, 50);
-	obs_property_int_set_suffix(prop, " Kbps");
+	prop = obs_properties_add_float(props, "max_bitrate_mibs", TEXT_MAX_BITRATE, 50000.0 / 8388608.0, 65535.0 / 8388.608, 0.001);
+	obs_property_float_set_suffix(prop, " MiB/s");
 
 	if (ver >= 2) {
 		obs_properties_add_int(props, "cqp", "CQP", 1, codec == QSV_CODEC_AV1 ? 63 : 51, 1);
@@ -446,8 +512,6 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 	const char *profile = obs_data_get_string(settings, "profile");
 	const char *rate_control = obs_data_get_string(settings, "rate_control");
 	const char *latency = obs_data_get_string(settings, "latency");
-	int target_bitrate = (int)obs_data_get_int(settings, "bitrate");
-	int max_bitrate = (int)obs_data_get_int(settings, "max_bitrate");
 	int qpi = (int)obs_data_get_int(settings, "qpi");
 	int qpp = (int)obs_data_get_int(settings, "qpp");
 	int qpb = (int)obs_data_get_int(settings, "qpb");
@@ -626,8 +690,10 @@ static void update_params(struct obs_qsv *obsqsv, obs_data_t *settings)
 		obsqsv->params.nQPP = actual_cqp;
 		obsqsv->params.nQPB = actual_cqp;
 	}
-	obsqsv->params.nTargetBitRate = (mfxU16)target_bitrate;
-	obsqsv->params.nMaxBitRate = (mfxU16)max_bitrate;
+	obsqsv->params.nTargetBitRate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	obsqsv->params.nMaxBitRate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	if (obsqsv->params.nMaxBitRate < obsqsv->params.nTargetBitRate)
+		obsqsv->params.nMaxBitRate = obsqsv->params.nTargetBitRate;
 	obsqsv->params.nWidth = (mfxU16)width;
 	obsqsv->params.nHeight = (mfxU16)height;
 	obsqsv->params.nFpsNum = (mfxU16)voi->fps_num;
@@ -735,19 +801,72 @@ static void load_headers(struct obs_qsv *obsqsv)
 static bool obs_qsv_update(void *data, obs_data_t *settings)
 {
 	struct obs_qsv *obsqsv = data;
-	obsqsv->params.nTargetBitRate = (mfxU16)obs_data_get_int(settings, "bitrate");
-
-	if (!qsv_encoder_reconfig(obsqsv->context, &obsqsv->params)) {
-		warn("Failed to reconfigure");
+	if (!obsqsv || !obsqsv->update_mutex_initialized)
 		return false;
-	}
 
+	mfxU16 target_bitrate = qsv_bitrate_kbps(settings, "bitrate_mibs", "bitrate");
+	mfxU16 max_bitrate = qsv_bitrate_kbps(settings, "max_bitrate_mibs", "max_bitrate");
+	if (max_bitrate < target_bitrate)
+		max_bitrate = target_bitrate;
+
+	/*
+	 * Do not wait behind EncodeFrameAsync/SyncOperation on the UI/control
+	 * thread. Coalesce settings changes and apply the latest snapshot from
+	 * this encoder's lane worker after its current frame has been extracted.
+	 */
+	pthread_mutex_lock(&obsqsv->update_mutex);
+	obsqsv->pending_target_bitrate = target_bitrate;
+	obsqsv->pending_max_bitrate = max_bitrate;
+	obsqsv->update_pending = true;
+	pthread_mutex_unlock(&obsqsv->update_mutex);
 	return true;
+}
+
+/* Caller holds encode_mutex, so the QSV session cannot be in Encode/Reset concurrently. */
+static bool obs_qsv_apply_pending_update_locked(struct obs_qsv *obsqsv)
+{
+	bool pending = false;
+	mfxU16 target_bitrate = 0;
+	mfxU16 max_bitrate = 0;
+
+	pthread_mutex_lock(&obsqsv->update_mutex);
+	if (obsqsv->update_pending) {
+		pending = true;
+		target_bitrate = obsqsv->pending_target_bitrate;
+		max_bitrate = obsqsv->pending_max_bitrate;
+		obsqsv->update_pending = false;
+	}
+	pthread_mutex_unlock(&obsqsv->update_mutex);
+
+	if (!pending)
+		return true;
+	if (!obsqsv->context)
+		return false;
+
+	obsqsv->params.nTargetBitRate = target_bitrate;
+	obsqsv->params.nMaxBitRate = max_bitrate;
+
+	/* qsv_encoder_reconfig resets this QSV session's encoder component.
+	 * It does not open/close the process-wide D3D allocator; encode_mutex
+	 * already serializes it against this instance's frame submission. */
+	return qsv_encoder_reconfig(obsqsv->context, &obsqsv->params);
 }
 
 static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_encoder_t *encoder, bool useTexAlloc)
 {
 	struct obs_qsv *obsqsv = bzalloc(sizeof(struct obs_qsv));
+	if (!obsqsv)
+		return NULL;
+	if (pthread_mutex_init(&obsqsv->encode_mutex, NULL) != 0) {
+		obs_qsv_destroy_uninitialized(obsqsv);
+		return NULL;
+	}
+	obsqsv->encode_mutex_initialized = true;
+	if (pthread_mutex_init(&obsqsv->update_mutex, NULL) != 0) {
+		obs_qsv_destroy_uninitialized(obsqsv);
+		return NULL;
+	}
+	obsqsv->update_mutex_initialized = true;
 	obsqsv->encoder = encoder;
 	obsqsv->codec = codec;
 
@@ -760,7 +879,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 			const char *const text = obs_module_text("10bitUnsupportedAvc");
 			obs_encoder_set_last_error(encoder, text);
 			error("%s", text);
-			bfree(obsqsv);
+			obs_qsv_destroy_uninitialized(obsqsv);
 			return NULL;
 		}
 		obsqsv->params.video_fmt_10bit = true;
@@ -770,7 +889,7 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		const char *const text = obs_module_text("16bitUnsupported");
 		obs_encoder_set_last_error(encoder, text);
 		error("%s", text);
-		bfree(obsqsv);
+		obs_qsv_destroy_uninitialized(obsqsv);
 		return NULL;
 	}
 	default:
@@ -780,15 +899,22 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 			const char *const text = obs_module_text("8bitUnsupportedHdr");
 			obs_encoder_set_last_error(encoder, text);
 			error("%s", text);
-			bfree(obsqsv);
+			obs_qsv_destroy_uninitialized(obsqsv);
 			return NULL;
 		}
 		}
 	}
 
+	unsigned short version_major = 0;
+	unsigned short version_minor = 0;
 	if (update_settings(obsqsv, settings)) {
+		/* oneVPL's shared D3D11 allocator and encoder reference count are
+		 * process-wide. Serialize construction only, not EncodeFrameAsync. */
 		pthread_mutex_lock(&g_QsvLock);
 		obsqsv->context = qsv_encoder_open(&obsqsv->params, codec, useTexAlloc);
+		qsv_encoder_version(&g_verMajor, &g_verMinor);
+		version_major = g_verMajor;
+		version_minor = g_verMinor;
 		pthread_mutex_unlock(&g_QsvLock);
 
 		if (obsqsv->context == NULL)
@@ -801,15 +927,14 @@ static void *obs_qsv_create(enum qsv_codec codec, obs_data_t *settings, obs_enco
 		warn("bad settings specified");
 	}
 
-	qsv_encoder_version(&g_verMajor, &g_verMinor);
 
 	blog(LOG_INFO,
 	     "\tmajor:          %d\n"
 	     "\tminor:          %d",
-	     g_verMajor, g_verMinor);
+	     version_major, version_minor);
 
 	if (!obsqsv->context) {
-		bfree(obsqsv);
+		obs_qsv_destroy_uninitialized(obsqsv);
 		return NULL;
 	}
 
@@ -1194,10 +1319,10 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 {
 	struct obs_qsv *obsqsv = data;
 
-	if (!frame || !packet || !received_packet)
+	if (!frame || !packet || !received_packet || !obsqsv->encode_mutex_initialized)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1221,7 +1346,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_mutex);
 		return false;
 	}
 
@@ -1232,15 +1357,24 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	const bool update_success = obs_qsv_apply_pending_update_locked(obsqsv);
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
+	if (!update_success) {
+		obs_encoder_set_last_error(obsqsv->encoder,
+					   "Quick Sync failed to apply a deferred bitrate update after the current frame.");
+		obs_encoder_signal_failure(obsqsv->encoder);
+	}
 
 	return true;
 }
 
 static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t pts, uint64_t lock_key,
-			       uint64_t *next_key, struct encoder_packet *packet, bool *received_packet)
+			       uint64_t *next_key, struct encoder_packet *packet, bool *received_packet,
+			       bool *texture_returned)
 {
 	struct obs_qsv *obsqsv = data;
+
+	*texture_returned = false;
 
 #ifdef _WIN32
 	if (!tex || tex->handle == GS_INVALID_HANDLE) {
@@ -1252,10 +1386,10 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 		return false;
 	}
 
-	if (!packet || !received_packet)
+	if (!packet || !received_packet || !obsqsv->encode_mutex_initialized)
 		return false;
 
-	pthread_mutex_lock(&g_QsvLock);
+	pthread_mutex_lock(&obsqsv->encode_mutex);
 
 	video_t *video = obs_encoder_video(obsqsv->encoder);
 	const struct video_output_info *voi = video_output_get_info(video);
@@ -1269,11 +1403,12 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	if (obs_encoder_has_roi(obsqsv->encoder))
 		obs_qsv_setup_rois(obsqsv);
 
-	ret = qsv_encoder_encode_tex(obsqsv->context, qsvPTS, (void *)tex, lock_key, next_key, &pBS);
+	ret = qsv_encoder_encode_tex(obsqsv->context, qsvPTS, (void *)tex, lock_key, next_key,
+				     texture_returned, &pBS);
 
 	if (ret < 0) {
 		warn("encode failed");
-		pthread_mutex_unlock(&g_QsvLock);
+		pthread_mutex_unlock(&obsqsv->encode_mutex);
 		return false;
 	}
 
@@ -1284,7 +1419,13 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	else if (obsqsv->codec == QSV_CODEC_HEVC)
 		parse_packet_hevc(obsqsv, packet, pBS, voi, received_packet);
 
-	pthread_mutex_unlock(&g_QsvLock);
+	const bool update_success = obs_qsv_apply_pending_update_locked(obsqsv);
+	pthread_mutex_unlock(&obsqsv->encode_mutex);
+	if (!update_success) {
+		obs_encoder_set_last_error(obsqsv->encoder,
+					   "Quick Sync failed to apply a deferred bitrate update after the current frame.");
+		obs_encoder_signal_failure(obsqsv->encoder);
+	}
 
 	return true;
 }
@@ -1298,6 +1439,9 @@ struct obs_encoder_info obs_qsv_encoder_tex = {
 	.destroy = obs_qsv_destroy,
 	.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_DEPRECATED,
 	.encode_texture2 = obs_qsv_encode_tex,
+#ifdef _WIN32
+	.texture_handle_only = true,
+#endif
 	.update = obs_qsv_update,
 	.get_properties = obs_qsv_props_h264,
 	.get_defaults = obs_qsv_defaults_h264_v1,
@@ -1332,6 +1476,9 @@ struct obs_encoder_info obs_qsv_encoder_tex_v2 = {
 	.destroy = obs_qsv_destroy,
 	.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_ROI,
 	.encode_texture2 = obs_qsv_encode_tex,
+#ifdef _WIN32
+	.texture_handle_only = true,
+#endif
 	.update = obs_qsv_update,
 	.get_properties = obs_qsv_props_h264_v2,
 	.get_defaults = obs_qsv_defaults_h264_v2,
@@ -1366,6 +1513,9 @@ struct obs_encoder_info obs_qsv_av1_encoder_tex = {
 	.destroy = obs_qsv_destroy,
 	.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_ROI,
 	.encode_texture2 = obs_qsv_encode_tex,
+#ifdef _WIN32
+	.texture_handle_only = true,
+#endif
 	.update = obs_qsv_update,
 	.get_properties = obs_qsv_props_av1,
 	.get_defaults = obs_qsv_defaults_av1,
@@ -1398,6 +1548,9 @@ struct obs_encoder_info obs_qsv_hevc_encoder_tex = {
 	.destroy = obs_qsv_destroy,
 	.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_ROI,
 	.encode_texture2 = obs_qsv_encode_tex,
+#ifdef _WIN32
+	.texture_handle_only = true,
+#endif
 	.update = obs_qsv_update,
 	.get_properties = obs_qsv_props_hevc,
 	.get_defaults = obs_qsv_defaults_hevc,

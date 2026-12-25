@@ -24,6 +24,7 @@
 #else
 #define _GNU_SOURCE
 #include <semaphore.h>
+#include <errno.h>
 #endif
 
 #if defined(__FreeBSD__)
@@ -250,7 +251,12 @@ int os_sem_wait(os_sem_t *sem)
 {
 	if (!sem)
 		return -1;
-	return sem_wait(&sem->sem);
+
+	int ret;
+	do {
+		ret = sem_wait(&sem->sem);
+	} while (ret != 0 && errno == EINTR);
+	return ret;
 }
 
 #endif

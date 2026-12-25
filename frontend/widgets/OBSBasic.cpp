@@ -157,6 +157,8 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 		[this]() {
 			this->recordingStarted = true;
 			this->recordingPaused = false;
+			if (ui->preview->GetDisplay())
+				obs_display_set_frame_rate(ui->preview->GetDisplay(), 30);
 		},
 		Qt::DirectConnection);
 	connect(
@@ -170,6 +172,8 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 		[this]() {
 			this->recordingStarted = false;
 			this->recordingPaused = false;
+			if (ui->preview->GetDisplay())
+				obs_display_set_frame_rate(ui->preview->GetDisplay(), 60);
 		},
 		Qt::DirectConnection);
 
@@ -1051,6 +1055,7 @@ void OBSBasic::OBSInit()
 	disableSaving--;
 
 	auto addDisplay = [this](OBSQTDisplay *window) {
+		obs_display_set_frame_rate(window->GetDisplay(), RecordingActive() ? 30 : 60);
 		obs_display_add_draw_callback(window->GetDisplay(), OBSBasic::RenderMain, this);
 
 		struct obs_video_info ovi;

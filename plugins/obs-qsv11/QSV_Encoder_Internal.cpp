@@ -336,10 +336,10 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 		m_co3.Header.BufferSz = sizeof(m_co3);
 		m_co3.WinBRCSize = pParams->nFpsNum / pParams->nFpsDen;
 
-		if (codec == QSV_CODEC_AVC || codec == QSV_CODEC_HEVC) {
-			m_co3.WinBRCMaxAvgKbps = mfxU16(1.3 * pParams->nTargetBitRate);
-		} else if (codec == QSV_CODEC_AV1) {
-			m_co3.WinBRCMaxAvgKbps = mfxU16(1.2 * pParams->nTargetBitRate);
+		if (codec == QSV_CODEC_AVC || codec == QSV_CODEC_HEVC || codec == QSV_CODEC_AV1) {
+			const double max_avg_factor = codec == QSV_CODEC_AV1 ? 1.2 : 1.3;
+			const mfxU32 max_avg_kbps = static_cast<mfxU32>(max_avg_factor * pParams->nTargetBitRate);
+			m_co3.WinBRCMaxAvgKbps = static_cast<mfxU16>(max_avg_kbps > 65535 ? 65535 : max_avg_kbps);
 		}
 		extendedBuffers.push_back((mfxExtBuffer *)&m_co3);
 	}
@@ -467,9 +467,38 @@ mfxStatus QSV_Encoder_Internal::InitParams(qsv_param_t *pParams, enum qsv_codec 
 
 bool QSV_Encoder_Internal::UpdateParams(qsv_param_t *pParams)
 {
-	switch (pParams->nRateControl) {
+	mfxPlatform platform{};
+	MFXVideoCORE_QueryPlatform(m_session, &platform);
+
+	const mfxU16 rate_control = m_mfxEncParams.mfx.RateControlMethod;
+	const mfxU16 target_bitrate = pParams->nTargetBitRate;
+
+	switch (rate_control) {
 	case MFX_RATECONTROL_CBR:
-		m_mfxEncParams.mfx.TargetKbps = pParams->nTargetBitRate;
+	case MFX_RATECONTROL_LA_HRD:
+		m_mfxEncParams.mfx.TargetKbps = target_bitrate;
+		if (HasOptimizedBRCSupport(platform, m_ver, MFX_RATECONTROL_CBR))
+			m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 1;
+		else
+			m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 2;
+		m_mfxEncParams.mfx.InitialDelayInKB = m_mfxEncParams.mfx.BufferSizeInKB / 2;
+
+		if (HasOptimizedBRCSupport(platform, m_ver, MFX_RATECONTROL_CBR)) {
+			mfxU32 max_avg_kbps;
+			if (m_mfxEncParams.mfx.CodecId == MFX_CODEC_AV1)
+				max_avg_kbps = static_cast<mfxU32>(1.2 * target_bitrate);
+			else
+				max_avg_kbps = static_cast<mfxU32>(1.3 * target_bitrate);
+			m_co3.WinBRCMaxAvgKbps = static_cast<mfxU16>(max_avg_kbps > 65535 ? 65535 : max_avg_kbps);
+		}
+		break;
+	case MFX_RATECONTROL_VBR:
+	case MFX_RATECONTROL_LA:
+		m_mfxEncParams.mfx.TargetKbps = target_bitrate;
+		m_mfxEncParams.mfx.MaxKbps = pParams->nMaxBitRate < target_bitrate ? target_bitrate : pParams->nMaxBitRate;
+		m_mfxEncParams.mfx.BufferSizeInKB = (target_bitrate / 8) * 2;
+		m_mfxEncParams.mfx.InitialDelayInKB = target_bitrate / 8;
+		break;
 	default:
 		break;
 	}
@@ -806,9 +835,10 @@ mfxStatus QSV_Encoder_Internal::Encode(uint64_t ts, uint8_t *pDataY, uint8_t *pD
 }
 
 mfxStatus QSV_Encoder_Internal::Encode_tex(uint64_t ts, void *tex, uint64_t lock_key, uint64_t *next_key,
-					   mfxBitstream **pBS)
+					   bool *texture_returned, mfxBitstream **pBS)
 {
 	mfxStatus sts = MFX_ERR_NONE;
+	*texture_returned = false;
 	*pBS = NULL;
 	int nTaskIdx = GetFreeTaskIndex(m_pTaskPool, m_nTaskPool);
 	int nSurfIdx = GetFreeSurfaceIndex(m_pmfxSurfaces, m_nSurfNum);
@@ -837,7 +867,8 @@ mfxStatus QSV_Encoder_Internal::Encode_tex(uint64_t ts, void *tex, uint64_t lock
 	pSurface->Data.TimeStamp = ts;
 	if (m_bUseTexAlloc) {
 		// mfxU64 isn't consistent with stdint, requiring a cast to be multi-platform.
-		sts = simple_copytex(m_mfxAllocator.pthis, pSurface->Data.MemId, tex, lock_key, (mfxU64 *)next_key);
+		sts = simple_copytex(m_mfxAllocator.pthis, pSurface->Data.MemId, tex, lock_key, (mfxU64 *)next_key,
+				     texture_returned);
 		MSDK_CHECK_RESULT(sts, MFX_ERR_NONE, sts);
 	}
 
