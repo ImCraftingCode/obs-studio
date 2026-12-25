@@ -831,15 +831,15 @@ static bool init_encoder_base(struct nvenc_data *enc, obs_data_t *settings)
 	}
 
 	/*
-	 * The output worker now waits for completion independently of the OBS GPU
-	 * encode thread, so the old four-times-frameIntervalP cushion is no longer
-	 * needed to hide synchronous bitstream-lock latency. NVIDIA's SDK sample
-	 * sizes its asynchronous ring as frameIntervalP + lookahead + 3 extra
-	 * buffers. Keep the larger legacy ring for iterative state search, whose
-	 * candidate/reconstruction pipeline has separate ownership constraints.
+	 * Normal recording uses asynchronous completion, but its bitstream ring
+	 * must still absorb short driver/worker service-time outliers without
+	 * immediately applying submission backpressure to the GPU lane. The recent
+	 * 4K60 run reached a 14-request submission queue while the five-slot ring
+	 * was full. Keep at least sixteen normal-mode slots; the ring remains
+	 * bounded by 64, and iterative mode retains its separate sizing policy.
 	 */
 	int buf_count = enc->iterative_enabled ? max(4, config->frameIntervalP * 4)
-					       : max(4, config->frameIntervalP + 3);
+					       : max(16, config->frameIntervalP + 3);
 	if (lookahead)
 		buf_count = max(buf_count, config->frameIntervalP + rc_lookahead + EXTRA_BUFFERS);
 
