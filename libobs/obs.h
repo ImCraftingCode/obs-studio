@@ -944,6 +944,7 @@ struct obs_video_performance_stats {
 	uint64_t frame_wake_lateness_ns_total;
 	uint64_t frame_wake_lateness_ns_max;
 	uint64_t frame_deadline_misses;
+	uint64_t frame_deadlines_missed_before_work;
 	uint64_t frame_cpu_dominated_misses;
 	uint64_t frame_wall_only_misses;
 	uint64_t frame_mixed_misses;

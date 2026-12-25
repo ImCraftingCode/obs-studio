@@ -138,6 +138,7 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	skippedFrames = new QLabel(this);
 	missedFrames = new QLabel(this);
 	graphicsThreadTime = new QLabel(this);
+	graphicsThreadWakeLateness = new QLabel(this);
 	graphicsThreadOverruns = new QLabel(this);
 	graphicsThreadStages = new QLabel(this);
 
@@ -152,6 +153,7 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	newStat("MissedFrames", missedFrames, 2);
 	newStat("SkippedFrames", skippedFrames, 2);
 	newStat("GraphicsThreadTime", graphicsThreadTime, 2);
+	newStat("GraphicsThreadWakeLateness", graphicsThreadWakeLateness, 2);
 	newStat("GraphicsThreadOverruns", graphicsThreadOverruns, 2);
 	newStat("GraphicsThreadStages", graphicsThreadStages, 2);
 
@@ -540,17 +542,27 @@ void OBSBasicStats::Update()
 	const uint64_t cpuSamples = performance.frame_cpu_samples - firstPerformanceStats.frame_cpu_samples;
 	const uint64_t wallNs = performance.frame_wall_ns_total - firstPerformanceStats.frame_wall_ns_total;
 	const uint64_t cpuNs = performance.frame_cpu_ns_total - firstPerformanceStats.frame_cpu_ns_total;
-	const uint64_t avgWallMs = frameSamples ? wallNs / frameSamples / 1000000ULL : 0;
-	const uint64_t avgCpuMs = cpuSamples ? cpuNs / cpuSamples / 1000000ULL : 0;
-	const uint64_t avgNonCpuMs = avgWallMs > avgCpuMs ? avgWallMs - avgCpuMs : 0;
+	const double avgWallMs = frameSamples ? (double)wallNs / (double)frameSamples / 1000000.0 : 0.0;
+	const double avgCpuMs = cpuSamples ? (double)cpuNs / (double)cpuSamples / 1000000.0 : 0.0;
+	const double avgNonCpuMs = avgWallMs > avgCpuMs ? avgWallMs - avgCpuMs : 0.0;
 	if (cpuSamples) {
 		graphicsThreadTime->setText(QString("%1 / %2 / %3 ms")
-						    .arg(avgWallMs)
-						    .arg(avgCpuMs)
-						    .arg(avgNonCpuMs));
+						    .arg(avgWallMs, 0, 'f', 2)
+						    .arg(avgCpuMs, 0, 'f', 2)
+						    .arg(avgNonCpuMs, 0, 'f', 2));
 	} else {
-		graphicsThreadTime->setText(QString("%1 ms / CPU unavailable").arg(avgWallMs));
+		graphicsThreadTime->setText(QString("%1 ms / CPU unavailable").arg(avgWallMs, 0, 'f', 2));
 	}
+	const uint64_t wakeLateFrames = performance.frame_wake_late_frames -
+				       firstPerformanceStats.frame_wake_late_frames;
+	const uint64_t wakeLatenessNs = performance.frame_wake_lateness_ns_total -
+					firstPerformanceStats.frame_wake_lateness_ns_total;
+	const double avgWakeLatenessMs =
+		wakeLateFrames ? (double)wakeLatenessNs / (double)wakeLateFrames / 1000000.0 : 0.0;
+	graphicsThreadWakeLateness->setText(QString("%1 / %2 / %3 ms")
+						    .arg(wakeLateFrames)
+						    .arg(avgWakeLatenessMs, 0, 'f', 2)
+						    .arg((double)performance.frame_wake_lateness_ns_max / 1000000.0, 0, 'f', 2));
 	const uint64_t cpuDominated = performance.frame_cpu_dominated_misses -
 				      firstPerformanceStats.frame_cpu_dominated_misses;
 	const uint64_t wallOnly = performance.frame_wall_only_misses -
@@ -561,8 +573,11 @@ void OBSBasicStats::Update()
 				 firstPerformanceStats.frame_unknown_attribution_misses;
 	const uint64_t deadlineMisses = performance.frame_deadline_misses -
 					firstPerformanceStats.frame_deadline_misses;
-	graphicsThreadOverruns->setText(QString("%1 (%2 / %3 / %4 / %5)")
+	const uint64_t preworkMisses = performance.frame_deadlines_missed_before_work -
+					firstPerformanceStats.frame_deadlines_missed_before_work;
+	graphicsThreadOverruns->setText(QString("%1 / pre-work %2 (%3 / %4 / %5 / %6)")
 						.arg(deadlineMisses)
+						.arg(preworkMisses)
 						.arg(cpuDominated)
 						.arg(wallOnly)
 						.arg(mixed)

@@ -1358,8 +1358,7 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 
 	stage_start_ns = os_gettime_ns();
 	update_active_states();
-	const uint64_t active_state_time_ns = os_gettime_ns() - stage_start_ns;
-	UNUSED_PARAMETER(active_state_time_ns);
+	/* Active-state changes are included in total frame work time. */
 
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
@@ -1376,13 +1375,10 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 
 #ifdef _WIN32
 	MSG msg;
-	stage_start_ns = os_gettime_ns();
 	while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
 		TranslateMessage(&msg);
 		DispatchMessage(&msg);
 	}
-	/* Message-pump work is included in total frame wall/CPU time. */
-	UNUSED_PARAMETER(stage_start_ns);
 #endif
 
 	source_profiler_render_begin();
@@ -1413,7 +1409,9 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 		frame_start > scheduled_frame_start ? frame_start - scheduled_frame_start : 0;
 	const uint64_t available_work_ns =
 		wake_lateness_ns < context->interval ? context->interval - wake_lateness_ns : 0;
-	const bool frame_deadline_missed = frame_time_ns > available_work_ns;
+	const bool deadline_already_missed_at_start = wake_lateness_ns >= context->interval;
+	const bool frame_deadline_missed =
+		!deadline_already_missed_at_start && frame_time_ns > available_work_ns;
 
 	pthread_mutex_lock(&obs->video.performance_mutex);
 	struct obs_video_performance_stats *stats = &obs->video.performance_stats;
@@ -1430,6 +1428,8 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 		stats->frame_wake_lateness_ns_total += wake_lateness_ns;
 		update_video_performance_max(&stats->frame_wake_lateness_ns_max, wake_lateness_ns);
 	}
+	if (deadline_already_missed_at_start)
+		stats->frame_deadlines_missed_before_work++;
 	if (frame_deadline_missed) {
 		stats->frame_deadline_misses++;
 		if (!cpu_time_valid) {
@@ -1527,7 +1527,8 @@ void *obs_graphics_thread(void *param)
 	blog(LOG_INFO,
 	     "Graphics thread summary: frames=%llu wall_us(avg/max)=%llu/%llu cpu_us(avg/max)=%llu/%llu "
 	     "cpu_samples=%llu wake_late=%llu wake_lateness_us(avg/max)=%llu/%llu "
-	     "work_deadline_misses=%llu attribution(cpu/wall_only/mixed/unknown)=%llu/%llu/%llu/%llu "
+	     "work_deadline_misses=%llu prework_deadline_misses=%llu "
+	     "attribution(cpu/wall_only/mixed/unknown)=%llu/%llu/%llu/%llu "
 	     "stage_avg_us(tick/output/render/tasks)=%llu/%llu/%llu/%llu.",
 	     (unsigned long long)stats.frame_samples, (unsigned long long)avg_wall_us,
 	     (unsigned long long)(stats.frame_wall_ns_max / 1000ULL),
@@ -1539,6 +1540,7 @@ void *obs_graphics_thread(void *param)
 					  : 0),
 	     (unsigned long long)(stats.frame_wake_lateness_ns_max / 1000ULL),
 	     (unsigned long long)stats.frame_deadline_misses,
+	     (unsigned long long)stats.frame_deadlines_missed_before_work,
 	     (unsigned long long)stats.frame_cpu_dominated_misses,
 	     (unsigned long long)stats.frame_wall_only_misses,
 	     (unsigned long long)stats.frame_mixed_misses,
