@@ -311,7 +311,10 @@ struct nvenc_data {
 	/* Dedicated worker conditions: only the matching worker waits on each. */
 	pthread_cond_t submit_cond;
 	pthread_cond_t completion_cond;
-	/* Broadcast-only condition for external state/drain waiters. */
+	/*
+	 * Shared packet/state condition for packet consumers and lifecycle/drain waiters.
+	 * Never use pthread_cond_signal here: multiple unrelated waiter classes share it.
+	 */
 	pthread_cond_t output_cond;
 	struct nvenc_pipeline_stats pipeline_stats; /* Protected by output_mutex. */
 	pthread_t output_thread;
