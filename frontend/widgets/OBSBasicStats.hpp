@@ -101,6 +101,7 @@ class OBSBasicStats : public QFrame {
 		QPointer<QProgressBar> submissionProgress;
 		QPointer<QProgressBar> inFlightProgress;
 		QPointer<QProgressBar> sharedGpuProgress;
+		QPointer<QProgressBar> sharedGpuMemoryProgress;
 		QPointer<QProgressBar> laneProgress;
 	};
 	QList<NVENCStatsRow> nvencStatsRows;

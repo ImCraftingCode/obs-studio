@@ -43,6 +43,24 @@ static void usage_over_budget_is_safely_clamped(void **state)
 }
 
 
+static void dynamic_pool_budget_adjusts_for_current_usage(void **state)
+{
+	(void)state;
+	/* The pool's existing allocation is part of DXGI CurrentUsage. */
+	assert_int_equal(gpu_encode_select_total_pool_budget(1024 * MiB, 256 * MiB, 2048 * MiB,
+							     1792 * MiB, 64 * MiB, true),
+			 448 * MiB);
+	assert_int_equal(gpu_encode_select_total_pool_budget(1024 * MiB, 256 * MiB, 1024 * MiB,
+							     960 * MiB, 64 * MiB, true),
+			 256 * MiB);
+	/* When DXGI usage exceeds the new budget, schedule release of the overage plus reserve. */
+	assert_int_equal(gpu_encode_select_total_pool_budget(1024 * MiB, 512 * MiB, 1024 * MiB,
+							     1100 * MiB, 64 * MiB, true),
+			 372 * MiB);
+	assert_int_equal(gpu_encode_select_total_pool_budget(1024 * MiB, 256 * MiB, 0, 0, 64 * MiB, false),
+			 1024 * MiB);
+}
+
 static void lane_growth_start_rotates_by_source_sequence(void **state)
 {
 	(void)state;
@@ -75,6 +93,7 @@ int main(void)
 		cmocka_unit_test(adapter_reserve_is_not_consumed),
 		cmocka_unit_test(configured_hard_cap_is_never_exceeded),
 		cmocka_unit_test(usage_over_budget_is_safely_clamped),
+		cmocka_unit_test(dynamic_pool_budget_adjusts_for_current_usage),
 		cmocka_unit_test(lane_growth_start_rotates_by_source_sequence),
 		cmocka_unit_test(keyed_mutex_timeout_has_bounded_recovery_window),
 	};

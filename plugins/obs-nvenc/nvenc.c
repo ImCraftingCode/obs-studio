@@ -1876,6 +1876,18 @@ static void *nvenc_create_internal(enum codec_type codec, obs_data_t *settings, 
 		goto fail;
 	}
 #ifdef _WIN32
+	/*
+	 * Direct shared-texture input is the normal path. Keep a smaller independent
+	 * private texture set only for registration/map fallback; do not size it
+	 * to the bitstream completion ring. The latter remains at its bounded
+	 * 16-slot minimum (or the configured look-ahead depth).
+	 */
+	if (texture && !enc->iterative_enabled && enc->input_surface_count > 4) {
+		const uint32_t ring_count = enc->buf_count;
+		enc->input_surface_count = 4;
+		info("D3D11 direct-input mode retains four private fallback surfaces independently of the %u-slot bitstream ring.",
+		     ring_count);
+	}
 	if (enc->async_enabled) {
 		enc->output_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 		if (!enc->output_stop_event)

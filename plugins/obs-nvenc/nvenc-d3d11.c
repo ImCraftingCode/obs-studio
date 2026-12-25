@@ -206,7 +206,7 @@ static bool d3d11_texture_init(struct nvenc_data *enc, struct nv_texture *nvtex)
 		return false;
 	}
 
-	tex->lpVtbl->SetEvictionPriority(tex, DXGI_RESOURCE_PRIORITY_MAXIMUM);
+	/* Keep the DXGI default eviction priority so foreground GPU workloads can reclaim residency. */
 
 	NV_ENC_REGISTER_RESOURCE res = {NV_ENC_REGISTER_RESOURCE_VER};
 	res.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -260,8 +260,8 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 		uint64_t pending_count = budget_bytes / frame_bytes;
 		if (!pending_count)
 			pending_count = 1;
-		if (pending_count > 8)
-			pending_count = 8;
+		if (pending_count > 2)
+			pending_count = 2;
 		enc->pending_texture_count = (uint32_t)pending_count;
 		/* Each direct surface and deferred texture can own one queued request.
 		 * Preallocate their combined bounded maximum so the shared OBS GPU
@@ -292,7 +292,7 @@ bool d3d11_init_textures(struct nvenc_data *enc)
 				return false;
 			}
 
-			texture->lpVtbl->SetEvictionPriority(texture, DXGI_RESOURCE_PRIORITY_MAXIMUM);
+			/* Keep deferred fallback copies at the DXGI default eviction priority. */
 			struct nv_pending_texture pending = {.tex = texture};
 			da_push_back(enc->pending_textures, &pending);
 		}
@@ -432,7 +432,7 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, const struct
 		}
 	}
 
-	input_tex->lpVtbl->SetEvictionPriority(input_tex, DXGI_RESOURCE_PRIORITY_MAXIMUM);
+	/* Do not pin shared OBS lane textures ahead of the game or other GPU workloads. */
 	*km_out = km;
 
 	struct handle_tex new_ht = {.handle = handle, .tex = input_tex, .km = km};

@@ -1040,6 +1040,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.submissionProgress = new QProgressBar(row.container.data());
 			row.inFlightProgress = new QProgressBar(row.container.data());
 			row.sharedGpuProgress = new QProgressBar(row.container.data());
+			row.sharedGpuMemoryProgress = new QProgressBar(row.container.data());
 			row.laneProgress = new QProgressBar(row.container.data());
 
 			row.inputProgress->setRange(0, 100);
@@ -1057,6 +1058,9 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			row.sharedGpuProgress->setRange(0, 100);
 			row.sharedGpuProgress->setTextVisible(true);
 			row.sharedGpuProgress->setFormat(QTStr("Basic.Stats.NVENC.SharedGPUProgress"));
+			row.sharedGpuMemoryProgress->setRange(0, 100);
+			row.sharedGpuMemoryProgress->setTextVisible(true);
+			row.sharedGpuMemoryProgress->setFormat(QTStr("Basic.Stats.NVENC.SharedGPUMemoryProgress"));
 			row.laneProgress->setRange(0, 100);
 			row.laneProgress->setTextVisible(true);
 			row.laneProgress->setFormat(QTStr("Basic.Stats.NVENC.LaneProgress"));
@@ -1067,6 +1071,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			layout->addWidget(row.submissionProgress.data());
 			layout->addWidget(row.inFlightProgress.data());
 			layout->addWidget(row.sharedGpuProgress.data());
+			layout->addWidget(row.sharedGpuMemoryProgress.data());
 			layout->addWidget(row.laneProgress.data());
 			videoEncoderLayout->addWidget(row.container.data());
 			nvencStatsRows.push_back(row);
@@ -1115,6 +1120,19 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 				  .arg((qulonglong)stats.shared_gpu_fanout_max_us)
 				  .arg((qulonglong)stats.shared_gpu_fanout_failures)
 			: QTStr("Basic.Stats.NVENC.SharedGPUInactive"));
+		const QString sharedGpuMemory = !stats.shared_gpu_snapshot_valid
+			? QTStr("Basic.Stats.NVENC.SharedGPUMemoryDeferred")
+			: (!stats.shared_gpu_memory_budget_valid
+				   ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryUnknown")
+				   : QTStr("Basic.Stats.NVENC.SharedGPUMemory")
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_allocated_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_budget_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_peak_allocated_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_adapter_headroom_bytes))
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_successes)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_requests)
+					     .arg((qulonglong)stats.shared_gpu_pool_release_count)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_budget_denials));
 		const QString lane = !stats.lane_snapshot_valid
 			? QTStr("Basic.Stats.NVENC.LaneDeferred")
 			: (stats.lane_present
@@ -1200,8 +1218,9 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 		}
 		const QString pressure = QTStr("Basic.Stats.NVENC.Bottleneck").arg(QTStr(bottleneckKey));
 		row.label->setText(heading + QLatin1Char('\n') + mode + QLatin1Char('\n') +
-				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') + lane +
-				   QLatin1Char('\n') + flow + QLatin1Char('\n') + coreDelivery + QLatin1Char('\n') +
+				   queues + QLatin1Char('\n') + sharedGpu + QLatin1Char('\n') + sharedGpuMemory +
+				   QLatin1Char('\n') + lane + QLatin1Char('\n') + flow + QLatin1Char('\n') + coreDelivery +
+				   QLatin1Char('\n') +
 				   timing + QLatin1Char('\n') + pressure);
 
 		row.inputProgress->setValue(StorageUsagePercent(stats.input_slots_used, stats.input_slots_capacity));
@@ -1219,6 +1238,15 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 							 : (stats.shared_gpu_pool_present
 								    ? QTStr("Basic.Stats.NVENC.SharedGPUProgress")
 								    : QTStr("Basic.Stats.NVENC.SharedGPUInactive")));
+		row.sharedGpuMemoryProgress->setValue(
+			stats.shared_gpu_snapshot_valid
+				? StorageUsagePercent(stats.shared_gpu_pool_allocated_bytes, stats.shared_gpu_pool_budget_bytes)
+				: 0);
+		row.sharedGpuMemoryProgress->setFormat(!stats.shared_gpu_snapshot_valid
+							 ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryDeferred")
+							 : (!stats.shared_gpu_memory_budget_valid
+								    ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryUnknown")
+								    : QTStr("Basic.Stats.NVENC.SharedGPUMemoryProgress")));
 		row.laneProgress->setValue(stats.lane_snapshot_valid && stats.lane_present
 						    ? StorageUsagePercent(stats.lane_surfaces_in_use,
 									   stats.lane_surface_capacity)
