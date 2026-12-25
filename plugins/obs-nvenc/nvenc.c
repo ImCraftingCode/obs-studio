@@ -2457,6 +2457,16 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.encode_base_pre_api_cycles_max,
 	     (unsigned long long)stats.encode_base_pre_api_cycles_samples,
 	     (unsigned long long)stats.encode_base_pre_api_cycles_at_max_wall);
+
+	info("NVENC slowest submission sample: pts=%lld output_slot=%zu external_texture=%zu "
+	     "submit_queue_depth=%zu encoder_in_flight=%d worker_wall_max_us=%llu worker_cpu_cycles=%llu",
+	     (long long)stats.worker_to_submit_pts_at_max,
+	     stats.worker_to_submit_output_slot_at_max,
+	     stats.worker_to_submit_external_texture_at_max,
+	     stats.worker_to_submit_queue_depth_at_max,
+	     stats.worker_to_submit_buffers_queued_at_max,
+	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
+	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall);
 }
 
 static void nvenc_destroy(void *data)
@@ -4088,6 +4098,11 @@ static void *nvenc_submission_thread(void *data)
 					enc->pipeline_stats.worker_to_submit_ns_max = worker_to_submit_ns;
 					enc->pipeline_stats.worker_to_submit_cycles_at_max_wall =
 						submission_worker_cycles_valid ? submission_worker_cycles : 0;
+					enc->pipeline_stats.worker_to_submit_pts_at_max = request.pts;
+					enc->pipeline_stats.worker_to_submit_external_texture_at_max = request.external_texture_index;
+					enc->pipeline_stats.worker_to_submit_output_slot_at_max = output_index;
+					enc->pipeline_stats.worker_to_submit_queue_depth_at_max = enc->submit_queue.num;
+					enc->pipeline_stats.worker_to_submit_buffers_queued_at_max = enc->buffers_queued;
 				}
 				enc->pipeline_stats.worker_to_submit_samples++;
 				nvenc_record_latency_histogram(enc->pipeline_stats.worker_to_submit_histogram,
@@ -6329,9 +6344,9 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	if (submitted)
 		*submitted = false;
 	const uint64_t encode_base_start_ns = os_gettime_ns();
-	uint64_t encode_base_pre_api_cycles_start = 0;
 	bool encode_base_pre_api_cycles_valid = false;
 #ifdef _WIN32
+	uint64_t encode_base_pre_api_cycles_start = 0;
 	ULONG64 encode_base_cycles = 0;
 	if (QueryThreadCycleTime(GetCurrentThread(), &encode_base_cycles)) {
 		encode_base_pre_api_cycles_start = (uint64_t)encode_base_cycles;
