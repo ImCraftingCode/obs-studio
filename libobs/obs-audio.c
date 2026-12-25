@@ -165,10 +165,17 @@ static bool ignore_audio(obs_source_t *source, size_t channels, size_t sample_ra
 	}
 
 	if (!source->audio_pending || num_floats) {
+		const uint64_t queued_samples = source->audio_input_buf[0].size / sizeof(float);
+		const uint64_t queued_ms = sample_rate
+						   ? util_mul_div64(queued_samples, 1000ULL, sample_rate)
+						   : 0;
+		const uint64_t lag_ns = start_ts > source->audio_ts ? start_ts - source->audio_ts : 0;
 		blog(LOG_WARNING,
-		     "Source %s audio is lagging (over by %.02f ms) "
-		     "at max audio buffering. Restarting source audio.",
-		     name, (start_ts - source->audio_ts) / 1000000.);
+		     "Source %s audio is lagging (over by %.02f ms) at max audio buffering. "
+		     "Queued input=%llu samples (%llu ms), pending=%s, source_timing_set=%s; restarting source audio.",
+		     name, (double)lag_ns / 1000000.0, (unsigned long long)queued_samples,
+		     (unsigned long long)queued_ms, source->audio_pending ? "true" : "false",
+		     source->timing_set ? "true" : "false");
 	}
 
 	source->audio_pending = true;
