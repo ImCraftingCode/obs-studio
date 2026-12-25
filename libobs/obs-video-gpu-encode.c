@@ -59,7 +59,8 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 #define GPU_ENCODE_LANE_INITIAL_TEXTURES 2 /* Every encoder receives a baseline pair before shared-pool growth. */
 #define GPU_ENCODE_LANE_MAX_TEXTURES 64
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES 8
-#define GPU_ENCODE_LANE_GROWTH_LOW_WATERMARK 2
+#define GPU_ENCODE_LANE_GROWTH_LOW_WATERMARK (GPU_ENCODE_PREALLOCATED_LANE_TEXTURES / 2)
+#define GPU_ENCODE_LANE_GROWTH_BATCH GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
 #define GPU_ENCODE_MEMORY_RESERVE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define NBSP "\xC2\xA0"
 
@@ -1128,76 +1129,99 @@ static void gpu_encoder_process_trim(struct obs_core_video_mix *video)
 
 static void gpu_encoder_process_growth(struct obs_core_video_mix *video)
 {
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	video->gpu_encoder_allocator_growth_pending = false;
-	const bool active = os_atomic_load_long(&video->gpu_encoder_active) > 0;
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	if (!active)
-		return;
-
+	/*
+	 * Keep the allocator request pending while a bounded batch is produced.
+	 * The dispatcher never waits for these allocations; it can consume the
+	 * remaining reserve while this worker replenishes it.
+	 */
 	if (!gpu_encoder_refresh_memory_budget(video)) {
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 		video->gpu_encoder_pool_growth_failures++;
+		video->gpu_encoder_allocator_growth_pending = false;
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return;
 	}
 
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	const uint64_t frame_bytes = video->gpu_encoder_frame_bytes;
-	const bool within_hard_cap =
-		frame_bytes && frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
-		video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes;
-	const bool within_current_budget =
-		frame_bytes && video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
-		within_hard_cap && video->gpu_encoder_pool_allocated_bytes + frame_bytes <=
-					   video->gpu_encoder_pool_budget_bytes;
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	if (!within_current_budget) {
+	for (size_t created_count = 0; created_count < GPU_ENCODE_LANE_GROWTH_BATCH; created_count++) {
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		video->gpu_encoder_pool_growth_budget_denials++;
+		const bool active = os_atomic_load_long(&video->gpu_encoder_active) > 0;
+		const size_t reserve_available =
+			video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
+		const bool reserve_needed = active && reserve_available < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
+		const uint64_t frame_bytes = video->gpu_encoder_frame_bytes;
+		const bool within_hard_cap =
+			frame_bytes && frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
+			video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes;
+		const bool within_current_budget =
+			frame_bytes && video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
+			within_hard_cap && video->gpu_encoder_pool_allocated_bytes + frame_bytes <=
+						   video->gpu_encoder_pool_budget_bytes;
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		return;
-	}
 
-	struct obs_tex_frame frame = {0};
-	obs_enter_graphics();
-	const bool created = create_gpu_lane_frame(video, &frame);
-	obs_leave_graphics();
-	if (!created) {
-		pthread_mutex_lock(&video->gpu_encoder_mutex);
-		video->gpu_encoder_pool_growth_failures++;
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		blog(LOG_WARNING, "GPU encoder allocator could not allocate an additional D3D11 lane surface.");
-		return;
-	}
+		if (!reserve_needed)
+			break;
+		if (!within_current_budget) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			video->gpu_encoder_pool_growth_budget_denials++;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			break;
+		}
 
-	bool retained = false;
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	const bool still_allowed =
-		os_atomic_load_long(&video->gpu_encoder_active) > 0 &&
-		video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
-		frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
-		video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes &&
-		video->gpu_encoder_pool_allocated_bytes + frame_bytes <= video->gpu_encoder_pool_budget_bytes;
-	if (still_allowed) {
-		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
-		video->gpu_encoder_surface_count++;
-		video->gpu_encoder_pool_allocated_bytes += frame_bytes;
-		video->gpu_encoder_pool_allocation_count++;
-		video->gpu_encoder_pool_growth_successes++;
-		if (video->gpu_encoder_pool_allocated_bytes > video->gpu_encoder_pool_peak_allocated_bytes)
-			video->gpu_encoder_pool_peak_allocated_bytes = video->gpu_encoder_pool_allocated_bytes;
-		retained = true;
-	} else {
-		video->gpu_encoder_pool_growth_budget_denials++;
-	}
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-
-	if (!retained) {
+		struct obs_tex_frame frame = {0};
+		/* Release the graphics context between allocations so rendering can
+		 * make progress instead of holding it across an entire refill batch. */
 		obs_enter_graphics();
-		destroy_gpu_frame(&frame);
+		const bool created = create_gpu_lane_frame(video, &frame);
 		obs_leave_graphics();
+		if (!created) {
+			pthread_mutex_lock(&video->gpu_encoder_mutex);
+			video->gpu_encoder_pool_growth_failures++;
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			blog(LOG_WARNING, "GPU encoder allocator could not allocate an additional D3D11 lane surface.");
+			break;
+		}
+
+		bool retained = false;
+		bool budget_denied = false;
+		bool still_needed = false;
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		const size_t reserve_now =
+			video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
+		still_needed =
+			os_atomic_load_long(&video->gpu_encoder_active) > 0 &&
+			reserve_now < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
+		const bool still_allowed =
+			still_needed && video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
+			frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
+			video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes &&
+			video->gpu_encoder_pool_allocated_bytes + frame_bytes <= video->gpu_encoder_pool_budget_bytes;
+		if (still_allowed) {
+			deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+			video->gpu_encoder_surface_count++;
+			video->gpu_encoder_pool_allocated_bytes += frame_bytes;
+			video->gpu_encoder_pool_allocation_count++;
+			video->gpu_encoder_pool_growth_successes++;
+			if (video->gpu_encoder_pool_allocated_bytes > video->gpu_encoder_pool_peak_allocated_bytes)
+				video->gpu_encoder_pool_peak_allocated_bytes = video->gpu_encoder_pool_allocated_bytes;
+			retained = true;
+		} else if (still_needed) {
+			video->gpu_encoder_pool_growth_budget_denials++;
+			budget_denied = true;
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+		if (!retained) {
+			obs_enter_graphics();
+			destroy_gpu_frame(&frame);
+			obs_leave_graphics();
+			if (budget_denied || !still_needed)
+				break;
+		}
 	}
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	video->gpu_encoder_allocator_growth_pending = false;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
 }
 
 static void *gpu_encoder_allocator_thread(void *data)

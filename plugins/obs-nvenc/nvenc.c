@@ -2289,7 +2289,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "external_input_map_call=%llu/%llu(%llu) texture_lookup=%llu/%llu(%llu) "
 	     "keyed_mutex_wait=%llu/%llu(%llu) external_registration=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
-	     "submit_to_completion=%llu/%llu(%llu) completion_worker_delay=%llu/%llu(%llu) "
+	     "submit_to_completion=%llu/%llu(%llu) submit_to_event_wait_start=%llu/%llu(%llu) "
 	     "completion_event_wait=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
 	     "output_processing=%llu/%llu(%llu) retention_wait=%llu/%llu(%llu)",
 	     async_enabled ? "true" : "false",
@@ -2417,10 +2417,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.submit_to_completion_samples),
 	     (unsigned long long)(stats.submit_to_completion_ns_max / 1000),
 	     (unsigned long long)stats.submit_to_completion_samples,
-	     (unsigned long long)nvenc_timing_average_us(stats.completion_worker_delay_ns_total,
-								 stats.completion_worker_delay_ns_samples),
-	     (unsigned long long)(stats.completion_worker_delay_ns_max / 1000),
-	     (unsigned long long)stats.completion_worker_delay_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.submit_to_event_wait_start_ns_total,
+								 stats.submit_to_event_wait_start_ns_samples),
+	     (unsigned long long)(stats.submit_to_event_wait_start_ns_max / 1000),
+	     (unsigned long long)stats.submit_to_event_wait_start_ns_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.completion_event_wait_ns_total,
 								 stats.completion_event_wait_ns_samples),
 	     (unsigned long long)(stats.completion_event_wait_ns_max / 1000),
@@ -2437,6 +2437,12 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.retention_wait_samples),
 	     (unsigned long long)(stats.retention_wait_ns_max / 1000),
 	     (unsigned long long)stats.retention_wait_samples);
+
+	info("NVENC submission queue admission: capacity=%u waits=%llu total_us=%llu max_us=%llu.",
+	     NVENC_SUBMIT_QUEUE_MAX,
+	     (unsigned long long)stats.submit_queue_admission_waits,
+	     (unsigned long long)(stats.submit_queue_admission_wait_ns_total / 1000),
+	     (unsigned long long)(stats.submit_queue_admission_wait_ns_max / 1000));
 
 	info("NVENC stage latency percentiles (bucket us; p50/p95/p99; 1,024,001 means >1,024,000): "
 	     "worker=%llu/%llu/%llu pre_api=%llu/%llu/%llu nvenc_api=%llu/%llu/%llu "
@@ -2471,9 +2477,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_completion_histogram, stats.submit_to_completion_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_completion_histogram, stats.submit_to_completion_samples, 950),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_completion_histogram, stats.submit_to_completion_samples, 990),
-	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_worker_delay_histogram, stats.completion_worker_delay_ns_samples, 500),
-	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_worker_delay_histogram, stats.completion_worker_delay_ns_samples, 950),
-	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_worker_delay_histogram, stats.completion_worker_delay_ns_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_event_wait_start_histogram, stats.submit_to_event_wait_start_ns_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_event_wait_start_histogram, stats.submit_to_event_wait_start_ns_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.submit_to_event_wait_start_histogram, stats.submit_to_event_wait_start_ns_samples, 990),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_event_wait_histogram, stats.completion_event_wait_ns_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_event_wait_histogram, stats.completion_event_wait_ns_samples, 950),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_event_wait_histogram, stats.completion_event_wait_ns_samples, 990),
@@ -2592,7 +2598,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     (unsigned long long)x->encode_pre_api_cycles, (unsigned long long)(x->encode_api_ns/1000),
 		     (unsigned long long)x->encode_api_cycles, (unsigned long long)(x->encode_post_api_ns/1000),
 		     (unsigned long long)(x->output_mutex_wait_ns/1000),
-		     (unsigned long long)(x->completion_worker_delay_ns/1000),
+		     (unsigned long long)(x->submit_to_event_wait_start_ns/1000),
 		     (unsigned long long)(x->completion_event_wait_ns/1000),
 		     (unsigned long long)(x->submit_to_completion_ns/1000),
 		     (unsigned long long)(x->bitstream_lock_ns/1000), (unsigned long long)(x->bitstream_copy_ns/1000),
@@ -3642,6 +3648,21 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	request.telemetry.d3d11_copy_ns = d3d11_copy_call_ns;
 
 	pthread_mutex_lock(&enc->output_mutex);
+	const uint64_t admission_wait_start_ns = os_gettime_ns();
+	bool admission_waited = false;
+	while (enc->submit_queue.num >= NVENC_SUBMIT_QUEUE_MAX && !enc->submit_stop && !enc->output_stop &&
+	       !enc->output_failed && !enc->iterative_flushing) {
+		admission_waited = true;
+		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+	}
+	const uint64_t admission_wait_ns =
+		admission_waited ? os_gettime_ns() - admission_wait_start_ns : 0;
+	if (admission_waited) {
+		enc->pipeline_stats.submit_queue_admission_waits++;
+		enc->pipeline_stats.submit_queue_admission_wait_ns_total += admission_wait_ns;
+		if (admission_wait_ns > enc->pipeline_stats.submit_queue_admission_wait_ns_max)
+			enc->pipeline_stats.submit_queue_admission_wait_ns_max = admission_wait_ns;
+	}
 	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
 		pthread_mutex_unlock(&enc->output_mutex);
 		if (has_input_surface)
@@ -3654,6 +3675,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 #endif
 		return false;
 	}
+	request.telemetry.submit_queue_admission_wait_ns = admission_wait_ns;
 	request.queued_ns = os_gettime_ns();
 	request.telemetry.queued_ns = request.queued_ns;
 	if (request.telemetry.callback_start_ns && request.queued_ns >= request.telemetry.callback_start_ns)
@@ -4537,8 +4559,9 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 /*
  * The submission worker owns NVENC picture/EOS submission and the completion
  * worker owns completion events, bitstream locks, packet publication and
- * input-surface release. Backend callbacks only stage a frame and enqueue a
- * bounded request; they never wait for NVENC queue capacity or completion.
+ * input-surface release. Backend callbacks enqueue into a bounded request
+ * queue; when full, the isolated encoder-lane callback applies backpressure
+ * instead of allowing an unbounded request backlog.
  */
 static void *nvenc_output_thread(void *data)
 {
@@ -4563,10 +4586,10 @@ static void *nvenc_output_thread(void *data)
 
 		bool completion_signalled = false;
 		bool completion_latency_valid = false;
-		bool completion_worker_delay_valid = false;
+		bool submit_to_event_wait_start_valid = false;
 		bool completion_event_wait_valid = false;
 		uint64_t completion_latency_ns = 0;
-		uint64_t completion_worker_delay_ns = 0;
+		uint64_t submit_to_event_wait_start_ns = 0;
 		uint64_t completion_event_wait_ns = 0;
 #ifdef _WIN32
 		if (enc->async_enabled) {
@@ -4647,13 +4670,13 @@ static void *nvenc_output_thread(void *data)
 			completion_event_wait_ns = completion_wait_end_ns - completion_wait_start_ns;
 			completion_event_wait_valid = true;
 			if (submitted_ns && completion_wait_start_ns >= submitted_ns) {
-				completion_worker_delay_ns = completion_wait_start_ns - submitted_ns;
-				completion_worker_delay_valid = true;
+				submit_to_event_wait_start_ns = completion_wait_start_ns - submitted_ns;
+				submit_to_event_wait_start_valid = true;
 				completion_latency_ns = completion_wait_end_ns - submitted_ns;
 				completion_latency_valid = true;
 			}
 			if (bs->telemetry.valid) {
-				bs->telemetry.completion_worker_delay_ns = completion_worker_delay_valid ? completion_worker_delay_ns : 0;
+				bs->telemetry.submit_to_event_wait_start_ns = submit_to_event_wait_start_valid ? submit_to_event_wait_start_ns : 0;
 				bs->telemetry.completion_event_wait_ns = completion_event_wait_ns;
 				bs->telemetry.submit_to_completion_ns = completion_latency_valid ? completion_latency_ns : 0;
 			}
@@ -4671,13 +4694,13 @@ static void *nvenc_output_thread(void *data)
 				nvenc_record_latency_histogram(enc->pipeline_stats.submit_to_completion_histogram,
 							       completion_latency_ns);
 			}
-			if (completion_worker_delay_valid) {
-				enc->pipeline_stats.completion_worker_delay_ns_total += completion_worker_delay_ns;
-				if (completion_worker_delay_ns > enc->pipeline_stats.completion_worker_delay_ns_max)
-					enc->pipeline_stats.completion_worker_delay_ns_max = completion_worker_delay_ns;
-				enc->pipeline_stats.completion_worker_delay_ns_samples++;
-				nvenc_record_latency_histogram(enc->pipeline_stats.completion_worker_delay_histogram,
-							       completion_worker_delay_ns);
+			if (submit_to_event_wait_start_valid) {
+				enc->pipeline_stats.submit_to_event_wait_start_ns_total += submit_to_event_wait_start_ns;
+				if (submit_to_event_wait_start_ns > enc->pipeline_stats.submit_to_event_wait_start_ns_max)
+					enc->pipeline_stats.submit_to_event_wait_start_ns_max = submit_to_event_wait_start_ns;
+				enc->pipeline_stats.submit_to_event_wait_start_ns_samples++;
+				nvenc_record_latency_histogram(enc->pipeline_stats.submit_to_event_wait_start_histogram,
+							       submit_to_event_wait_start_ns);
 			}
 			if (completion_event_wait_valid) {
 				enc->pipeline_stats.completion_event_wait_ns_total += completion_event_wait_ns;

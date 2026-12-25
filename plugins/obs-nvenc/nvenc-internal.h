@@ -133,6 +133,8 @@ struct nvenc_external_lease {
 
 /* Bounded per-frame telemetry. Wall times are ns; cycle counts are CPU cycles. */
 #define NVENC_SLOW_FRAME_SAMPLE_COUNT 8
+/* Includes the active head request and at most three waiting requests. */
+#define NVENC_SUBMIT_QUEUE_MAX 4
 struct nvenc_frame_telemetry {
 	bool valid;
 	int64_t pts, output_pts;
@@ -140,12 +142,13 @@ struct nvenc_frame_telemetry {
 	int32_t encoder_in_flight, nvenc_status;
 	uint32_t input_route, picture_type; /* 1/2=D3D11; 3/4=OpenGL staging; 5/6=CPU staging. */
 	uint64_t callback_start_ns, queued_ns, callback_to_queue_ns, texture_slot_wait_ns;
+	uint64_t submit_queue_admission_wait_ns;
 	uint64_t queue_wait_ns, worker_wall_ns, worker_cpu_cycles, input_slot_wait_ns;
 	uint64_t staging_copy_ns, staging_sync_ns, d3d11_copy_ns, source_copy_call_ns, surface_wait_ns, input_map_ns;
 	uint64_t external_input_map_ns, texture_lookup_ns, keyed_mutex_wait_ns, external_registration_ns;
 	uint64_t encode_pre_api_ns, encode_pre_api_cycles, encode_api_ns, encode_api_cycles;
 	uint64_t encode_post_api_ns, output_mutex_wait_ns, submitted_ns;
-	uint64_t completion_worker_delay_ns, completion_event_wait_ns, submit_to_completion_ns;
+	uint64_t submit_to_event_wait_start_ns, completion_event_wait_ns, submit_to_completion_ns;
 	uint64_t bitstream_lock_ns, bitstream_copy_ns, bitstream_unlock_ns, input_release_ns;
 	uint64_t d3d11_input_unmap_ns, keyed_mutex_release_ns, gpu_texture_lease_release_ns;
 	uint64_t output_processing_ns, completed_ns, end_to_end_ns, bytes;
@@ -190,6 +193,9 @@ struct nvenc_pipeline_stats {
 	uint64_t external_input_map_failures, input_release_failures;
 	uint64_t bitstream_lock_failures, bitstream_unlock_failures;
 	uint64_t submit_queue_depth_peak;
+	uint64_t submit_queue_admission_waits;
+	uint64_t submit_queue_admission_wait_ns_total;
+	uint64_t submit_queue_admission_wait_ns_max;
 	uint64_t buffers_queued_peak;
 	uint64_t queue_dispatch_ns_total;
 	uint64_t queue_dispatch_ns_max;
@@ -203,7 +209,7 @@ struct nvenc_pipeline_stats {
 	uint64_t keyed_mutex_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t external_registration_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t submit_to_completion_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
-	uint64_t completion_worker_delay_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t submit_to_event_wait_start_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t completion_event_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t output_processing_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t input_slot_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
@@ -298,9 +304,9 @@ struct nvenc_pipeline_stats {
 	uint64_t submit_to_completion_ns_total;
 	uint64_t submit_to_completion_ns_max;
 	uint64_t submit_to_completion_samples;
-	uint64_t completion_worker_delay_ns_total;
-	uint64_t completion_worker_delay_ns_max;
-	uint64_t completion_worker_delay_ns_samples;
+	uint64_t submit_to_event_wait_start_ns_total;
+	uint64_t submit_to_event_wait_start_ns_max;
+	uint64_t submit_to_event_wait_start_ns_samples;
 	uint64_t completion_event_wait_ns_total;
 	uint64_t completion_event_wait_ns_max;
 	uint64_t completion_event_wait_ns_samples;
