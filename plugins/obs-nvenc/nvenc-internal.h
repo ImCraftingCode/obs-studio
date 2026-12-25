@@ -377,6 +377,8 @@ struct handle_tex {
 	uint64_t pending_lease_id; /* Copy-path source lease not returned after a keyed-mutex failure. */
 	uint64_t pending_lease_next_key;
 	uint64_t next_key;
+	uint32_t diagnostic_callbacks;
+	bool registration_diagnostic_logged;
 	bool keyed_mutex_acquired;
 	bool busy;
 #else

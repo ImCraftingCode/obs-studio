@@ -2740,6 +2740,11 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		 */
 #ifdef _WIN32
 		if (external_texture_index != SIZE_MAX) {
+			if (enc->pipeline_stats.bitstream_locks < 4) {
+				blog(LOG_INFO,
+				     "NVENC bitstream completion reached: bitstream=%zu external_texture=%zu pts=%lld bytes=%u.",
+				     cur_bs_idx, external_texture_index, (long long)output.pts, lock.bitstreamSizeInBytes);
+			}
 			if (!d3d11_complete_external_input(enc, external_texture_index)) {
 				bfree(output.data);
 				return false;

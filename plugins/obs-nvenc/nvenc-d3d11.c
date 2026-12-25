@@ -475,14 +475,36 @@ bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_textu
 	input->tex->lpVtbl->GetDesc(input->tex, &desc);
 	video_t *video = obs_encoder_video(enc->encoder);
 	const struct video_output_info *video_info = video ? video_output_get_info(video) : NULL;
-	if (!video_info)
+	if (!video_info) {
+		if (!input->registration_diagnostic_logged) {
+			blog(LOG_WARNING, "NVENC direct D3D11 input unavailable for texture %zu: encoder video info is missing.",
+			     external_texture_index);
+			input->registration_diagnostic_logged = true;
+		}
 		return false;
+	}
 	const bool p010 = video_info->format == VIDEO_FORMAT_P010;
-	if (video_info->format != VIDEO_FORMAT_NV12 && !p010)
+	if (video_info->format != VIDEO_FORMAT_NV12 && !p010) {
+		if (!input->registration_diagnostic_logged) {
+			blog(LOG_INFO,
+			     "NVENC direct D3D11 input unavailable for texture %zu: OBS mix format=%d is not NV12/P010.",
+			     external_texture_index, video_info->format);
+			input->registration_diagnostic_logged = true;
+		}
 		return false;
+	}
 	const DXGI_FORMAT expected_format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
 	if (desc.Width != enc->cx || desc.Height != enc->cy || desc.Format != expected_format ||
 	    desc.SampleDesc.Count != 1) {
+		if (!input->registration_diagnostic_logged) {
+			blog(LOG_INFO,
+			     "NVENC direct D3D11 input rejected; selecting copy fallback: texture=%zu handle=0x%08lX "
+			     "actual=%ux%u format=%u samples=%u expected=%ux%u format=%u.",
+			     external_texture_index, (unsigned long)input->handle, desc.Width, desc.Height,
+			     (unsigned int)desc.Format, desc.SampleDesc.Count, enc->cx, enc->cy,
+			     (unsigned int)expected_format);
+			input->registration_diagnostic_logged = true;
+		}
 		return false;
 	}
 
@@ -494,12 +516,25 @@ bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_textu
 	registration.bufferFormat = p010 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
 	NVENCSTATUS status = nv.nvEncRegisterResource(enc->session, &registration);
 	if (NV_FAILED(status)) {
+		if (!input->registration_diagnostic_logged) {
+			blog(LOG_WARNING,
+			     "NVENC direct D3D11 input registration failed for texture %zu; selecting copy fallback (status=%d).",
+			     external_texture_index, (int)status);
+			input->registration_diagnostic_logged = true;
+		}
 		nv_failed(enc->encoder, status, __FUNCTION__, "nvEncRegisterResource(shared D3D11 input)");
 		return false;
 	}
 
 	input->res = registration.registeredResource;
 	input->mapped_res = NULL;
+	if (!input->registration_diagnostic_logged) {
+		blog(LOG_INFO,
+		     "NVENC direct D3D11 input registered: texture=%zu handle=0x%08lX size=%ux%u format=%u.",
+		     external_texture_index, (unsigned long)input->handle, desc.Width, desc.Height,
+		     (unsigned int)desc.Format);
+		input->registration_diagnostic_logged = true;
+	}
 	return true;
 }
 
@@ -538,11 +573,28 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 	 */
 	pthread_mutex_lock(&enc->output_mutex);
 	struct handle_tex *input = &enc->input_textures.array[external_texture_index];
+	const bool trace = input->diagnostic_callbacks <= 2;
 	if (input->km != mutex || input->next_key != next_key) {
+		if (trace) {
+			blog(LOG_WARNING,
+			     "NVENC D3D11 keyed-mutex return state mismatch: texture=%zu lease=%llu requested_key=%llu "
+			     "stored_key=%llu mutex_matches=%s acquired=%s operation='%s'.",
+			     external_texture_index, (unsigned long long)input->lease_id,
+			     (unsigned long long)next_key, (unsigned long long)input->next_key,
+			     input->km == mutex ? "true" : "false",
+			     input->keyed_mutex_acquired ? "true" : "false", operation);
+		}
 		pthread_mutex_unlock(&enc->output_mutex);
 		return false;
 	}
 	if (!input->keyed_mutex_acquired) {
+		if (trace) {
+			blog(LOG_INFO,
+			     "NVENC D3D11 keyed-mutex return skipped: texture=%zu lease=%llu key=%llu was already marked released "
+			     "(operation='%s').",
+			     external_texture_index, (unsigned long long)input->lease_id,
+			     (unsigned long long)next_key, operation);
+		}
 		pthread_mutex_unlock(&enc->output_mutex);
 		return true;
 	}
@@ -550,6 +602,13 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 	const HRESULT hr = mutex->lpVtbl->ReleaseSync(mutex, next_key);
 	if (hr == S_OK)
 		input->keyed_mutex_acquired = false;
+	if (trace) {
+		blog(hr == S_OK ? LOG_INFO : LOG_ERROR,
+		     "NVENC D3D11 keyed-mutex ReleaseSync: texture=%zu lease=%llu key=%llu result=0x%08lX "
+		     "operation='%s'.",
+		     external_texture_index, (unsigned long long)input->lease_id, (unsigned long long)next_key,
+		     (unsigned long)hr, operation);
+	}
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	if (hr != S_OK) {
@@ -580,6 +639,7 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 	const uint64_t next_key = input->next_key;
 	void *mapped_res = input->mapped_res;
 	IDXGIKeyedMutex *mutex = input->km;
+	const bool trace = input->diagnostic_callbacks <= 2;
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	bool ownership_returned = true;
@@ -624,7 +684,21 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 	}
 	pthread_mutex_unlock(&enc->output_mutex);
 
+	if (trace) {
+		blog(ownership_returned ? LOG_INFO : LOG_WARNING,
+		     "NVENC D3D11 input completion: texture=%zu lease=%llu next_key=%llu mapped_before=%s "
+		     "ownership_returned=%s reusable=%s.",
+		     external_texture_index, (unsigned long long)lease_id, (unsigned long long)next_key,
+		     mapped_res ? "true" : "false", ownership_returned ? "true" : "false",
+		     reusable ? "true" : "false");
+	}
 	const bool released = obs_encoder_release_gpu_texture(enc->encoder, lease_id, next_key, reusable);
+	if (trace) {
+		blog(released ? LOG_INFO : LOG_ERROR,
+		     "libobs GPU texture lease completion: texture=%zu lease=%llu next_key=%llu reusable=%s result=%s.",
+		     external_texture_index, (unsigned long long)lease_id, (unsigned long long)next_key,
+		     reusable ? "true" : "false", released ? "true" : "false");
+	}
 	if (!released) {
 		if (ownership_returned) {
 			pthread_mutex_lock(&enc->output_mutex);
@@ -827,6 +901,16 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 	pthread_mutex_lock(&enc->output_mutex);
 	struct handle_tex *source_input = &enc->input_textures.array[external_texture_index];
+	if (source_input->diagnostic_callbacks < UINT32_MAX)
+		source_input->diagnostic_callbacks++;
+	const bool trace = source_input->diagnostic_callbacks <= 2;
+	if (trace) {
+		blog(LOG_INFO,
+		     "NVENC D3D11 lane callback acquired: texture=%zu handle=0x%08lX lease=%llu lock_key=%llu next_key=%llu.",
+		     external_texture_index, (unsigned long)source_input->handle,
+		     (unsigned long long)texture->lease_id, (unsigned long long)lock_key,
+		     (unsigned long long)*next_key);
+	}
 	source_input->keyed_mutex_acquired = true;
 	source_input->next_key = *next_key;
 	const uint64_t stale_pending_lease_id = source_input->pending_lease_id;
@@ -891,6 +975,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 		*frame_submitted = nvenc_queue_input_external(enc, external_texture_index, pts, packet,
 							       received_packet);
+		if (trace) {
+			blog(*frame_submitted ? LOG_INFO : LOG_WARNING,
+			     "NVENC D3D11 direct-input route: texture=%zu lease=%llu pts=%lld queued=%s.",
+			     external_texture_index, (unsigned long long)texture->lease_id, (long long)pts,
+			     *frame_submitted ? "true" : "false");
+		}
 		if (*frame_submitted)
 			return true;
 
@@ -908,6 +998,10 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * uses private NVENC surfaces, so retain the source lease separately until
 	 * ReleaseSync succeeds or terminal cleanup retires it.
 	 */
+	if (trace) {
+		blog(LOG_INFO, "NVENC D3D11 copy-fallback route selected: texture=%zu lease=%llu.",
+		     external_texture_index, (unsigned long long)texture->lease_id);
+	}
 	pthread_mutex_lock(&enc->output_mutex);
 	struct handle_tex *copy_input = &enc->input_textures.array[external_texture_index];
 	copy_input->pending_lease_id = texture->lease_id;
@@ -973,6 +1067,14 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 				    : nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, packet,
 							received_packet);
 	*frame_submitted = queued;
+	if (trace) {
+		blog(queued ? LOG_INFO : LOG_WARNING,
+		     "NVENC D3D11 copy-fallback submission: texture=%zu lease=%llu input_slot=%zu deferred_slot=%zu "
+		     "copy_call_us=%llu queued=%s.",
+		     external_texture_index, (unsigned long long)texture->lease_id, input_surface_index,
+		     pending_texture_index, (unsigned long long)(copy_call_ns / 1000),
+		     queued ? "true" : "false");
+	}
 	if (!queued) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		obs_encoder_set_last_error(enc->encoder, "NVENC could not retain the current frame for submission.");
