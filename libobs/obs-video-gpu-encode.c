@@ -2014,9 +2014,10 @@ size_t lane_surfaces_created = 0;
 #endif
 
 	blog(LOG_INFO,
-	     "GPU encoder texture pools: total=%zu source=%zu lane_reserve=%zu frame_bytes=%llu pool_bytes=%llu.",
+	     "GPU encoder texture pools: total=%zu source=%zu lane_reserve=%zu preallocated_lane=%zu "
+	     "frame_bytes=%llu pool_bytes=%llu.",
 	     surface_budget, source_capacity,
-	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame),
+	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame), lane_surfaces_created,
 	     (unsigned long long)frame_bytes, (unsigned long long)video->gpu_encoder_pool_budget_bytes);
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
