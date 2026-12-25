@@ -2107,6 +2107,42 @@ static bool nvenc_iterative_release_frame(struct nvenc_data *enc, struct nvenc_i
 static bool nvenc_unmap_iterative_input(struct nvenc_data *enc, struct nv_cuda_surface *surface,
 					const char *operation);
 
+static bool nvenc_get_thread_cpu_time_ns(uint64_t *time_ns)
+{
+	if (!time_ns)
+		return false;
+
+#ifdef _WIN32
+	FILETIME creation_time, exit_time, kernel_time, user_time;
+	if (!GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_time, &user_time))
+		return false;
+
+	ULARGE_INTEGER kernel = {0}, user = {0};
+	kernel.LowPart = kernel_time.dwLowDateTime;
+	kernel.HighPart = kernel_time.dwHighDateTime;
+	user.LowPart = user_time.dwLowDateTime;
+	user.HighPart = user_time.dwHighDateTime;
+	if (kernel.QuadPart > UINT64_MAX - user.QuadPart)
+		return false;
+	const uint64_t cpu_time_100ns = kernel.QuadPart + user.QuadPart;
+	if (cpu_time_100ns > UINT64_MAX / 100ULL)
+		return false;
+	*time_ns = cpu_time_100ns * 100ULL;
+	return true;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec cpu_time = {0};
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time) != 0 || cpu_time.tv_sec < 0)
+		return false;
+	const uint64_t seconds = (uint64_t)cpu_time.tv_sec;
+	if (seconds > (UINT64_MAX - (uint64_t)cpu_time.tv_nsec) / 1000000000ULL)
+		return false;
+	*time_ns = seconds * 1000000000ULL + (uint64_t)cpu_time.tv_nsec;
+	return true;
+#else
+	return false;
+#endif
+}
+
 static uint64_t nvenc_timing_average_us(uint64_t total_ns, uint64_t samples)
 {
 	return samples ? total_ns / samples / 1000 : 0;
@@ -2186,7 +2222,7 @@ static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_
 	stats->deferred_slots_capacity += (uint32_t)enc->staging_surfaces.num;
 
 	stats->submission_queue_used = (uint32_t)enc->submit_queue.num;
-	stats->submission_queue_capacity = enc->input_surface_count + stats->deferred_slots_capacity;
+	stats->submission_queue_capacity = NVENC_SUBMIT_QUEUE_MAX;
 	stats->nvenc_in_flight = enc->buffers_queued > 0 ? (uint32_t)enc->buffers_queued : 0;
 	stats->nvenc_capacity = enc->buf_count;
 	stats->completion_pending = enc->output_pending;
@@ -2438,6 +2474,25 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)(stats.retention_wait_ns_max / 1000),
 	     (unsigned long long)stats.retention_wait_samples);
 
+	info("NVENC output worker timing: event_wait_wall_us(avg/max)=%llu/%llu event_wait_cpu_us(avg/max)=%llu/%llu "
+	     "bitstream_lock_wall_us(avg/max)=%llu/%llu bitstream_lock_cpu_us(avg/max)=%llu/%llu "
+	     "samples(event_wait/lock_wall/lock_cpu)=%llu/%llu/%llu.",
+	     (unsigned long long)nvenc_timing_average_us(stats.completion_event_wait_ns_total,
+							 stats.completion_event_wait_ns_samples),
+	     (unsigned long long)(stats.completion_event_wait_ns_max / 1000ULL),
+	     (unsigned long long)nvenc_timing_average_us(stats.completion_event_wait_cpu_ns_total,
+							 stats.completion_event_wait_cpu_ns_samples),
+	     (unsigned long long)(stats.completion_event_wait_cpu_ns_max / 1000ULL),
+	     (unsigned long long)nvenc_timing_average_us(stats.bitstream_lock_call_ns_total,
+							 stats.bitstream_lock_call_samples),
+	     (unsigned long long)(stats.bitstream_lock_call_ns_max / 1000ULL),
+	     (unsigned long long)nvenc_timing_average_us(stats.bitstream_lock_cpu_ns_total,
+							 stats.bitstream_lock_cpu_ns_samples),
+	     (unsigned long long)(stats.bitstream_lock_cpu_ns_max / 1000ULL),
+	     (unsigned long long)stats.completion_event_wait_ns_samples,
+	     (unsigned long long)stats.bitstream_lock_call_samples,
+	     (unsigned long long)stats.bitstream_lock_cpu_ns_samples);
+
 	info("NVENC submission queue admission: capacity=%u waits=%llu total_us=%llu max_us=%llu.",
 	     NVENC_SUBMIT_QUEUE_MAX,
 	     (unsigned long long)stats.submit_queue_admission_waits,
@@ -2448,7 +2503,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "worker=%llu/%llu/%llu pre_api=%llu/%llu/%llu nvenc_api=%llu/%llu/%llu "
 	     "external_map=%llu/%llu/%llu texture_lookup=%llu/%llu/%llu keyed_mutex=%llu/%llu/%llu "
 	     "registration=%llu/%llu/%llu submit_to_completion=%llu/%llu/%llu "
-	     "completion_dispatch=%llu/%llu/%llu completion_wait=%llu/%llu/%llu output=%llu/%llu/%llu "
+	     "submit_to_wait_start=%llu/%llu/%llu completion_wait=%llu/%llu/%llu output=%llu/%llu/%llu "
 	     "input_slot_wait=%llu/%llu/%llu staging_copy=%llu/%llu/%llu staging_sync=%llu/%llu/%llu "
 	     "d3d11_copy=%llu/%llu/%llu source_copy_call=%llu/%llu/%llu surface_wait=%llu/%llu/%llu "
 	     "input_map=%llu/%llu/%llu bitstream_lock=%llu/%llu/%llu "
@@ -2580,8 +2635,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     "stage_copy_us=%llu stage_sync_us=%llu d3d11_copy_us=%llu source_copy_call_us=%llu "
 		     "surface_wait_us=%llu input_map_us=%llu ext_map_us=%llu "
 		     "pre_api_us=%llu pre_api_cycles=%llu api_us=%llu api_cycles=%llu post_api_us=%llu mutex_us=%llu "
-		     "completion_dispatch_us=%llu completion_wait_us=%llu submit_completion_us=%llu "
-		     "bitstream_lock_us=%llu bitstream_copy_us=%llu bitstream_unlock_us=%llu input_release_us=%llu "
+		     "submit_to_wait_start_us=%llu completion_wait_us=%llu completion_wait_cpu_us=%llu "
+		     "submit_completion_us=%llu "
+		     "bitstream_lock_us=%llu bitstream_lock_cpu_us=%llu bitstream_copy_us=%llu bitstream_unlock_us=%llu input_release_us=%llu "
 		     "d3d11_unmap_us=%llu keyed_release_us=%llu lease_release_us=%llu "
 		     "output_us=%llu end_to_end_us=%llu bytes=%llu picture_type=%u status=%d.",
 		     i, (long long)x->pts, (long long)x->output_pts, x->output_slot, x->input_route,
@@ -2600,8 +2656,11 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     (unsigned long long)(x->output_mutex_wait_ns/1000),
 		     (unsigned long long)(x->submit_to_event_wait_start_ns/1000),
 		     (unsigned long long)(x->completion_event_wait_ns/1000),
+		     (unsigned long long)(x->completion_event_wait_cpu_valid ? x->completion_event_wait_cpu_ns / 1000 : 0),
 		     (unsigned long long)(x->submit_to_completion_ns/1000),
-		     (unsigned long long)(x->bitstream_lock_ns/1000), (unsigned long long)(x->bitstream_copy_ns/1000),
+		     (unsigned long long)(x->bitstream_lock_ns/1000),
+		     (unsigned long long)(x->bitstream_lock_cpu_valid ? x->bitstream_lock_cpu_ns / 1000 : 0),
+		     (unsigned long long)(x->bitstream_copy_ns/1000),
 		     (unsigned long long)(x->bitstream_unlock_ns/1000), (unsigned long long)(x->input_release_ns/1000),
 		     (unsigned long long)(x->d3d11_input_unmap_ns/1000),
 		     (unsigned long long)(x->keyed_mutex_release_ns/1000),
@@ -2987,7 +3046,8 @@ static bool nvenc_get_sequence_header(struct nvenc_data *enc)
 static bool get_encoded_packet(struct nvenc_data *enc)
 {
 	const uint64_t output_processing_start_ns = os_gettime_ns();
-	uint64_t bitstream_lock_call_ns = 0;
+	uint64_t bitstream_lock_call_ns = 0, bitstream_lock_cpu_ns = 0;
+	bool bitstream_lock_cpu_valid = false;
 	uint64_t bitstream_copy_ns = 0, bitstream_unlock_ns = 0, input_release_ns = 0;
 	void *s = enc->session;
 
@@ -3019,8 +3079,16 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		lock.doNotWait = false;
 
 		const uint64_t bitstream_lock_start_ns = os_gettime_ns();
+		uint64_t bitstream_lock_cpu_start_ns = 0, bitstream_lock_cpu_end_ns = 0;
+		const bool bitstream_lock_cpu_start_valid =
+			nvenc_get_thread_cpu_time_ns(&bitstream_lock_cpu_start_ns);
 		NVENCSTATUS lock_status = nv.nvEncLockBitstream(s, &lock);
 		bitstream_lock_call_ns = os_gettime_ns() - bitstream_lock_start_ns;
+		const bool bitstream_lock_cpu_end_valid = nvenc_get_thread_cpu_time_ns(&bitstream_lock_cpu_end_ns);
+		bitstream_lock_cpu_valid = bitstream_lock_cpu_start_valid && bitstream_lock_cpu_end_valid &&
+					   bitstream_lock_cpu_end_ns >= bitstream_lock_cpu_start_ns;
+		if (bitstream_lock_cpu_valid)
+			bitstream_lock_cpu_ns = bitstream_lock_cpu_end_ns - bitstream_lock_cpu_start_ns;
 		if (NV_FAILED(lock_status)) {
 			nvenc_stat_increment(enc, &enc->pipeline_stats.bitstream_lock_failures);
 			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream");
@@ -3128,6 +3196,12 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		nvenc_record_latency_histogram(enc->pipeline_stats.bitstream_lock_call_histogram,
 					       bitstream_lock_call_ns);
 		enc->pipeline_stats.bitstream_lock_histogram_samples++;
+		if (bitstream_lock_cpu_valid) {
+			enc->pipeline_stats.bitstream_lock_cpu_ns_total += bitstream_lock_cpu_ns;
+			if (bitstream_lock_cpu_ns > enc->pipeline_stats.bitstream_lock_cpu_ns_max)
+				enc->pipeline_stats.bitstream_lock_cpu_ns_max = bitstream_lock_cpu_ns;
+			enc->pipeline_stats.bitstream_lock_cpu_ns_samples++;
+		}
 		enc->pipeline_stats.output_processing_ns_total += output_processing_ns;
 		if (output_processing_ns > enc->pipeline_stats.output_processing_ns_max)
 			enc->pipeline_stats.output_processing_ns_max = output_processing_ns;
@@ -3139,6 +3213,8 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			bs->telemetry.picture_type = (uint32_t)lock.pictureType;
 			bs->telemetry.bytes = lock.bitstreamSizeInBytes;
 			bs->telemetry.bitstream_lock_ns = bitstream_lock_call_ns;
+			bs->telemetry.bitstream_lock_cpu_ns = bitstream_lock_cpu_valid ? bitstream_lock_cpu_ns : 0;
+			bs->telemetry.bitstream_lock_cpu_valid = bitstream_lock_cpu_valid;
 			bs->telemetry.bitstream_copy_ns = bitstream_copy_ns;
 			bs->telemetry.bitstream_unlock_ns = bitstream_unlock_ns;
 			bs->telemetry.input_release_ns = input_release_ns;
@@ -4590,7 +4666,8 @@ static void *nvenc_output_thread(void *data)
 		bool completion_event_wait_valid = false;
 		uint64_t completion_latency_ns = 0;
 		uint64_t submit_to_event_wait_start_ns = 0;
-		uint64_t completion_event_wait_ns = 0;
+		uint64_t completion_event_wait_ns = 0, completion_event_wait_cpu_ns = 0;
+		bool completion_event_wait_cpu_valid = false;
 #ifdef _WIN32
 		if (enc->async_enabled) {
 			const size_t waited_bitstream_index = enc->cur_bitstream;
@@ -4599,9 +4676,18 @@ static void *nvenc_output_thread(void *data)
 			/* Give shutdown priority if completion and stop become signalled together. */
 			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
 			const uint64_t completion_wait_start_ns = os_gettime_ns();
+			uint64_t completion_wait_cpu_start_ns = 0, completion_wait_cpu_end_ns = 0;
+			const bool completion_wait_cpu_start_valid =
+				nvenc_get_thread_cpu_time_ns(&completion_wait_cpu_start_ns);
 			const uint64_t submitted_ns = bs->submitted_ns;
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, 20000);
 			const uint64_t completion_wait_end_ns = os_gettime_ns();
+			const bool completion_wait_cpu_end_valid =
+				nvenc_get_thread_cpu_time_ns(&completion_wait_cpu_end_ns);
+			completion_event_wait_cpu_valid = completion_wait_cpu_start_valid &&
+				completion_wait_cpu_end_valid && completion_wait_cpu_end_ns >= completion_wait_cpu_start_ns;
+			if (completion_event_wait_cpu_valid)
+				completion_event_wait_cpu_ns = completion_wait_cpu_end_ns - completion_wait_cpu_start_ns;
 			if (wait_result == WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
@@ -4678,6 +4764,9 @@ static void *nvenc_output_thread(void *data)
 			if (bs->telemetry.valid) {
 				bs->telemetry.submit_to_event_wait_start_ns = submit_to_event_wait_start_valid ? submit_to_event_wait_start_ns : 0;
 				bs->telemetry.completion_event_wait_ns = completion_event_wait_ns;
+				bs->telemetry.completion_event_wait_cpu_ns =
+					completion_event_wait_cpu_valid ? completion_event_wait_cpu_ns : 0;
+				bs->telemetry.completion_event_wait_cpu_valid = completion_event_wait_cpu_valid;
 				bs->telemetry.submit_to_completion_ns = completion_latency_valid ? completion_latency_ns : 0;
 			}
 		}
@@ -4709,6 +4798,12 @@ static void *nvenc_output_thread(void *data)
 				enc->pipeline_stats.completion_event_wait_ns_samples++;
 				nvenc_record_latency_histogram(enc->pipeline_stats.completion_event_wait_histogram,
 							       completion_event_wait_ns);
+			}
+			if (completion_event_wait_cpu_valid) {
+				enc->pipeline_stats.completion_event_wait_cpu_ns_total += completion_event_wait_cpu_ns;
+				if (completion_event_wait_cpu_ns > enc->pipeline_stats.completion_event_wait_cpu_ns_max)
+					enc->pipeline_stats.completion_event_wait_cpu_ns_max = completion_event_wait_cpu_ns;
+				enc->pipeline_stats.completion_event_wait_cpu_ns_samples++;
 			}
 		}
 		const bool stopping = enc->output_stop || enc->output_failed;

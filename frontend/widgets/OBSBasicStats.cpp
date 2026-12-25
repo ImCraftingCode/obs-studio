@@ -559,10 +559,9 @@ void OBSBasicStats::Update()
 					firstPerformanceStats.frame_wake_lateness_ns_total;
 	const double avgWakeLatenessMs =
 		wakeLateFrames ? (double)wakeLatenessNs / (double)wakeLateFrames / 1000000.0 : 0.0;
-	graphicsThreadWakeLateness->setText(QString("%1 / %2 / %3 ms")
+	graphicsThreadWakeLateness->setText(QString("%1 / %2 ms")
 						    .arg(wakeLateFrames)
-						    .arg(avgWakeLatenessMs, 0, 'f', 2)
-						    .arg((double)performance.frame_wake_lateness_ns_max / 1000000.0, 0, 'f', 2));
+						    .arg(avgWakeLatenessMs, 0, 'f', 2));
 	const uint64_t cpuDominated = performance.frame_cpu_dominated_misses -
 				      firstPerformanceStats.frame_cpu_dominated_misses;
 	const uint64_t wallOnly = performance.frame_wall_only_misses -

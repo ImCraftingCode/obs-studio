@@ -1356,9 +1356,7 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	uint64_t graphics_tasks_time_ns = 0;
 	uint64_t stage_start_ns;
 
-	stage_start_ns = os_gettime_ns();
 	update_active_states();
-	/* Active-state changes are included in total frame work time. */
 
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();

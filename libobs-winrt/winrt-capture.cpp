@@ -1,6 +1,8 @@
 #include "winrt-capture.h"
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <util/platform.h>
 
@@ -238,7 +240,8 @@ struct winrt_capture {
 				const int64_t compositor_time_100ns = frame.SystemRelativeTime().count();
 				const uint64_t now_time_100ns = os_gettime_ns() / 100ULL;
 				if (compositor_time_100ns > 0 && (uint64_t)compositor_time_100ns <= now_time_100ns &&
-				    now_time_100ns - (uint64_t)compositor_time_100ns <= UINT64_MAX / 100ULL) {
+				    now_time_100ns - (uint64_t)compositor_time_100ns <=
+						std::numeric_limits<uint64_t>::max() / 100ULL) {
 					const uint64_t age_ns =
 						(now_time_100ns - (uint64_t)compositor_time_100ns) * 100ULL;
 					wgc_compositor_age_samples.fetch_add(1, std::memory_order_relaxed);
