@@ -1,5 +1,6 @@
 #include "nvenc-internal.h"
 #include "nvenc-helpers.h"
+#include <util/platform.h>
 
 /*
  * NVENC implementation using CUDA context and OpenGL textures
