@@ -308,6 +308,10 @@ struct nvenc_data {
 	bool output_processing;
 	uint32_t output_pending;
 	pthread_mutex_t output_mutex;
+	/* Dedicated worker conditions: only the matching worker waits on each. */
+	pthread_cond_t submit_cond;
+	pthread_cond_t completion_cond;
+	/* Broadcast-only condition for external state/drain waiters. */
 	pthread_cond_t output_cond;
 	struct nvenc_pipeline_stats pipeline_stats; /* Protected by output_mutex. */
 	pthread_t output_thread;
