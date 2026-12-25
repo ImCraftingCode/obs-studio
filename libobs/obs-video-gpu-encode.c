@@ -520,7 +520,21 @@ static void *gpu_encoder_lane_thread(void *data)
 			lane_retire_inflight_frames(lane);
 			stop = true;
 		} else if (lane->queue.size >= sizeof(frame)) {
+			const uint64_t queue_dequeue_ns = os_gettime_ns();
 			deque_pop_front(&lane->queue, &frame, sizeof(frame));
+			if (frame.queued_ns && queue_dequeue_ns >= frame.queued_ns) {
+				const uint64_t queue_wait_ns = queue_dequeue_ns - frame.queued_ns;
+				lane->queue_wait_ns_total += queue_wait_ns;
+				if (queue_wait_ns > lane->queue_wait_ns_max)
+					lane->queue_wait_ns_max = queue_wait_ns;
+				lane->queue_wait_samples++;
+				if (queue_wait_ns > 1000000ULL)
+					lane->queue_wait_over_1ms++;
+				if (queue_wait_ns > 4000000ULL)
+					lane->queue_wait_over_4ms++;
+				if (queue_wait_ns > 16000000ULL)
+					lane->queue_wait_over_16ms++;
+			}
 			lane->worker_processing = true;
 			pthread_mutex_unlock(&lane->mutex);
 
@@ -795,7 +809,48 @@ static void *gpu_encoder_lane_thread(void *data)
 	lane->worker_processing = false;
 	lane->worker_exited = true;
 	pthread_cond_broadcast(&lane->cond);
+	const char *encoder_name = lane->encoder ? lane->encoder->context.name : "(released)";
+	const uint64_t queue_wait_avg_us = lane->queue_wait_samples
+					   ? lane->queue_wait_ns_total / lane->queue_wait_samples / 1000
+					   : 0;
+	const uint64_t callback_avg_us = lane->callback_time_samples
+					 ? lane->callback_time_ns_total / lane->callback_time_samples / 1000
+					 : 0;
+	const uint64_t service_avg_us = lane->worker_service_time_samples
+					? lane->worker_service_time_ns_total / lane->worker_service_time_samples / 1000
+					: 0;
+	const uint64_t dispatch_copy_avg_us = lane->dispatch_copy_samples
+					       ? lane->dispatch_copy_ns_total / lane->dispatch_copy_samples / 1000
+				       : 0;
+	const uint64_t queue_wait_max_us = lane->queue_wait_ns_max / 1000;
+	const uint64_t callback_max_us = lane->callback_time_ns_max / 1000;
+	const uint64_t service_max_us = lane->worker_service_time_ns_max / 1000;
+	const uint64_t dispatch_copy_max_us = lane->dispatch_copy_ns_max / 1000;
+	const uint64_t queue_wait_samples = lane->queue_wait_samples;
+	const uint64_t callback_samples = lane->callback_time_samples;
+	const uint64_t service_samples = lane->worker_service_time_samples;
+	const uint64_t dispatch_copy_samples = lane->dispatch_copy_samples;
+	const uint64_t queue_peak = lane->queue_peak;
+	const uint64_t drops = lane->backpressure_drops;
+	const uint64_t failures = lane->callback_failures;
+	const uint64_t queue_wait_over_1ms = lane->queue_wait_over_1ms;
+	const uint64_t queue_wait_over_4ms = lane->queue_wait_over_4ms;
+	const uint64_t queue_wait_over_16ms = lane->queue_wait_over_16ms;
 	pthread_mutex_unlock(&lane->mutex);
+	blog(LOG_INFO,
+	     "GPU encoder lane '%s' summary: queue_wait_us(avg/max)=%llu/%llu samples=%llu "
+	     "over_1ms=%llu over_4ms=%llu over_16ms=%llu dispatch_copy_us(avg/max)=%llu/%llu samples=%llu "
+	     "callback_us(avg/max)=%llu/%llu samples=%llu worker_service_us(avg/max)=%llu/%llu samples=%llu "
+	     "queue_peak=%llu admission_drops=%llu callback_failures=%llu.",
+	     encoder_name, (unsigned long long)queue_wait_avg_us, (unsigned long long)queue_wait_max_us,
+	     (unsigned long long)queue_wait_samples, (unsigned long long)queue_wait_over_1ms,
+	     (unsigned long long)queue_wait_over_4ms, (unsigned long long)queue_wait_over_16ms,
+	     (unsigned long long)dispatch_copy_avg_us, (unsigned long long)dispatch_copy_max_us,
+	     (unsigned long long)dispatch_copy_samples, (unsigned long long)callback_avg_us,
+	     (unsigned long long)callback_max_us, (unsigned long long)callback_samples,
+	     (unsigned long long)service_avg_us, (unsigned long long)service_max_us,
+	     (unsigned long long)service_samples, (unsigned long long)queue_peak,
+	     (unsigned long long)drops, (unsigned long long)failures);
 	current_gpu_encoder_lane = NULL;
 	is_gpu_encoder_lane_worker = false;
 	return NULL;
@@ -1370,11 +1425,13 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	surface.dispatch_mutex_timeout_started_ns = 0;
 	surface.dispatch_mutex_timeout_count = 0;
 	ID3D11DeviceContext *context = (ID3D11DeviceContext *)video->gpu_dispatch_context;
+	const uint64_t dispatch_copy_start_ns = os_gettime_ns();
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)surface.dispatch_texture,
 				      (ID3D11Resource *)source->dispatch_texture);
 
 	const uint64_t next_key = surface.lock_key + 1;
 	const HRESULT release_hr = keyed_mutex->lpVtbl->ReleaseSync(keyed_mutex, next_key);
+	const uint64_t dispatch_copy_ns = os_gettime_ns() - dispatch_copy_start_ns;
 	if (source->sequence < 8) {
 		blog(release_hr == S_OK ? LOG_INFO : LOG_ERROR,
 		     "GPU encoder lane '%s' dispatcher handoff: sequence=%llu handle=0x%08lX "
@@ -1399,9 +1456,14 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	surface.released = true;
 	surface.timestamp = source->timestamp;
 	surface.sequence = source->sequence;
+	surface.queued_ns = os_gettime_ns();
 	surface.count = 1;
 
 	pthread_mutex_lock(&lane->mutex);
+	lane->dispatch_copy_ns_total += dispatch_copy_ns;
+	if (dispatch_copy_ns > lane->dispatch_copy_ns_max)
+		lane->dispatch_copy_ns_max = dispatch_copy_ns;
+	lane->dispatch_copy_samples++;
 	if (lane->surface_dispatching)
 		lane->surface_dispatching--;
 	if (lane->overflowed || lane->failed || (lane->stop_pending && source->sequence > lane->stop_sequence)) {
@@ -1438,16 +1500,23 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	pthread_mutex_unlock(&lane->mutex);
 
 	obs_enter_graphics();
+	const uint64_t dispatch_copy_start_ns = os_gettime_ns();
 	gs_copy_texture(surface.tex, source->tex);
 	if (surface.tex_uv != surface.tex)
 		gs_copy_texture(surface.tex_uv, source->tex_uv);
 	obs_leave_graphics();
+	const uint64_t dispatch_copy_ns = os_gettime_ns() - dispatch_copy_start_ns;
 
 	surface.timestamp = source->timestamp;
 	surface.sequence = source->sequence;
+	surface.queued_ns = os_gettime_ns();
 	surface.count = 1;
 
 	pthread_mutex_lock(&lane->mutex);
+	lane->dispatch_copy_ns_total += dispatch_copy_ns;
+	if (dispatch_copy_ns > lane->dispatch_copy_ns_max)
+		lane->dispatch_copy_ns_max = dispatch_copy_ns;
+	lane->dispatch_copy_samples++;
 	if (lane->overflowed || lane->failed || (lane->stop_pending && source->sequence > lane->stop_sequence)) {
 		deque_push_back(&lane->available, &surface, sizeof(surface));
 	} else {
