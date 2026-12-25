@@ -2489,10 +2489,11 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
 	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall);
 
-	info("NVENC route/failure accounting: direct=%llu copy_fallback=%llu registration_fallback=%llu "
-	     "external_map_failures=%llu input_release_failures=%llu bitstream_lock_failures=%llu "
-	     "bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
+	info("NVENC route/failure accounting: D3D11_direct=%llu D3D11_copy=%llu OpenGL_direct=%llu OpenGL_staged=%llu "
+	     "registration_fallback=%llu external_map_failures=%llu input_release_failures=%llu "
+	     "bitstream_lock_failures=%llu bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
 	     (unsigned long long)stats.direct_input_requests, (unsigned long long)stats.copy_fallback_requests,
+	     (unsigned long long)stats.opengl_direct_requests, (unsigned long long)stats.opengl_staged_requests,
 	     (unsigned long long)stats.direct_registration_fallbacks,
 	     (unsigned long long)stats.external_input_map_failures, (unsigned long long)stats.input_release_failures,
 	     (unsigned long long)stats.bitstream_lock_failures, (unsigned long long)stats.bitstream_unlock_failures,
@@ -2502,7 +2503,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		info("NVENC slow frame[%u]: pts=%lld output_pts=%lld slot=%zu route=%u queue=%zu in_flight=%d "
 		     "cb_queue_us=%llu texture_wait_us=%llu lookup_us=%llu keyed_us=%llu register_us=%llu "
 		     "queue_us=%llu worker_us=%llu worker_cycles=%llu input_wait_us=%llu d3d_copy_us=%llu "
-		     "stage_copy_us=%llu stage_sync_us=%llu surface_wait_us=%llu input_map_us=%llu ext_map_us=%llu "
+		     "stage_copy_us=%llu stage_sync_us=%llu d3d11_copy_us=%llu source_copy_call_us=%llu "
+		     "surface_wait_us=%llu input_map_us=%llu ext_map_us=%llu "
 		     "pre_api_us=%llu pre_api_cycles=%llu api_us=%llu api_cycles=%llu post_api_us=%llu mutex_us=%llu "
 		     "completion_dispatch_us=%llu completion_wait_us=%llu submit_completion_us=%llu "
 		     "bitstream_lock_us=%llu bitstream_copy_us=%llu bitstream_unlock_us=%llu input_release_us=%llu "
@@ -2515,6 +2517,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     (unsigned long long)(x->worker_wall_ns/1000), (unsigned long long)x->worker_cpu_cycles,
 		     (unsigned long long)(x->input_slot_wait_ns/1000), (unsigned long long)(x->d3d11_copy_ns/1000),
 		     (unsigned long long)(x->staging_copy_ns/1000), (unsigned long long)(x->staging_sync_ns/1000),
+		     (unsigned long long)(x->d3d11_copy_ns/1000), (unsigned long long)(x->source_copy_call_ns/1000),
 		     (unsigned long long)(x->surface_wait_ns/1000), (unsigned long long)(x->input_map_ns/1000),
 		     (unsigned long long)(x->external_input_map_ns/1000), (unsigned long long)(x->encode_pre_api_ns/1000),
 		     (unsigned long long)x->encode_pre_api_cycles, (unsigned long long)(x->encode_api_ns/1000),
@@ -3571,6 +3574,10 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		enc->pipeline_stats.direct_input_requests++;
 	else if (request.telemetry.input_route == 2)
 		enc->pipeline_stats.copy_fallback_requests++;
+	else if (request.telemetry.input_route == 3)
+		enc->pipeline_stats.opengl_direct_requests++;
+	else if (request.telemetry.input_route == 4)
+		enc->pipeline_stats.opengl_staged_requests++;
 	if (!has_input_surface)
 		enc->pipeline_stats.deferred_frames_queued++;
 	if (enc->submit_queue.num > enc->pipeline_stats.submit_queue_depth_peak)
@@ -3597,17 +3604,19 @@ bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64
 }
 
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
-			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
+			      int64_t pts, const struct nvenc_frame_telemetry *telemetry,
+			      struct encoder_packet *packet, bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, SIZE_MAX,
-				  pts, 0, NULL, packet, received_packet);
+				  pts, 0, telemetry, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
-				       struct encoder_packet *packet, bool *received_packet)
+				       const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				       bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, SIZE_MAX, staging_surface_index, SIZE_MAX, SIZE_MAX, pts,
-				  0, NULL, packet, received_packet);
+				  0, telemetry, packet, received_packet);
 }
 
 #ifdef _WIN32

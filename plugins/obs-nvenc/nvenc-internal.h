@@ -141,7 +141,7 @@ struct nvenc_frame_telemetry {
 	uint32_t input_route, picture_type;
 	uint64_t callback_start_ns, queued_ns, callback_to_queue_ns, texture_slot_wait_ns;
 	uint64_t queue_wait_ns, worker_wall_ns, worker_cpu_cycles, input_slot_wait_ns;
-	uint64_t staging_copy_ns, staging_sync_ns, d3d11_copy_ns, surface_wait_ns, input_map_ns;
+	uint64_t staging_copy_ns, staging_sync_ns, d3d11_copy_ns, source_copy_call_ns, surface_wait_ns, input_map_ns;
 	uint64_t external_input_map_ns, texture_lookup_ns, keyed_mutex_wait_ns, external_registration_ns;
 	uint64_t encode_pre_api_ns, encode_pre_api_cycles, encode_api_ns, encode_api_cycles;
 	uint64_t encode_post_api_ns, output_mutex_wait_ns, submitted_ns;
@@ -184,6 +184,7 @@ struct nvenc_pipeline_stats {
 	struct nvenc_frame_telemetry slow_frames[NVENC_SLOW_FRAME_SAMPLE_COUNT];
 	uint32_t slow_frame_count;
 	uint64_t direct_input_requests, copy_fallback_requests, direct_registration_fallbacks;
+	uint64_t opengl_direct_requests, opengl_staged_requests;
 	uint64_t external_input_map_failures, input_release_failures;
 	uint64_t bitstream_lock_failures, bitstream_unlock_failures;
 	uint64_t submit_queue_depth_peak;
@@ -574,9 +575,11 @@ bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64
 		       uint64_t d3d11_copy_call_ns, const struct nvenc_frame_telemetry *telemetry,
 		       struct encoder_packet *packet, bool *received_packet);
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
-			      int64_t pts, struct encoder_packet *packet, bool *received_packet);
+			      int64_t pts, const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+			      bool *received_packet);
 bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
-				       struct encoder_packet *packet, bool *received_packet);
+				       const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				       bool *received_packet);
 void nvenc_poll_packet(struct nvenc_data *enc, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame, struct nv_cuda_surface *surface,
 			     struct encoder_packet *packet, bool *received_packet);

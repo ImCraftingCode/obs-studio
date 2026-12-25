@@ -197,6 +197,9 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	size_t input_surface_index = SIZE_MAX;
 	size_t staging_surface_index = SIZE_MAX;
 	bool deferred = false;
+	struct nvenc_frame_telemetry frame_telemetry = {0};
+	frame_telemetry.pts = pts;
+	frame_telemetry.callback_start_ns = os_gettime_ns();
 	*texture_returned = false;
 	*frame_submitted = false;
 	if (!tex || !tex->tex[0]) {
@@ -218,6 +221,7 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 		}
 		deferred = true;
 	}
+	frame_telemetry.input_route = deferred ? 4 : 3;
 	CUarray destination = deferred ? enc->staging_surfaces.array[staging_surface_index].device_array
 				       : enc->surfaces.array[input_surface_index].tex;
 	CUstream stream = deferred ? enc->staging_surfaces.array[staging_surface_index].stream
@@ -237,7 +241,9 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	obs_enter_graphics();
 	input_tex[0] = *(GLuint *)gs_texture_get_obj(tex->tex[0]);
 	input_tex[1] = *(GLuint *)gs_texture_get_obj(tex->tex[1]);
+	const uint64_t source_copy_start_ns = os_gettime_ns();
 	bool success = copy_tex_data(enc, p010, input_tex, destination, stream);
+	frame_telemetry.source_copy_call_ns = os_gettime_ns() - source_copy_start_ns;
 	obs_leave_graphics();
 	if (!cuda_error_check(enc, cu->cuCtxPopCurrent(NULL), __FUNCTION__, "cuCtxPopCurrent"))
 		success = false;
@@ -261,8 +267,10 @@ bool cuda_opengl_encode(void *data, struct encoder_texture *tex, int64_t pts, ui
 	}
 	*texture_returned = true;
 	const bool queued = deferred
-			    ? nvenc_queue_input_staged_deferred(enc, staging_surface_index, pts, packet, received_packet)
-			    : nvenc_queue_input(enc, input_surface_index, pts, 0, packet, received_packet);
+			    ? nvenc_queue_input_staged_deferred(enc, staging_surface_index, pts, &frame_telemetry,
+							 packet, received_packet)
+			    : nvenc_queue_input_staged(enc, input_surface_index, staging_surface_index, pts,
+							 &frame_telemetry, packet, received_packet);
 	*frame_submitted = queued;
 	if (!queued)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
