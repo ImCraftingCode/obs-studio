@@ -340,6 +340,9 @@ struct obs_tex_frame {
 	/* Opened on the isolated GPU fan-out device, never used by the render thread. */
 	void *dispatch_texture;
 	void *dispatch_mutex;
+	/* A zero-timeout dispatcher poll may observe a handoff before its key is visible. */
+	uint64_t dispatch_mutex_timeout_started_ns;
+	uint32_t dispatch_mutex_timeout_count;
 #endif
 };
 

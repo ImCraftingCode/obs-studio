@@ -1121,7 +1121,8 @@ static void mark_lane_overflow(struct obs_gpu_encoder_lane *lane, uint64_t seque
  * and keep the lane alive so it can resume as soon as a completion returns a
  * surface. Log periodically rather than flooding logs during sustained load.
  */
-static void mark_lane_backpressure_drop(struct obs_gpu_encoder_lane *lane, uint64_t sequence)
+static void mark_lane_backpressure_drop(struct obs_gpu_encoder_lane *lane, uint64_t sequence,
+					 const char *reason)
 {
 	if (!lane)
 		return;
@@ -1141,10 +1142,11 @@ static void mark_lane_backpressure_drop(struct obs_gpu_encoder_lane *lane, uint6
 
 	if (report) {
 		blog(LOG_WARNING,
-		     "GPU encoder lane '%s' did not admit source frame %llu because all bounded texture credits were occupied. "
+		     "GPU encoder lane '%s' did not admit source frame %llu because %s. "
 		     "The recording lane remains active; this is unaccepted backpressure, not an encoder failure "
 		     "(total admission drops=%llu).",
-		     encoder_name, (unsigned long long)sequence, (unsigned long long)drops);
+		     encoder_name, (unsigned long long)sequence, reason ? reason : "bounded texture credits were unavailable",
+		     (unsigned long long)drops);
 	}
 }
 
@@ -1198,7 +1200,7 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 		 * reject this source frame before it is accepted, account for it, and
 		 * let later frames resume when an NVENC completion returns a credit.
 		 */
-		mark_lane_backpressure_drop(lane, source->sequence);
+		mark_lane_backpressure_drop(lane, source->sequence, "all bounded lane texture credits were occupied");
 		return true;
 	}
 
@@ -1222,11 +1224,59 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	}
 
 	const HRESULT acquire_hr = keyed_mutex->lpVtbl->AcquireSync(keyed_mutex, surface.lock_key, 0);
-	if (acquire_hr != S_OK) {
+	if (acquire_hr == WAIT_TIMEOUT) {
+		const uint64_t now_ns = os_gettime_ns();
+		if (!surface.dispatch_mutex_timeout_started_ns)
+			surface.dispatch_mutex_timeout_started_ns = now_ns ? now_ns : 1;
+		if (surface.dispatch_mutex_timeout_count < UINT32_MAX)
+			surface.dispatch_mutex_timeout_count++;
+
+		const uint64_t started_ns = surface.dispatch_mutex_timeout_started_ns;
+		const uint64_t elapsed_ns = now_ns >= started_ns ? now_ns - started_ns : 0;
+		if (!gpu_encode_keyed_mutex_recovery_expired(started_ns, now_ns)) {
+			/*
+			 * This is a non-blocking poll miss, not an ownership transfer. Keep
+			 * the exact descriptor and key, rotate it to the back of this lane's
+			 * available queue, and let later source frames retry without stalling
+			 * fan-out to other encoders.
+			 */
+			pthread_mutex_lock(&lane->mutex);
+			if (lane->surface_dispatching)
+				lane->surface_dispatching--;
+			deque_push_back(&lane->available, &surface, sizeof(surface));
+			pthread_cond_broadcast(&lane->cond);
+			pthread_mutex_unlock(&lane->mutex);
+
+			mark_lane_backpressure_drop(
+				lane, source->sequence,
+				"the expected keyed-mutex handoff was not ready; its surface is retained for retry");
+			if (surface.dispatch_mutex_timeout_count == 1 ||
+			    (surface.dispatch_mutex_timeout_count % 60) == 0) {
+				blog(LOG_WARNING,
+				     "GPU encoder lane '%s' is retrying isolated input texture key %llu after WAIT_TIMEOUT "
+				     "(source_sequence=%llu retries=%u unavailable_ms=%llu).",
+				     lane->encoder->context.name, (unsigned long long)surface.lock_key,
+				     (unsigned long long)source->sequence, surface.dispatch_mutex_timeout_count,
+				     (unsigned long long)(elapsed_ns / 1000000ULL));
+			}
+			return true;
+		}
+
 		blog(LOG_ERROR,
-		     "GPU encoder lane '%s' could not acquire input texture key %llu for sequence %llu (HRESULT 0x%08lX).",
+		     "GPU encoder lane '%s' input texture key %llu remained unavailable for %llu ms "
+		     "after %u non-blocking retries (source_sequence=%llu); retiring the surface.",
 		     lane->encoder->context.name, (unsigned long long)surface.lock_key,
-		     (unsigned long long)source->sequence, (unsigned long)acquire_hr);
+		     (unsigned long long)(elapsed_ns / 1000000ULL), surface.dispatch_mutex_timeout_count,
+		     (unsigned long long)source->sequence);
+	}
+
+	if (acquire_hr != S_OK) {
+		if (acquire_hr != WAIT_TIMEOUT) {
+			blog(LOG_ERROR,
+			     "GPU encoder lane '%s' could not acquire input texture key %llu for sequence %llu (HRESULT 0x%08lX).",
+			     lane->encoder->context.name, (unsigned long long)surface.lock_key,
+			     (unsigned long long)source->sequence, (unsigned long)acquire_hr);
+		}
 		pthread_mutex_lock(&lane->mutex);
 		if (lane->surface_dispatching)
 			lane->surface_dispatching--;
@@ -1234,10 +1284,16 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 		pthread_cond_broadcast(&lane->cond);
 		pthread_mutex_unlock(&lane->mutex);
 		mark_lane_overflow(lane, source->sequence,
-				   "The isolated GPU input texture could not be acquired at its expected keyed-mutex boundary.", false);
+				   acquire_hr == WAIT_TIMEOUT
+					   ? "The isolated GPU input texture remained unavailable beyond its five-second keyed-mutex recovery window."
+					   : "The isolated GPU input texture could not be acquired at its expected keyed-mutex boundary.",
+				   false);
 		return false;
 	}
 
+	/* A successful acquisition closes any earlier transient timeout episode. */
+	surface.dispatch_mutex_timeout_started_ns = 0;
+	surface.dispatch_mutex_timeout_count = 0;
 	ID3D11DeviceContext *context = (ID3D11DeviceContext *)video->gpu_dispatch_context;
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)surface.dispatch_texture,
 				      (ID3D11Resource *)source->dispatch_texture);
@@ -1292,7 +1348,7 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	}
 	if (lane->available.size < sizeof(surface)) {
 		pthread_mutex_unlock(&lane->mutex);
-		mark_lane_backpressure_drop(lane, source->sequence);
+		mark_lane_backpressure_drop(lane, source->sequence, "all bounded lane texture credits were occupied");
 		return true;
 	}
 	deque_pop_front(&lane->available, &surface, sizeof(surface));

@@ -38,6 +38,19 @@ static inline uint64_t gpu_encode_select_memory_budget(uint64_t configured_bytes
 }
 
 /*
+ * A dispatcher WAIT_TIMEOUT is a transient poll miss, not proof that a shared
+ * texture was abandoned. Keep retrying the same surface without blocking other
+ * lanes, but bound a continuously unavailable ownership key.
+ */
+#define GPU_ENCODE_KEYED_MUTEX_RECOVERY_TIMEOUT_NS UINT64_C(5000000000)
+
+static inline bool gpu_encode_keyed_mutex_recovery_expired(uint64_t started_ns, uint64_t now_ns)
+{
+	return started_ns && now_ns >= started_ns &&
+	       now_ns - started_ns >= GPU_ENCODE_KEYED_MUTEX_RECOVERY_TIMEOUT_NS;
+}
+
+/*
  * Rotate which encoder gets the first chance to grow from the shared lane
  * reserve for each source sequence. A zero-lane dispatcher has no start lane.
  */

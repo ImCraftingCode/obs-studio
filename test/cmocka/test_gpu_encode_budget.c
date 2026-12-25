@@ -55,6 +55,18 @@ static void lane_growth_start_rotates_by_source_sequence(void **state)
 	assert_int_equal(gpu_encode_round_robin_start(0, 5), 0);
 }
 
+static void keyed_mutex_timeout_has_bounded_recovery_window(void **state)
+{
+	(void)state;
+	const uint64_t start_ns = 1000;
+	assert_false(gpu_encode_keyed_mutex_recovery_expired(
+		start_ns, start_ns + GPU_ENCODE_KEYED_MUTEX_RECOVERY_TIMEOUT_NS - 1));
+	assert_true(gpu_encode_keyed_mutex_recovery_expired(
+		start_ns, start_ns + GPU_ENCODE_KEYED_MUTEX_RECOVERY_TIMEOUT_NS));
+	assert_false(gpu_encode_keyed_mutex_recovery_expired(0, start_ns + GPU_ENCODE_KEYED_MUTEX_RECOVERY_TIMEOUT_NS));
+	assert_false(gpu_encode_keyed_mutex_recovery_expired(start_ns + 1, start_ns));
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -64,6 +76,7 @@ int main(void)
 		cmocka_unit_test(configured_hard_cap_is_never_exceeded),
 		cmocka_unit_test(usage_over_budget_is_safely_clamped),
 		cmocka_unit_test(lane_growth_start_rotates_by_source_sequence),
+		cmocka_unit_test(keyed_mutex_timeout_has_bounded_recovery_window),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }
