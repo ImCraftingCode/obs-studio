@@ -141,6 +141,7 @@ struct nvenc_input_request {
 	int32_t timebase_den;
 	uint64_t queued_ns;
 	uint64_t worker_start_ns;
+	bool queue_idle_when_enqueued;
 };
 
 struct nvenc_staging_surface {
@@ -166,6 +167,12 @@ struct nvenc_pipeline_stats {
 	uint64_t queue_dispatch_ns_max;
 	uint64_t queue_dispatch_samples;
 	uint64_t queue_wait_histogram[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS];
+	uint64_t queue_wait_idle_ns_total;
+	uint64_t queue_wait_idle_ns_max;
+	uint64_t queue_wait_idle_samples;
+	uint64_t queue_wait_busy_ns_total;
+	uint64_t queue_wait_busy_ns_max;
+	uint64_t queue_wait_busy_samples;
 	uint64_t submit_capacity_wait_ns_total;
 	uint64_t submit_capacity_wait_ns_max;
 	uint64_t submit_capacity_wait_samples;
