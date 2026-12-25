@@ -1352,16 +1352,16 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 	const uint64_t mux_submit_start_ns = os_gettime_ns();
 	const bool mux_submit_success = mp4_mux_submit_packet(out->muxer, pkt) == MP4_MUX_SUBMIT_SUCCESS;
 	const uint64_t mux_submit_ns = os_gettime_ns() - mux_submit_start_ns;
-	pthread_mutex_lock(&out->record_queue_mutex);
-	out->mux_submit_ns_total += mux_submit_ns;
-	if (mux_submit_ns > out->mux_submit_ns_max)
-		out->mux_submit_ns_max = mux_submit_ns;
-	out->mux_submit_samples++;
-	if (!mux_submit_success)
+	if (!mux_submit_success) {
+		pthread_mutex_lock(&out->record_queue_mutex);
+		out->mux_submit_ns_total += mux_submit_ns;
+		if (mux_submit_ns > out->mux_submit_ns_max)
+			out->mux_submit_ns_max = mux_submit_ns;
+		out->mux_submit_samples++;
 		out->mux_submit_failures++;
-	pthread_mutex_unlock(&out->record_queue_mutex);
-	if (!mux_submit_success)
+		pthread_mutex_unlock(&out->record_queue_mutex);
 		return false;
+	}
 
 	pthread_mutex_lock(&out->mutex);
 	out->total_bytes += pkt->size;
@@ -1369,6 +1369,10 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 	out->cur_size += pkt->size;
 
 	pthread_mutex_lock(&out->record_queue_mutex);
+	out->mux_submit_ns_total += mux_submit_ns;
+	if (mux_submit_ns > out->mux_submit_ns_max)
+		out->mux_submit_ns_max = mux_submit_ns;
+	out->mux_submit_samples++;
 	if (pkt->type == OBS_ENCODER_AUDIO) {
 		item->packet_muxed = true;
 		out->audio_packets_submitted_to_muxer++;
