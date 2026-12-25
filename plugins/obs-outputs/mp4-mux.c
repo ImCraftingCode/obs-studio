@@ -371,6 +371,7 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 		break;
 	}
 	parameters->initial_padding = (int)obs_encoder_get_priming_samples(encoder);
+	parameters->frame_size = (int)obs_encoder_get_frame_size(encoder);
 
 	uint8_t *extra = NULL;
 	size_t extra_size = 0;
@@ -401,7 +402,7 @@ static bool mp4_mux_add_audio_track(struct mp4_mux *mux, obs_encoder_t *encoder)
 	track->encoder = encoder;
 	track->stream = stream;
 	track->type = OBS_ENCODER_AUDIO;
-	track->audio_frame_size = (int)obs_encoder_get_frame_size(encoder);
+	track->audio_frame_size = parameters->frame_size;
 	track->audio_channels = channels;
 	track->audio_bytes_per_sample = codec_id == AV_CODEC_ID_PCM_S16LE ? 2 :
 					codec_id == AV_CODEC_ID_PCM_S24LE ? 3 :
