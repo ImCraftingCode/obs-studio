@@ -1846,12 +1846,12 @@ static void *mp4_record_worker_thread(void *data)
 				const uint64_t process_start_ns = os_gettime_ns();
 				const bool process_success = mp4_record_process_packet(out, &item);
 				const uint64_t process_ns = os_gettime_ns() - process_start_ns;
-				pthread_mutex_lock(&out->record_queue_mutex);
+				/* The recording worker is the sole writer and reads these counters
+				 * itself after the queue has drained; no queue lock is needed. */
 				out->record_worker_process_ns_total += process_ns;
 				if (process_ns > out->record_worker_process_ns_max)
 					out->record_worker_process_ns_max = process_ns;
 				out->record_worker_process_samples++;
-				pthread_mutex_unlock(&out->record_queue_mutex);
 				if (!process_success) {
 					warn("The recording worker could not submit a packet to the MP4/MOV muxer.");
 					mp4_record_request_failure(out, OBS_OUTPUT_ERROR);
