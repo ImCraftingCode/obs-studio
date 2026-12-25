@@ -3423,6 +3423,8 @@ extern void gpu_encoder_lane_activate(struct obs_gpu_encoder_lane *lane);
 extern void gpu_encoder_lane_request_stop(struct obs_gpu_encoder_lane *lane);
 extern bool gpu_encoder_lane_join(struct obs_gpu_encoder_lane *lane);
 extern obs_encoder_t *destroy_gpu_encoder_lane(struct obs_core_video_mix *video, struct obs_gpu_encoder_lane *lane);
+/* Caller holds video->gpu_encoder_mutex while taking this coherent snapshot. */
+extern void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, const char *reason);
 
 static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane *lane)
 {
@@ -3964,6 +3966,16 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 
 	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
+#ifdef _WIN32
+	/*
+	 * A preinitialized Windows dispatcher is deliberately kept alive for the
+	 * next recording. Its pool summary must therefore be emitted at this
+	 * final-lane boundary, after the lane has drained and returned its surfaces,
+	 * rather than waiting for video-mix teardown.
+	 */
+	if (final_lane && video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized)
+		log_gpu_encoder_source_pool_stats_locked(video, "recording_stop");
+#endif
 	encoder->gpu_encode_stop_pending = false;
 	cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;
 	encoder->gpu_texture_cleanup_clear_requested = false;
