@@ -3726,7 +3726,7 @@ static void *nvenc_submission_thread(void *data)
 			if (nvenc_busy_no_progress_timed_out(eos_busy_timer_started, eos_busy_since_ns, busy_now_ns)) {
 				enc->output_failed = true;
 				enc->output_stop = true;
-				pthread_cond_broadcast(&enc->submit_cond);
+				pthread_cond_broadcast(&enc->completion_cond);
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
@@ -4003,6 +4003,7 @@ static void *nvenc_submission_thread(void *data)
 		if (nvenc_busy_no_progress_timed_out(busy_timer_started, busy_since_ns, busy_now_ns)) {
 			enc->output_failed = true;
 			enc->output_stop = true;
+			pthread_cond_broadcast(&enc->completion_cond);
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
@@ -4198,6 +4199,7 @@ static void *nvenc_output_thread(void *data)
 				enc->output_processing = false;
 				enc->output_failed = true;
 				enc->output_stop = true;
+				pthread_cond_broadcast(&enc->submit_cond);
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 				obs_encoder_signal_failure(enc->encoder);
@@ -4235,6 +4237,7 @@ static void *nvenc_output_thread(void *data)
 			enc->output_processing = false;
 			enc->output_failed = true;
 			enc->output_stop = true;
+			pthread_cond_broadcast(&enc->submit_cond);
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 			obs_encoder_signal_failure(enc->encoder);
@@ -4305,6 +4308,8 @@ static bool nvenc_abort_texture_pipeline(struct nvenc_data *enc)
 	enc->output_failed = true;
 	enc->output_stop = true;
 	enc->submit_stop = true;
+	pthread_cond_broadcast(&enc->submit_cond);
+	pthread_cond_broadcast(&enc->completion_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
@@ -5898,6 +5903,7 @@ static bool nvenc_iterative_flush_frames(struct nvenc_data *enc, struct encoder_
 	}
 	enc->iterative_flushing = true;
 	enc->iterative_progress_requested = false;
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
