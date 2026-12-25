@@ -147,6 +147,7 @@ struct nvenc_frame_telemetry {
 	uint64_t encode_post_api_ns, output_mutex_wait_ns, submitted_ns;
 	uint64_t completion_worker_delay_ns, completion_event_wait_ns, submit_to_completion_ns;
 	uint64_t bitstream_lock_ns, bitstream_copy_ns, bitstream_unlock_ns, input_release_ns;
+	uint64_t d3d11_input_unmap_ns, keyed_mutex_release_ns, gpu_texture_lease_release_ns;
 	uint64_t output_processing_ns, completed_ns, end_to_end_ns, bytes;
 };
 
@@ -213,6 +214,9 @@ struct nvenc_pipeline_stats {
 	uint64_t surface_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t input_map_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t bitstream_lock_call_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t d3d11_input_unmap_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t keyed_mutex_release_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t gpu_texture_lease_release_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t input_slot_wait_histogram_samples;
 	uint64_t staging_copy_histogram_samples;
 	uint64_t staging_sync_histogram_samples;
@@ -221,6 +225,9 @@ struct nvenc_pipeline_stats {
 	uint64_t surface_wait_histogram_samples;
 	uint64_t input_map_histogram_samples;
 	uint64_t bitstream_lock_histogram_samples;
+	uint64_t d3d11_input_unmap_histogram_samples;
+	uint64_t keyed_mutex_release_histogram_samples;
+	uint64_t gpu_texture_lease_release_histogram_samples;
 	uint64_t queue_wait_idle_ns_total;
 	uint64_t queue_wait_idle_ns_max;
 	uint64_t queue_wait_idle_samples;
@@ -582,9 +589,11 @@ bool nvenc_queue_input_external(struct nvenc_data *enc, size_t external_texture_
 				bool *received_packet);
 bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_texture_index);
 bool d3d11_map_external_input(struct nvenc_data *enc, size_t external_texture_index);
-bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index);
+bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index,
+				   struct nvenc_frame_telemetry *telemetry);
 void d3d11_retire_external_inputs(struct nvenc_data *enc);
-bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable);
+bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable,
+				 struct nvenc_frame_telemetry *telemetry);
 #endif
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
 void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);

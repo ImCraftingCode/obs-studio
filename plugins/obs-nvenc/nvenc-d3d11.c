@@ -606,7 +606,8 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 }
 
 
-bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable)
+bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture_index, bool reusable,
+				 struct nvenc_frame_telemetry *telemetry)
 {
 	if (!enc || external_texture_index >= enc->input_textures.num)
 		return false;
@@ -632,7 +633,10 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 	bool ownership_returned = true;
 	if (mapped_res) {
 		if (enc->session) {
+			const uint64_t unmap_start_ns = telemetry ? os_gettime_ns() : 0;
 			NVENCSTATUS status = nv.nvEncUnmapInputResource(enc->session, mapped_res);
+			if (telemetry)
+				telemetry->d3d11_input_unmap_ns = os_gettime_ns() - unmap_start_ns;
 			if (NV_FAILED(status)) {
 				nv_failed(enc->encoder, status, __FUNCTION__,
 					  "nvEncUnmapInputResource(shared D3D11 cancel)");
@@ -652,10 +656,16 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		}
 	}
 
-	if (ownership_returned && mutex &&
-	    !d3d11_return_keyed_mutex(enc, external_texture_index, mutex, next_key,
-				      "ReleaseSync after external input cancel"))
-		ownership_returned = false;
+	if (ownership_returned && mutex) {
+		const uint64_t mutex_release_start_ns = telemetry ? os_gettime_ns() : 0;
+		const bool mutex_released = d3d11_return_keyed_mutex(
+			enc, external_texture_index, mutex, next_key,
+			"ReleaseSync after external input cancel");
+		if (telemetry)
+			telemetry->keyed_mutex_release_ns = os_gettime_ns() - mutex_release_start_ns;
+		if (!mutex_released)
+			ownership_returned = false;
+	}
 
 	pthread_mutex_lock(&enc->output_mutex);
 	if (input->mapped_res || input->keyed_mutex_acquired)
@@ -679,7 +689,10 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		     mapped_res ? "true" : "false", ownership_returned ? "true" : "false",
 		     reusable ? "true" : "false");
 	}
+	const uint64_t lease_release_start_ns = telemetry ? os_gettime_ns() : 0;
 	const bool released = obs_encoder_release_gpu_texture(enc->encoder, lease_id, next_key, reusable);
+	if (telemetry)
+		telemetry->gpu_texture_lease_release_ns = os_gettime_ns() - lease_release_start_ns;
 	if (trace) {
 		blog(released ? LOG_INFO : LOG_ERROR,
 		     "libobs GPU texture lease completion: texture=%zu lease=%llu next_key=%llu reusable=%s result=%s.",
@@ -709,9 +722,10 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 }
 
 
-bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index)
+bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index,
+				   struct nvenc_frame_telemetry *telemetry)
 {
-	return d3d11_cancel_external_input(enc, external_texture_index, true);
+	return d3d11_cancel_external_input(enc, external_texture_index, true, telemetry);
 }
 
 void d3d11_retire_external_inputs(struct nvenc_data *enc)
@@ -745,7 +759,7 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
 			 * routine unmaps, returns the keyed mutex where possible and retires
 			 * the core lease as non-reusable.
 			 */
-			(void)d3d11_cancel_external_input(enc, lease->index, false);
+			(void)d3d11_cancel_external_input(enc, lease->index, false, NULL);
 			continue;
 		}
 
@@ -1027,7 +1041,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 
 		/* Queue admission failed before NVENC retained the resource. Return
 		 * the keyed mutex and the core lease as one cancellation transaction. */
-		if (d3d11_cancel_external_input(enc, external_texture_index, true)) {
+		if (d3d11_cancel_external_input(enc, external_texture_index, true, NULL)) {
 			*texture_returned = false; /* The asynchronous core lease owns return. */
 			return false;
 		}

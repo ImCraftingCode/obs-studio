@@ -2433,7 +2433,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "completion_dispatch=%llu/%llu/%llu completion_wait=%llu/%llu/%llu output=%llu/%llu/%llu "
 	     "input_slot_wait=%llu/%llu/%llu staging_copy=%llu/%llu/%llu staging_sync=%llu/%llu/%llu "
 	     "d3d11_copy=%llu/%llu/%llu source_copy_call=%llu/%llu/%llu surface_wait=%llu/%llu/%llu "
-	     "input_map=%llu/%llu/%llu bitstream_lock=%llu/%llu/%llu",
+	     "input_map=%llu/%llu/%llu bitstream_lock=%llu/%llu/%llu "
+	     "d3d11_unmap=%llu/%llu/%llu keyed_release=%llu/%llu/%llu lease_release=%llu/%llu/%llu",
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 950),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 990),
@@ -2490,10 +2491,20 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_map_histogram, stats.input_map_histogram_samples, 990),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 950),
-	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 990));
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_input_unmap_histogram, stats.d3d11_input_unmap_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_input_unmap_histogram, stats.d3d11_input_unmap_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_input_unmap_histogram, stats.d3d11_input_unmap_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.keyed_mutex_release_histogram, stats.keyed_mutex_release_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.keyed_mutex_release_histogram, stats.keyed_mutex_release_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.keyed_mutex_release_histogram, stats.keyed_mutex_release_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.gpu_texture_lease_release_histogram, stats.gpu_texture_lease_release_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.gpu_texture_lease_release_histogram, stats.gpu_texture_lease_release_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.gpu_texture_lease_release_histogram, stats.gpu_texture_lease_release_histogram_samples, 990));
 
 	info("NVENC percentile histogram samples: input_slot_wait=%llu staging_copy=%llu staging_sync=%llu "
-	     "d3d11_copy=%llu source_copy_call=%llu surface_wait=%llu input_map=%llu bitstream_lock=%llu.",
+	     "d3d11_copy=%llu source_copy_call=%llu surface_wait=%llu input_map=%llu bitstream_lock=%llu "
+	     "d3d11_unmap=%llu keyed_release=%llu lease_release=%llu.",
 	     (unsigned long long)stats.input_slot_wait_histogram_samples,
 	     (unsigned long long)stats.staging_copy_histogram_samples,
 	     (unsigned long long)stats.staging_sync_histogram_samples,
@@ -2501,7 +2512,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.source_copy_call_histogram_samples,
 	     (unsigned long long)stats.surface_wait_histogram_samples,
 	     (unsigned long long)stats.input_map_histogram_samples,
-	     (unsigned long long)stats.bitstream_lock_histogram_samples);
+	     (unsigned long long)stats.bitstream_lock_histogram_samples,
+	     (unsigned long long)stats.d3d11_input_unmap_histogram_samples,
+	     (unsigned long long)stats.keyed_mutex_release_histogram_samples,
+	     (unsigned long long)stats.gpu_texture_lease_release_histogram_samples);
 
 	info("NVENC thread CPU cycles (not elapsed-time units): submission_worker_avg=%llu max=%llu samples=%llu "
 	     "worker_wall_max_sample=%llu encode_pre_api_avg=%llu max=%llu samples=%llu pre_api_wall_max_sample=%llu",
@@ -2550,6 +2564,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     "pre_api_us=%llu pre_api_cycles=%llu api_us=%llu api_cycles=%llu post_api_us=%llu mutex_us=%llu "
 		     "completion_dispatch_us=%llu completion_wait_us=%llu submit_completion_us=%llu "
 		     "bitstream_lock_us=%llu bitstream_copy_us=%llu bitstream_unlock_us=%llu input_release_us=%llu "
+		     "d3d11_unmap_us=%llu keyed_release_us=%llu lease_release_us=%llu "
 		     "output_us=%llu end_to_end_us=%llu bytes=%llu picture_type=%u status=%d.",
 		     i, (long long)x->pts, (long long)x->output_pts, x->output_slot, x->input_route,
 		     x->submit_queue_depth, x->encoder_in_flight,
@@ -2570,6 +2585,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     (unsigned long long)(x->submit_to_completion_ns/1000),
 		     (unsigned long long)(x->bitstream_lock_ns/1000), (unsigned long long)(x->bitstream_copy_ns/1000),
 		     (unsigned long long)(x->bitstream_unlock_ns/1000), (unsigned long long)(x->input_release_ns/1000),
+		     (unsigned long long)(x->d3d11_input_unmap_ns/1000),
+		     (unsigned long long)(x->keyed_mutex_release_ns/1000),
+		     (unsigned long long)(x->gpu_texture_lease_release_ns/1000),
 		     (unsigned long long)(x->output_processing_ns/1000), (unsigned long long)(x->end_to_end_ns/1000),
 		     (unsigned long long)x->bytes, x->picture_type, x->nvenc_status);
 	}
@@ -3048,7 +3066,8 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 				     "NVENC bitstream completion reached: bitstream=%zu external_texture=%zu pts=%lld bytes=%u.",
 				     cur_bs_idx, external_texture_index, (long long)output.pts, lock.bitstreamSizeInBytes);
 			}
-			if (!d3d11_complete_external_input(enc, external_texture_index)) {
+			if (!d3d11_complete_external_input(enc, external_texture_index,
+					  bs->telemetry.valid ? &bs->telemetry : NULL)) {
 				nvenc_stat_increment(enc, &enc->pipeline_stats.input_release_failures);
 				bfree(output.data);
 				return false;
@@ -3105,6 +3124,21 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			bs->telemetry.bitstream_copy_ns = bitstream_copy_ns;
 			bs->telemetry.bitstream_unlock_ns = bitstream_unlock_ns;
 			bs->telemetry.input_release_ns = input_release_ns;
+			if (bs->telemetry.d3d11_input_unmap_ns) {
+				nvenc_record_latency_histogram(enc->pipeline_stats.d3d11_input_unmap_histogram,
+						       bs->telemetry.d3d11_input_unmap_ns);
+				enc->pipeline_stats.d3d11_input_unmap_histogram_samples++;
+			}
+			if (bs->telemetry.keyed_mutex_release_ns) {
+				nvenc_record_latency_histogram(enc->pipeline_stats.keyed_mutex_release_histogram,
+						       bs->telemetry.keyed_mutex_release_ns);
+				enc->pipeline_stats.keyed_mutex_release_histogram_samples++;
+			}
+			if (bs->telemetry.gpu_texture_lease_release_ns) {
+				nvenc_record_latency_histogram(enc->pipeline_stats.gpu_texture_lease_release_histogram,
+						       bs->telemetry.gpu_texture_lease_release_ns);
+				enc->pipeline_stats.gpu_texture_lease_release_histogram_samples++;
+			}
 			bs->telemetry.output_processing_ns = output_processing_ns;
 			bs->telemetry.completed_ns = completed_ns;
 			const uint64_t start_ns = bs->telemetry.callback_start_ns ? bs->telemetry.callback_start_ns : bs->telemetry.queued_ns;
