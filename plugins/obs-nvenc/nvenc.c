@@ -2247,7 +2247,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "timing_us(avg/max): queue_wait=%llu/%llu(%llu) queue_wait_bucket_us(p50/p95/p99)=%llu/%llu/%llu "
 	     "queue_wait_idle_at_enqueue=%llu/%llu(%llu) queue_wait_busy_or_blocked=%llu/%llu(%llu) "
 	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) iterative_progress=%llu/%llu(%llu) "
-	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
+	     "worker_to_submit=%llu/%llu(%llu) encode_base_pre_api=%llu/%llu(%llu) "
+	     "encode_base_post_api=%llu/%llu(%llu) encode_base_mutex_wait=%llu/%llu(%llu) "
+	     "submission_worker_cycles=%llu/%llu(%llu) "
+	     "surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
 	     "external_input_map_call=%llu/%llu(%llu) texture_lookup=%llu/%llu(%llu) "
 	     "keyed_mutex_wait=%llu/%llu(%llu) external_registration=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
@@ -2322,6 +2325,22 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.worker_to_submit_samples),
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
 	     (unsigned long long)stats.worker_to_submit_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.encode_base_pre_api_ns_total,
+								 stats.encode_base_pre_api_ns_samples),
+	     (unsigned long long)(stats.encode_base_pre_api_ns_max / 1000),
+	     (unsigned long long)stats.encode_base_pre_api_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.encode_base_post_api_ns_total,
+								 stats.encode_base_post_api_ns_samples),
+	     (unsigned long long)(stats.encode_base_post_api_ns_max / 1000),
+	     (unsigned long long)stats.encode_base_post_api_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.encode_base_output_mutex_wait_ns_total,
+								 stats.encode_base_output_mutex_wait_ns_samples),
+	     (unsigned long long)(stats.encode_base_output_mutex_wait_ns_max / 1000),
+	     (unsigned long long)stats.encode_base_output_mutex_wait_ns_samples,
+	     (unsigned long long)(stats.submission_worker_cycles_samples
+							 ? stats.submission_worker_cycles_total / stats.submission_worker_cycles_samples : 0),
+	     (unsigned long long)stats.submission_worker_cycles_max,
+	     (unsigned long long)stats.submission_worker_cycles_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.surface_wait_call_ns_total,
 							 stats.surface_wait_call_samples),
 	     (unsigned long long)(stats.surface_wait_call_ns_max / 1000),
@@ -3775,8 +3794,14 @@ static void *nvenc_submission_thread(void *data)
 			continue;
 		}
 
-		bool success = true;
+		uint64_t submission_worker_cycles_start = 0;
+		bool submission_worker_cycles_valid = false;
 #ifdef _WIN32
+		ULONG64 worker_cycles = 0;
+		if (QueryThreadCycleTime(GetCurrentThread(), &worker_cycles)) {
+			submission_worker_cycles_start = (uint64_t)worker_cycles;
+			submission_worker_cycles_valid = true;
+		}
 		if (request.pending_texture_index != SIZE_MAX) {
 			size_t input_surface_index = SIZE_MAX;
 			success = nvenc_wait_acquire_input_slot(enc, &input_surface_index);
@@ -3957,6 +3982,12 @@ static void *nvenc_submission_thread(void *data)
 		}
 
 		const uint64_t worker_submit_complete_ns = os_gettime_ns();
+		uint64_t submission_worker_cycles = 0;
+#ifdef _WIN32
+		if (submission_worker_cycles_valid && QueryThreadCycleTime(GetCurrentThread(), &worker_cycles) &&
+		    (uint64_t)worker_cycles >= submission_worker_cycles_start)
+			submission_worker_cycles = (uint64_t)worker_cycles - submission_worker_cycles_start;
+#endif
 		pthread_mutex_lock(&enc->output_mutex);
 		if (submitted || enc->iterative_enabled) {
 			busy_timer_started = false;
@@ -3992,6 +4023,12 @@ static void *nvenc_submission_thread(void *data)
 				if (worker_to_submit_ns > enc->pipeline_stats.worker_to_submit_ns_max)
 					enc->pipeline_stats.worker_to_submit_ns_max = worker_to_submit_ns;
 				enc->pipeline_stats.worker_to_submit_samples++;
+				if (submission_worker_cycles_valid) {
+					enc->pipeline_stats.submission_worker_cycles_total += submission_worker_cycles;
+					if (submission_worker_cycles > enc->pipeline_stats.submission_worker_cycles_max)
+						enc->pipeline_stats.submission_worker_cycles_max = submission_worker_cycles;
+					enc->pipeline_stats.submission_worker_cycles_samples++;
+				}
 
 				enc->pipeline_stats.surface_wait_call_ns_total += surface_wait_call_ns;
 				if (surface_wait_call_ns > enc->pipeline_stats.surface_wait_call_ns_max)
@@ -6213,6 +6250,7 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 {
 	if (submitted)
 		*submitted = false;
+	const uint64_t encode_base_start_ns = os_gettime_ns();
 	const bool external_input = bs && bs->external_texture_index != SIZE_MAX;
 	if (!enc || !bs || !pic || !packet || !received_packet ||
 	    (input_surface_index >= enc->input_surface_count && !(external_input && input_surface_index == SIZE_MAX)) ||
@@ -6316,10 +6354,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	 * bitstream locks. All input backends share this common entry point.
 	 */
 	const uint64_t encode_picture_start_ns = os_gettime_ns();
+	const uint64_t encode_base_pre_api_ns = encode_picture_start_ns - encode_base_start_ns;
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)
 				 : nvenc_encode_picture_once(enc, &params);
-	const uint64_t encode_picture_call_ns = os_gettime_ns() - encode_picture_start_ns;
+	const uint64_t encode_picture_end_ns = os_gettime_ns();
+	const uint64_t encode_picture_call_ns = encode_picture_end_ns - encode_picture_start_ns;
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_busy);
@@ -6378,9 +6418,23 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	} else {
 		bs->input_surface_index = input_surface_index;
 		const int64_t dts = initial_dts;
-
+		const uint64_t encode_base_post_api_ns = os_gettime_ns() - encode_picture_end_ns;
+		const uint64_t output_mutex_lock_start_ns = os_gettime_ns();
 		pthread_mutex_lock(&enc->output_mutex);
+		const uint64_t output_mutex_lock_wait_ns = os_gettime_ns() - output_mutex_lock_start_ns;
 		bs->submitted_ns = os_gettime_ns();
+		enc->pipeline_stats.encode_base_pre_api_ns_total += encode_base_pre_api_ns;
+		if (encode_base_pre_api_ns > enc->pipeline_stats.encode_base_pre_api_ns_max)
+			enc->pipeline_stats.encode_base_pre_api_ns_max = encode_base_pre_api_ns;
+		enc->pipeline_stats.encode_base_pre_api_ns_samples++;
+		enc->pipeline_stats.encode_base_post_api_ns_total += encode_base_post_api_ns;
+		if (encode_base_post_api_ns > enc->pipeline_stats.encode_base_post_api_ns_max)
+			enc->pipeline_stats.encode_base_post_api_ns_max = encode_base_post_api_ns;
+		enc->pipeline_stats.encode_base_post_api_ns_samples++;
+		enc->pipeline_stats.encode_base_output_mutex_wait_ns_total += output_mutex_lock_wait_ns;
+		if (output_mutex_lock_wait_ns > enc->pipeline_stats.encode_base_output_mutex_wait_ns_max)
+			enc->pipeline_stats.encode_base_output_mutex_wait_ns_max = output_mutex_lock_wait_ns;
+		enc->pipeline_stats.encode_base_output_mutex_wait_ns_samples++;
 		enc->pipeline_stats.encode_picture_call_ns_total += encode_picture_call_ns;
 		if (encode_picture_call_ns > enc->pipeline_stats.encode_picture_call_ns_max)
 			enc->pipeline_stats.encode_picture_call_ns_max = encode_picture_call_ns;

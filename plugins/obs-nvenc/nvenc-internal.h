@@ -197,6 +197,18 @@ struct nvenc_pipeline_stats {
 	uint64_t worker_to_submit_ns_total;
 	uint64_t worker_to_submit_ns_max;
 	uint64_t worker_to_submit_samples;
+	uint64_t encode_base_pre_api_ns_total;
+	uint64_t encode_base_pre_api_ns_max;
+	uint64_t encode_base_pre_api_ns_samples;
+	uint64_t encode_base_post_api_ns_total;
+	uint64_t encode_base_post_api_ns_max;
+	uint64_t encode_base_post_api_ns_samples;
+	uint64_t encode_base_output_mutex_wait_ns_total;
+	uint64_t encode_base_output_mutex_wait_ns_max;
+	uint64_t encode_base_output_mutex_wait_ns_samples;
+	uint64_t submission_worker_cycles_total;
+	uint64_t submission_worker_cycles_max;
+	uint64_t submission_worker_cycles_samples;
 	uint64_t surface_wait_call_ns_total;
 	uint64_t surface_wait_call_ns_max;
 	uint64_t surface_wait_call_samples;
