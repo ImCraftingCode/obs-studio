@@ -3529,21 +3529,21 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 #endif
 
 	/*
- * Begin a fresh accounting epoch only after the previous recording's source
- * descriptors have drained. Sequence IDs are local to one recording, which
- * keeps accepted/drop counts and final stop summaries directly comparable.
- */
-if (success) {
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	if (!video->gpu_encoder_lanes.num && !reset_gpu_encoder_recording_stats_locked(video)) {
-		obs_encoder_set_last_error(
-			encoder, "The previous GPU recording has not completed its source-texture drain boundary.");
-		success = false;
+	 * Begin a fresh accounting epoch only after the previous recording's source
+	 * descriptors have drained. Sequence IDs are local to one recording, which
+	 * keeps accepted/drop counts and final stop summaries directly comparable.
+	 */
+	if (success) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		if (!video->gpu_encoder_lanes.num && !reset_gpu_encoder_recording_stats_locked(video)) {
+			obs_encoder_set_last_error(
+				encoder, "The previous GPU recording has not completed its source-texture drain boundary.");
+			success = false;
+		}
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 	}
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-}
 
-/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
+	/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
 
 #ifndef _WIN32
 	if (success && !video->gpu_encode_thread_initialized) {
