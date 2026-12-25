@@ -1648,14 +1648,16 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	     (unsigned long long)mux_submit_failures, record_queue_peak_packets, record_queue_peak_bytes,
 	     retained_peak_bytes);
 
+	uint64_t mux_finalise_ns = 0;
 	if (out->muxer) {
+		const uint64_t mux_finalise_start_ns = os_gettime_ns();
 		bool finalise_success = mp4_mux_finalise(out->muxer);
+		mux_finalise_ns = os_gettime_ns() - mux_finalise_start_ns;
 		if (serializer_get_pos(&out->serializer) == -1)
 			finalise_success = false;
 		mux_success = mux_success && finalise_success;
 		mp4_mux_destroy(out->muxer);
 		out->muxer = NULL;
-
 	}
 
 	/* deactivate is emitted after all encoder packet callbacks have drained. */
@@ -1665,7 +1667,40 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		bpm_destroy(out->output);
 	}
 
+	struct buffered_file_serializer_stats writer_stats = {0};
+	pthread_mutex_lock(&out->serializer_stats_mutex);
+	const bool writer_stats_available = out->serializer.data &&
+		buffered_file_serializer_get_stats(&out->serializer, &writer_stats);
+	pthread_mutex_unlock(&out->serializer_stats_mutex);
+
+	const uint64_t writer_finish_start_ns = os_gettime_ns();
 	bool writer_success = mp4_serializer_finish(out);
+	const uint64_t writer_finish_ns = os_gettime_ns() - writer_finish_start_ns;
+	info("Mux finalisation=%llu us; writer drain/close=%llu us.",
+	     (unsigned long long)(mux_finalise_ns / 1000), (unsigned long long)(writer_finish_ns / 1000));
+	if (writer_stats_available) {
+		info("File writer snapshot before final drain: queued=%zu bytes in_flight=%zu bytes peak_pending=%zu bytes "
+		     "bytes_written=%llu fwrite_us(avg/max)=%llu/%llu count=%llu "
+		     "flush_us(avg/max)=%llu/%llu count=%llu "
+		     "producer_wait_us(total/max/count)=%llu/%llu/%llu current_wait=%llu us waiting=%s "
+		     "allocated=%zu/%zu bytes output_error=%s.",
+		     writer_stats.queued_bytes, writer_stats.in_flight_bytes, writer_stats.peak_pending_bytes,
+		     (unsigned long long)writer_stats.bytes_written,
+		     (unsigned long long)(writer_stats.write_count ? writer_stats.write_time_ns / writer_stats.write_count / 1000 : 0),
+		     (unsigned long long)(writer_stats.max_write_time_ns / 1000),
+		     (unsigned long long)writer_stats.write_count,
+		     (unsigned long long)(writer_stats.flush_count ? writer_stats.flush_time_ns / writer_stats.flush_count / 1000 : 0),
+		     (unsigned long long)(writer_stats.max_flush_time_ns / 1000),
+		     (unsigned long long)writer_stats.flush_count,
+		     (unsigned long long)(writer_stats.producer_wait_time_ns / 1000),
+		     (unsigned long long)(writer_stats.max_producer_wait_ns / 1000),
+		     (unsigned long long)writer_stats.producer_wait_count,
+		     (unsigned long long)(writer_stats.current_producer_wait_ns / 1000),
+		     writer_stats.producer_waiting ? "true" : "false", writer_stats.allocated_bytes,
+		     writer_stats.buffer_capacity_bytes, writer_stats.output_error ? "true" : "false");
+	} else {
+		info("File writer statistics were unavailable before final drain.");
+	}
 	mp4_clear_chapters(out);
 
 	if (!mux_success || !writer_success) {
