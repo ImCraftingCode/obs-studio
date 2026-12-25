@@ -2489,12 +2489,14 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
 	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall);
 
-	info("NVENC route/failure accounting: D3D11_direct=%llu D3D11_copy=%llu OpenGL_direct=%llu OpenGL_staged=%llu "
+	info("NVENC route/failure accounting: D3D11_direct=%llu D3D11_copy=%llu "
+	     "OpenGL_staged_immediate=%llu OpenGL_staged_deferred=%llu "
 	     "CPU_staged_immediate=%llu CPU_staged_deferred=%llu registration_fallback=%llu "
 	     "external_map_failures=%llu input_release_failures=%llu bitstream_lock_failures=%llu "
 	     "bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
 	     (unsigned long long)stats.direct_input_requests, (unsigned long long)stats.copy_fallback_requests,
-	     (unsigned long long)stats.opengl_direct_requests, (unsigned long long)stats.opengl_staged_requests,
+	     (unsigned long long)stats.opengl_staged_immediate_requests,
+	     (unsigned long long)stats.opengl_staged_deferred_requests,
 	     (unsigned long long)stats.cpu_staged_immediate_requests, (unsigned long long)stats.cpu_staged_deferred_requests,
 	     (unsigned long long)stats.direct_registration_fallbacks,
 	     (unsigned long long)stats.external_input_map_failures, (unsigned long long)stats.input_release_failures,
@@ -3518,8 +3520,11 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
 	const bool has_staging_surface = staging_surface_index != SIZE_MAX;
 	const bool has_external_texture = external_texture_index != SIZE_MAX;
-	const unsigned int input_kinds = (unsigned int)has_input_surface + (unsigned int)has_pending_texture +
-					 (unsigned int)has_staging_surface + (unsigned int)has_external_texture;
+	/* A staged request may already own an input surface (immediate path), or
+	 * carry only a staging surface while waiting for input capacity (deferred path).
+	 * Those two indices describe one logical input route, not two competing kinds. */
+	const unsigned int input_kinds = (unsigned int)(has_input_surface || has_staging_surface) +
+					 (unsigned int)has_pending_texture + (unsigned int)has_external_texture;
 	if (!enc || !packet || !received_packet || input_kinds != 1 ||
 	    (has_input_surface && input_surface_index >= enc->input_surface_count) ||
 	    (staging_surface_index != SIZE_MAX && staging_surface_index >= enc->staging_surfaces.num)
@@ -3577,9 +3582,9 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 	else if (request.telemetry.input_route == 2)
 		enc->pipeline_stats.copy_fallback_requests++;
 	else if (request.telemetry.input_route == 3)
-		enc->pipeline_stats.opengl_direct_requests++;
+		enc->pipeline_stats.opengl_staged_immediate_requests++;
 	else if (request.telemetry.input_route == 4)
-		enc->pipeline_stats.opengl_staged_requests++;
+		enc->pipeline_stats.opengl_staged_deferred_requests++;
 	else if (request.telemetry.input_route == 5)
 		enc->pipeline_stats.cpu_staged_immediate_requests++;
 	else if (request.telemetry.input_route == 6)
