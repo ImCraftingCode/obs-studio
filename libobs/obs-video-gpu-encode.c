@@ -2121,7 +2121,7 @@ void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, 
 					 : 0;
 	blog(LOG_INFO,
 	     "GPU encoder source-pool summary (%s): total=%zu source_capacity=%zu source_available=%zu "
-	     "source_queued=%zu source_retired=%zu lane_reserve_available=%zu loans=%llu "
+	     "source_queued=%zu source_retired=%zu lane_reserve_available=%zu lane_retired=%zu loans=%llu "
 	     "preacceptance_drops=%llu coalesced_intervals=%llu accepted_abandoned=%llu "
 	     "fanout_failures=%llu sequence=%llu/%llu dispatching=%zu producers=%zu "
 	     "fanout_us(avg/max)=%llu/%llu.",
@@ -2131,6 +2131,7 @@ void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, 
 	     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
 	     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
 	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame),
+	     video->gpu_encoder_lane_retired_queue.size / sizeof(struct obs_tex_frame),
 	     (unsigned long long)video->gpu_encoder_source_lane_reserve_loans,
 	     (unsigned long long)video->gpu_encoder_source_backpressure_drops,
 	     (unsigned long long)video->gpu_encoder_source_coalesced_intervals,
