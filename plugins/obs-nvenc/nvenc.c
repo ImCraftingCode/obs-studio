@@ -2492,6 +2492,17 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 950),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 990));
 
+	info("NVENC percentile histogram samples: input_slot_wait=%llu staging_copy=%llu staging_sync=%llu "
+	     "d3d11_copy=%llu source_copy_call=%llu surface_wait=%llu input_map=%llu bitstream_lock=%llu.",
+	     (unsigned long long)stats.input_slot_wait_histogram_samples,
+	     (unsigned long long)stats.staging_copy_histogram_samples,
+	     (unsigned long long)stats.staging_sync_histogram_samples,
+	     (unsigned long long)stats.d3d11_copy_histogram_samples,
+	     (unsigned long long)stats.source_copy_call_histogram_samples,
+	     (unsigned long long)stats.surface_wait_histogram_samples,
+	     (unsigned long long)stats.input_map_histogram_samples,
+	     (unsigned long long)stats.bitstream_lock_histogram_samples);
+
 	info("NVENC thread CPU cycles (not elapsed-time units): submission_worker_avg=%llu max=%llu samples=%llu "
 	     "worker_wall_max_sample=%llu encode_pre_api_avg=%llu max=%llu samples=%llu pre_api_wall_max_sample=%llu",
 	     (unsigned long long)(stats.submission_worker_cycles_samples
