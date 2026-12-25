@@ -158,7 +158,7 @@ struct nvenc_staging_surface {
 	bool busy; /* Protected by output_mutex. */
 };
 
-#define NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS 15
+#define NVENC_LATENCY_HISTOGRAM_BUCKETS 15
 
 struct nvenc_pipeline_stats {
 	uint64_t submit_queue_depth_peak;
@@ -166,7 +166,18 @@ struct nvenc_pipeline_stats {
 	uint64_t queue_dispatch_ns_total;
 	uint64_t queue_dispatch_ns_max;
 	uint64_t queue_dispatch_samples;
-	uint64_t queue_wait_histogram[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS];
+	uint64_t queue_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t worker_to_submit_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t encode_base_pre_api_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t encode_picture_call_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t external_input_map_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t external_texture_lookup_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t keyed_mutex_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t external_registration_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t submit_to_completion_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t completion_worker_delay_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t completion_event_wait_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
+	uint64_t output_processing_histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS];
 	uint64_t queue_wait_idle_ns_total;
 	uint64_t queue_wait_idle_ns_max;
 	uint64_t queue_wait_idle_samples;
@@ -201,6 +212,10 @@ struct nvenc_pipeline_stats {
 	uint64_t encode_base_pre_api_ns_total;
 	uint64_t encode_base_pre_api_ns_max;
 	uint64_t encode_base_pre_api_ns_samples;
+	uint64_t encode_base_pre_api_cycles_total;
+	uint64_t encode_base_pre_api_cycles_max;
+	uint64_t encode_base_pre_api_cycles_samples;
+	uint64_t encode_base_pre_api_cycles_at_max_wall;
 	uint64_t encode_base_post_api_ns_total;
 	uint64_t encode_base_post_api_ns_max;
 	uint64_t encode_base_post_api_ns_samples;
@@ -496,6 +511,7 @@ struct nv_pending_texture {
 /* Shared functions                                                          */
 
 void nvenc_stat_increment(struct nvenc_data *enc, uint64_t *counter);
+void nvenc_record_latency_histogram(uint64_t *histogram, uint64_t elapsed_ns);
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
