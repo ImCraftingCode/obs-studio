@@ -2231,6 +2231,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
 	     "output_failed=%s retention_failed=%s submit_queue_peak=%llu buffers_queued_peak=%llu "
 	     "timing_us(avg/max): queue_wait=%llu/%llu(%llu) queue_wait_bucket_us(p50/p95/p99)=%llu/%llu/%llu "
+	     "queue_wait_idle_at_enqueue=%llu/%llu(%llu) queue_wait_busy_or_blocked=%llu/%llu(%llu) "
 	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) iterative_progress=%llu/%llu(%llu) "
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
 	     "external_input_map_call=%llu/%llu(%llu) "
@@ -2281,6 +2282,14 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 										 stats.queue_dispatch_samples, 950),
 	     (unsigned long long)nvenc_queue_wait_percentile_bucket_us(stats.queue_wait_histogram,
 										 stats.queue_dispatch_samples, 990),
+	     (unsigned long long)nvenc_timing_average_us(stats.queue_wait_idle_ns_total,
+							 stats.queue_wait_idle_samples),
+	     (unsigned long long)(stats.queue_wait_idle_ns_max / 1000),
+	     (unsigned long long)stats.queue_wait_idle_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.queue_wait_busy_ns_total,
+							 stats.queue_wait_busy_samples),
+	     (unsigned long long)(stats.queue_wait_busy_ns_max / 1000),
+	     (unsigned long long)stats.queue_wait_busy_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.submit_capacity_wait_ns_total,
 							 stats.submit_capacity_wait_samples),
 	     (unsigned long long)(stats.submit_capacity_wait_ns_max / 1000),
@@ -3321,6 +3330,10 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		return false;
 	}
 	request.queued_ns = os_gettime_ns();
+	request.queue_idle_when_enqueued = !enc->submit_processing && !enc->submit_queue.num &&
+					   enc->buffers_queued < (int)enc->buf_count &&
+					   (!enc->iterative_enabled ||
+					    (!enc->iterative_progress_requested && !enc->iterative_ready_outputs));
 	da_push_back(enc->submit_queue, &request);
 	enc->pipeline_stats.requests_queued++;
 	if (!has_input_surface)
@@ -3911,6 +3924,17 @@ static void *nvenc_submission_thread(void *data)
 				enc->pipeline_stats.queue_dispatch_samples++;
 				nvenc_record_queue_wait_sample(enc->pipeline_stats.queue_wait_histogram,
 						       queue_dispatch_ns);
+				if (request.queue_idle_when_enqueued) {
+					enc->pipeline_stats.queue_wait_idle_ns_total += queue_dispatch_ns;
+					if (queue_dispatch_ns > enc->pipeline_stats.queue_wait_idle_ns_max)
+						enc->pipeline_stats.queue_wait_idle_ns_max = queue_dispatch_ns;
+					enc->pipeline_stats.queue_wait_idle_samples++;
+				} else {
+					enc->pipeline_stats.queue_wait_busy_ns_total += queue_dispatch_ns;
+					if (queue_dispatch_ns > enc->pipeline_stats.queue_wait_busy_ns_max)
+						enc->pipeline_stats.queue_wait_busy_ns_max = queue_dispatch_ns;
+					enc->pipeline_stats.queue_wait_busy_samples++;
+				}
 
 				const uint64_t worker_to_submit_ns = worker_submit_complete_ns - request.worker_start_ns;
 				enc->pipeline_stats.worker_to_submit_ns_total += worker_to_submit_ns;
