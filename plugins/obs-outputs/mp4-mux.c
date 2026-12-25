@@ -472,7 +472,7 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 {
 	AVDictionary *options = NULL;
 	struct dstr movflags = {0};
-	dstr_copy(&movflags, "hybrid_fragmented+empty_moov+frag_keyframe");
+	dstr_copy(&movflags, "hybrid_fragmented+empty_moov+frag_keyframe+delay_moov");
 	if (mux->flags & MP4_USE_NEGATIVE_CTS)
 		dstr_cat(&movflags, "+negative_cts_offsets");
 	if (mux->flags & MP4_USE_MDTA_KEY_VALUE)
@@ -498,9 +498,11 @@ static bool mp4_mux_write_header(struct mp4_mux *mux)
 	}
 	mux->header_written = true;
 	/*
-	 * Enqueue the initial empty_moov header without waiting for storage here:
-	 * mp4_output_start() runs on the output-start caller. The dedicated
-	 * recording worker commits it before consuming queued media packets.
+	 * Enqueue the muxer startup bytes without waiting for storage here:
+	 * mp4_output_start() runs on the output-start caller. delay_moov keeps
+	 * the initial moov buffered until the first fragment is cut, allowing
+	 * FFmpeg to encode the actual per-track start offsets and edit lists.
+	 * The recording worker commits each resulting fragment at its boundary.
 	 */
 	avio_flush(mux->avio);
 	if (mux->avio->error < 0 || mux->io_failed) {
@@ -556,7 +558,7 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 		return NULL;
 	}
 
-	blog(LOG_INFO, "Created FFmpeg %s muxer with hybrid fragmented output and an initial empty moov header; "
+	blog(LOG_INFO, "Created FFmpeg %s muxer with hybrid fragmented output and a delayed initial moov; "
 	     "fragment flush trigger is %llu ms or %zu MiB.",
 	     format_name, (unsigned long long)(MP4_MOV_FRAGMENT_DURATION_US / 1000),
 	     MP4_MOV_FRAGMENT_MAX_BYTES / (1024 * 1024));
@@ -713,7 +715,7 @@ bool mp4_mux_commit_header(struct mp4_mux *mux)
 {
 	if (!mux || mux->finalised || !mux->header_written)
 		return false;
-	if (!mp4_mux_flush_io(mux, "committing the initial recoverable MP4/MOV header")) {
+	if (!mp4_mux_flush_io(mux, "committing MP4/MOV startup bytes before packet consumption")) {
 		mux->mux_failed = true;
 		return false;
 	}

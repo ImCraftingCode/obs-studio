@@ -1360,10 +1360,10 @@ static bool change_file(struct mp4_output *out, struct mp4_record_item *start_it
 		return false;
 	}
 
-	/* This runs on the recording worker, so the next file's empty_moov
-	 * header can be committed before any split-buffer packet is submitted. */
+	/* This runs on the recording worker, so the next file's muxer startup
+	 * bytes can be committed before any split-buffer packet is submitted. */
 	if (!mp4_mux_commit_header(out->muxer)) {
-		warn("Unable to commit the initial recovery header for the next MP4/MOV segment.");
+		warn("Unable to commit MP4/MOV startup bytes for the next segment.");
 		return false;
 	}
 
@@ -1804,12 +1804,12 @@ static void *mp4_record_worker_thread(void *data)
 	os_set_thread_name("Hybrid MP4/MOV recording worker");
 
 	/*
-	 * Commit empty_moov from the recording worker, not mp4_output_start().
-	 * The header is already enqueued by muxer creation; this barrier ensures
-	 * it reaches the OS file cache before the worker starts consuming media.
+	 * Commit muxer startup bytes from the recording worker, not
+	 * mp4_output_start(). With delay_moov, FFmpeg buffers the actual moov
+	 * until the first fragment boundary so it can represent track start times.
 	 */
 	if (!mp4_mux_commit_header(out->muxer)) {
-		warn("Unable to commit the initial MP4/MOV recovery header.");
+		warn("Unable to commit MP4/MOV startup bytes.");
 		pthread_mutex_lock(&out->record_queue_mutex);
 		out->record_queue_accepting = false;
 		out->record_discard_pending = true;
