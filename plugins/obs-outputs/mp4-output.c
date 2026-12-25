@@ -1690,10 +1690,14 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 		     "allocated=%zu/%zu bytes output_error=%s.",
 		     writer_stats.queued_bytes, writer_stats.in_flight_bytes, writer_stats.peak_pending_bytes,
 		     (unsigned long long)writer_stats.bytes_written,
-		     (unsigned long long)(writer_stats.write_count ? writer_stats.write_time_ns / writer_stats.write_count / 1000 : 0),
+		     (unsigned long long)(writer_stats.write_count
+					      ? writer_stats.write_time_ns / writer_stats.write_count / 1000
+					      : 0),
 		     (unsigned long long)(writer_stats.max_write_time_ns / 1000),
 		     (unsigned long long)writer_stats.write_count,
-		     (unsigned long long)(writer_stats.flush_count ? writer_stats.flush_time_ns / writer_stats.flush_count / 1000 : 0),
+		     (unsigned long long)(writer_stats.flush_count
+					      ? writer_stats.flush_time_ns / writer_stats.flush_count / 1000
+					      : 0),
 		     (unsigned long long)(writer_stats.max_flush_time_ns / 1000),
 		     (unsigned long long)writer_stats.flush_count,
 		     (unsigned long long)(writer_stats.producer_wait_time_ns / 1000),
