@@ -172,6 +172,12 @@ struct nvenc_pipeline_stats {
 	uint64_t input_surface_wait_ns_total;
 	uint64_t input_surface_wait_ns_max;
 	uint64_t input_surface_wait_samples;
+	uint64_t iterative_progress_ns_total;
+	uint64_t iterative_progress_ns_max;
+	uint64_t iterative_progress_samples;
+	uint64_t external_input_map_call_ns_total;
+	uint64_t external_input_map_call_ns_max;
+	uint64_t external_input_map_call_samples;
 	uint64_t worker_to_submit_ns_total;
 	uint64_t worker_to_submit_ns_max;
 	uint64_t worker_to_submit_samples;
