@@ -3695,6 +3695,21 @@ bool obs_encoder_clear_gpu_texture_cleanup_failure(obs_encoder_t *encoder)
 	if (lane_encoder_ref)
 		obs_encoder_release(lane_encoder_ref);
 
+	/* A backend may need its detached cleanup-retry worker to release the
+	 * final retired lane after obs_encoder_shutdown_internal has already
+	 * requested a trim. Re-signal at the successful cleanup boundary so the
+	 * now-safe idle reserve is actually returned to DXGI. */
+	if (video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized &&
+	    !video->gpu_encoder_cleanup_failed) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		const bool final_idle_lane =
+			video->gpu_encoder_lanes.num == 0 && video->gpu_encoder_retired_lanes.num == 0 &&
+			os_atomic_load_long(&video->gpu_encoder_active) == 0;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		if (final_idle_lane)
+			request_gpu_encoder_pool_trim(video);
+	}
+
 	/*
 	 * maybe_clear_encoder_core_video_mix() keeps an encoder-only mix registered
 	 * when this cleanup could not complete. If this was its final retired lane,
