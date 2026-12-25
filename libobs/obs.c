@@ -4038,7 +4038,12 @@ bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, 
 		for (size_t offset = 0; offset < lane->inflight.size; offset += sizeof(struct obs_tex_frame)) {
 			struct obs_tex_frame *candidate = deque_data(&lane->inflight, offset);
 			if (candidate && candidate->sequence == lease_id) {
-				/* Inline removal keeps the lane's inflight list protected by its mutex. */
+				/*
+				 * Capture the requested lease before compacting the deque.
+				 * Copying the tail after shifting would return the next
+				 * in-flight frame whenever the removed entry was not the tail.
+				 */
+				memcpy(&frame, candidate, sizeof(frame));
 				if (offset + sizeof(frame) < lane->inflight.size) {
 					for (size_t move = offset; move + sizeof(frame) < lane->inflight.size;
 					     move += sizeof(frame)) {
@@ -4046,8 +4051,6 @@ bool obs_encoder_release_gpu_texture(obs_encoder_t *encoder, uint64_t lease_id, 
 						       deque_data(&lane->inflight, move + sizeof(frame)), sizeof(frame));
 					}
 				}
-				memcpy(&frame, deque_data(&lane->inflight, lane->inflight.size - sizeof(frame)),
-				       sizeof(frame));
 				lane->inflight.size -= sizeof(frame);
 				if (!lane->inflight.size) {
 					lane->inflight.start_pos = 0;
