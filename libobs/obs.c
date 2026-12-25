@@ -3535,7 +3535,7 @@ bool start_gpu_encode(obs_encoder_t *encoder)
  */
 if (success) {
 	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	if (!reset_gpu_encoder_recording_stats_locked(video)) {
+	if (!video->gpu_encoder_lanes.num && !reset_gpu_encoder_recording_stats_locked(video)) {
 		obs_encoder_set_last_error(
 			encoder, "The previous GPU recording has not completed its source-texture drain boundary.");
 		success = false;
