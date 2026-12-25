@@ -55,7 +55,7 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 }
 
 #define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
-#define GPU_ENCODE_LANE_MIN_TEXTURES 2
+#define GPU_ENCODE_LANE_MIN_TEXTURES OBS_GPU_ENCODER_LANE_MIN_TEXTURES
 #define GPU_ENCODE_LANE_INITIAL_TEXTURES 2 /* Every encoder receives a baseline pair before shared-pool growth. */
 #define GPU_ENCODE_LANE_MAX_TEXTURES 16
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES GPU_ENCODE_LANE_MAX_TEXTURES
@@ -1628,7 +1628,12 @@ static bool dispatch_source_frame(struct obs_core_video_mix *video, struct obs_t
 		video_output_inc_texture_skipped_frames(video->video);
 		video->gpu_encoder_completed_sequence = frame->sequence - 1;
 	} else {
-		deque_push_back(&video->gpu_encoder_avail_queue, frame, sizeof(*frame));
+		if (frame->lane_reserve_loan) {
+			frame->lane_reserve_loan = false;
+			deque_push_back(&video->gpu_encoder_lane_avail_queue, frame, sizeof(*frame));
+		} else {
+			deque_push_back(&video->gpu_encoder_avail_queue, frame, sizeof(*frame));
+		}
 		video->gpu_encoder_completed_sequence = frame->sequence;
 	}
 	video->gpu_encoder_active_sequence = 0;
@@ -1905,10 +1910,9 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	/*
 	 * Keep up to sixteen preallocated surfaces for independent encoder lanes,
 	 * then give every remaining surface to the shared source-frame burst pool.
-	 * Do not cap source retention at four textures: at 1920x1200 NV12 the
-	 * 64-surface budget can hold 48 source surfaces plus 16 lane surfaces.
-	 * At 4K the same byte budget naturally scales this to five source
-	 * surfaces plus sixteen lane surfaces.
+	 * Idle lane-reserve surfaces can be borrowed temporarily by the source
+	 * producer, so a 4K source burst is not artificially limited to five
+	 * descriptors while the lane reserve is still unassigned.
 	 */
 	const size_t lane_capacity =
 		surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
@@ -1929,6 +1933,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_fanout_samples = 0;
 	video->gpu_encoder_fanout_failures = 0;
 	video->gpu_encoder_source_backpressure_drops = 0;
+	video->gpu_encoder_source_coalesced_intervals = 0;
+	video->gpu_encoder_source_lane_reserve_loans = 0;
 	video->gpu_encoder_source_backpressure_last_ns = 0;
 	video->gpu_encoder_source_frames_abandoned = 0;
 	video->gpu_encoder_source_first_abandoned_sequence = 0;
@@ -1979,6 +1985,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	 * each surface's native handle, while other encoder plugins can also use
 	 * its GS wrappers. Output start only leases descriptors from this pool.
 	 */
+	size_t lane_surfaces_created = 0;
 	const size_t lane_budget = surface_budget - source_capacity;
 	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
 					 ? lane_budget
@@ -1989,7 +1996,6 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	}
 	deque_reserve(&video->gpu_encoder_lane_avail_queue, preallocated_lane_count);
 	deque_reserve(&video->gpu_encoder_lane_retired_queue, preallocated_lane_count);
-	size_t lane_surfaces_created = 0;
 	for (; lane_surfaces_created < preallocated_lane_count; lane_surfaces_created++) {
 		struct obs_tex_frame frame = {0};
 		if (!create_gpu_lane_frame(video, &frame)) {
@@ -2006,6 +2012,12 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 	}
 #endif
+
+	blog(LOG_INFO,
+	     "GPU encoder texture pools: total=%zu source=%zu lane_reserve=%zu frame_bytes=%llu pool_bytes=%llu.",
+	     surface_budget, source_capacity,
+	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame),
+	     (unsigned long long)frame_bytes, (unsigned long long)video->gpu_encoder_pool_budget_bytes);
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
 		goto fail;
@@ -2102,6 +2114,30 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher is still running.");
 		return;
 	}
+	const uint64_t fanout_average_us = video->gpu_encoder_fanout_samples
+					 ? video->gpu_encoder_fanout_time_ns_total /
+						   video->gpu_encoder_fanout_samples / 1000
+					 : 0;
+	blog(LOG_INFO,
+	     "GPU encoder source-pool summary: capacity=%zu available=%zu queued=%zu retired=%zu "
+	     "lane_reserve_available=%zu reserve_loans=%llu preacceptance_drops=%llu "
+	     "coalesced_intervals=%llu accepted_abandoned=%llu fanout_failures=%llu "
+	     "sequence=%llu/%llu fanout_us(avg/max)=%llu/%llu.",
+	     video->gpu_encoder_source_capacity,
+	     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
+	     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
+	     video->gpu_encoder_retired_queue.size / sizeof(struct obs_tex_frame),
+	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame),
+	     (unsigned long long)video->gpu_encoder_source_lane_reserve_loans,
+	     (unsigned long long)video->gpu_encoder_source_backpressure_drops,
+	     (unsigned long long)video->gpu_encoder_source_coalesced_intervals,
+	     (unsigned long long)video->gpu_encoder_source_frames_abandoned,
+	     (unsigned long long)video->gpu_encoder_source_fanout_failures,
+	     (unsigned long long)video->gpu_encoder_completed_sequence,
+	     (unsigned long long)video->gpu_encoder_next_sequence,
+	     (unsigned long long)fanout_average_us,
+	     (unsigned long long)(video->gpu_encoder_fanout_time_ns_max / 1000));
+
 	if (video->gpu_encode_semaphore) {
 		os_sem_destroy(video->gpu_encode_semaphore);
 		video->gpu_encode_semaphore = NULL;
