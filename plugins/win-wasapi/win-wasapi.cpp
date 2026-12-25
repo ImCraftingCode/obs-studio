@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cinttypes>
+#include <limits>
 
 #include <audioclientactivationparams.h>
 #include <avrt.h>
@@ -169,7 +170,26 @@ class WASAPISource {
 	const SourceType sourceType;
 	std::atomic<bool> useDeviceTiming = false;
 	std::atomic<bool> isDefaultDevice = false;
-	std::atomic<bool> sawBadTimestamp = false;
+	/* Packet delivery and timestamp telemetry; these counters are diagnostic only. */
+	std::atomic<uint64_t> capture_callbacks{0};
+	std::atomic<uint64_t> capture_packets{0};
+	std::atomic<uint64_t> capture_frames{0};
+	std::atomic<uint64_t> capture_empty_callbacks{0};
+	std::atomic<uint64_t> capture_silent_packets{0};
+	std::atomic<uint64_t> capture_data_discontinuities{0};
+	std::atomic<uint64_t> capture_timestamp_errors{0};
+	std::atomic<uint64_t> capture_read_failures{0};
+	std::atomic<uint64_t> capture_qpc_age_samples{0};
+	std::atomic<uint64_t> capture_qpc_age_total_ns{0};
+	std::atomic<uint64_t> capture_qpc_age_max_ns{0};
+	std::atomic<uint64_t> capture_qpc_age_last_ns{0};
+	std::atomic<uint64_t> capture_callback_wall_ns_total{0};
+	std::atomic<uint64_t> capture_callback_wall_ns_max{0};
+	std::atomic<uint64_t> capture_callback_cpu_ns_total{0};
+	std::atomic<uint64_t> capture_callback_cpu_ns_max{0};
+	std::atomic<uint64_t> capture_callback_cpu_samples{0};
+	std::atomic<uint64_t> capture_packets_per_callback_max{0};
+	std::atomic<uint64_t> capture_last_stats_log_ns{0};
 	bool hooked = false;
 
 	bool previouslyFailed = false;
@@ -236,6 +256,7 @@ class WASAPISource {
 	static DWORD WINAPI CaptureThread(LPVOID param);
 
 	bool ProcessCaptureData();
+	void log_capture_stats_if_due(bool force = false);
 
 	void Start();
 	void Stop();
@@ -439,6 +460,50 @@ void WASAPISource::Start()
 	}
 }
 
+void WASAPISource::log_capture_stats_if_due(bool force)
+{
+	const uint64_t now_ns = os_gettime_ns();
+	uint64_t last_log_ns = capture_last_stats_log_ns.load(std::memory_order_relaxed);
+	if (!force && last_log_ns && now_ns >= last_log_ns && now_ns - last_log_ns < 5000000000ULL)
+		return;
+	if (!force && !capture_last_stats_log_ns.compare_exchange_strong(last_log_ns, now_ns,
+									   std::memory_order_relaxed))
+		return;
+	if (force)
+		capture_last_stats_log_ns.store(now_ns, std::memory_order_relaxed);
+
+	const uint64_t callbacks = capture_callbacks.load(std::memory_order_relaxed);
+	const uint64_t packets = capture_packets.load(std::memory_order_relaxed);
+	const uint64_t age_samples = capture_qpc_age_samples.load(std::memory_order_relaxed);
+	const uint64_t wall_samples = callbacks;
+	const uint64_t cpu_samples = capture_callback_cpu_samples.load(std::memory_order_relaxed);
+	blog(LOG_INFO,
+	     "WASAPI capture stats: source='%s' device='%s' timing=%s callbacks=%llu packets=%llu "
+	     "frames=%llu empty_callbacks=%llu silent_packets=%llu discontinuities=%llu timestamp_errors=%llu "
+	     "read_failures=%llu packets_per_callback_max=%llu "
+	     "packet_qpc_age_us(avg/max/last)=%llu/%llu/%llu age_samples=%llu "
+	     "callback_wall_us(avg/max)=%llu/%llu callback_cpu_us(avg/max)=%llu/%llu cpu_samples=%llu.",
+	     obs_source_get_name(source), device_name.c_str(),
+	     useDeviceTiming.load(std::memory_order_relaxed) ? "device" : "obs",
+	     (unsigned long long)callbacks, (unsigned long long)packets,
+	     (unsigned long long)capture_frames.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_empty_callbacks.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_silent_packets.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_data_discontinuities.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_timestamp_errors.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_read_failures.load(std::memory_order_relaxed),
+	     (unsigned long long)capture_packets_per_callback_max.load(std::memory_order_relaxed),
+	     (unsigned long long)(age_samples ? capture_qpc_age_total_ns.load(std::memory_order_relaxed) / age_samples / 1000ULL : 0),
+	     (unsigned long long)(capture_qpc_age_max_ns.load(std::memory_order_relaxed) / 1000ULL),
+	     (unsigned long long)(capture_qpc_age_last_ns.load(std::memory_order_relaxed) / 1000ULL),
+	     (unsigned long long)age_samples,
+	     (unsigned long long)(wall_samples ? capture_callback_wall_ns_total.load(std::memory_order_relaxed) / wall_samples / 1000ULL : 0),
+	     (unsigned long long)(capture_callback_wall_ns_max.load(std::memory_order_relaxed) / 1000ULL),
+	     (unsigned long long)(cpu_samples ? capture_callback_cpu_ns_total.load(std::memory_order_relaxed) / cpu_samples / 1000ULL : 0),
+	     (unsigned long long)(capture_callback_cpu_ns_max.load(std::memory_order_relaxed) / 1000ULL),
+	     (unsigned long long)cpu_samples);
+}
+
 void WASAPISource::Stop()
 {
 	SetEvent(stopSignal);
@@ -470,6 +535,7 @@ void WASAPISource::Stop()
 	}
 
 	obs_weak_source_release(reroute_target);
+	log_capture_stats_if_due(true);
 }
 
 WASAPISource::~WASAPISource()
@@ -1015,17 +1081,33 @@ DWORD WINAPI WASAPISource::ReconnectThread(LPVOID param)
 
 bool WASAPISource::ProcessCaptureData()
 {
+	const uint64_t callback_start_ns = os_gettime_ns();
+	FILETIME creation_time{}, exit_time{}, kernel_start_time{}, user_start_time{};
+	ULARGE_INTEGER kernel_start{}, user_start{};
+	const bool cpu_start_valid =
+		GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_start_time, &user_start_time) != FALSE;
+	if (cpu_start_valid) {
+		kernel_start.LowPart = kernel_start_time.dwLowDateTime;
+		kernel_start.HighPart = kernel_start_time.dwHighDateTime;
+		user_start.LowPart = user_start_time.dwLowDateTime;
+		user_start.HighPart = user_start_time.dwHighDateTime;
+	}
+
 	HRESULT res;
 	LPBYTE buffer;
 	UINT32 frames;
 	DWORD flags;
 	UINT64 pos, ts;
 	UINT captureSize = 0;
+	uint64_t packets_this_callback = 0;
+	bool success = true;
 
 	while (true) {
 		if ((sourceType == SourceType::ProcessOutput) && !IsWindow(hwnd)) {
 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] window disappeared");
-			return false;
+			capture_read_failures.fetch_add(1, std::memory_order_relaxed);
+			success = false;
+			break;
 		}
 
 		res = capture->GetNextPacketSize(&captureSize);
@@ -1037,12 +1119,13 @@ bool WASAPISource::ProcessCaptureData()
 				     " failed: %lX",
 				     res);
 			}
-			return false;
-		}
-
-		if (!captureSize) {
+			capture_read_failures.fetch_add(1, std::memory_order_relaxed);
+			success = false;
 			break;
 		}
+
+		if (!captureSize)
+			break;
 
 		res = capture->GetBuffer(&buffer, &frames, &flags, &pos, &ts);
 		if (FAILED(res)) {
@@ -1053,24 +1136,46 @@ bool WASAPISource::ProcessCaptureData()
 				     " failed: %lX",
 				     res);
 			}
-			return false;
+			capture_read_failures.fetch_add(1, std::memory_order_relaxed);
+			success = false;
+			break;
 		}
 
-		if (!sawBadTimestamp && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
-			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData]"
-					  " Timestamp error!");
-			sawBadTimestamp = true;
+		packets_this_callback++;
+		capture_packets.fetch_add(1, std::memory_order_relaxed);
+		capture_frames.fetch_add(frames, std::memory_order_relaxed);
+		if (flags & AUDCLNT_BUFFERFLAGS_SILENT)
+			capture_silent_packets.fetch_add(1, std::memory_order_relaxed);
+		if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+			capture_data_discontinuities.fetch_add(1, std::memory_order_relaxed);
+
+		if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
+			capture_timestamp_errors.fetch_add(1, std::memory_order_relaxed);
+			if (!sawBadTimestamp.exchange(true, std::memory_order_relaxed))
+				blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] Timestamp error!");
+		} else if (ts > 0 && ts <= std::numeric_limits<uint64_t>::max() / 100ULL) {
+			/* GetBuffer returns QPC position in 100-ns units; os_gettime_ns uses QPC too. */
+			const uint64_t packet_time_ns = ts * 100ULL;
+			const uint64_t packet_now_ns = os_gettime_ns();
+			if (packet_time_ns <= packet_now_ns) {
+				const uint64_t age_ns = packet_now_ns - packet_time_ns;
+				capture_qpc_age_samples.fetch_add(1, std::memory_order_relaxed);
+				capture_qpc_age_total_ns.fetch_add(age_ns, std::memory_order_relaxed);
+				capture_qpc_age_last_ns.store(age_ns, std::memory_order_relaxed);
+				uint64_t max_age_ns = capture_qpc_age_max_ns.load(std::memory_order_relaxed);
+				while (max_age_ns < age_ns &&
+				       !capture_qpc_age_max_ns.compare_exchange_weak(max_age_ns, age_ns,
+										 std::memory_order_relaxed)) {
+				}
+			}
 		}
 
 		if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-			/* buffer size = frame size * number of frames
-			 * frame size = channels * sample size
-			 * sample size = 4 bytes (always float per InitFormat) */
+			/* buffer size = frame size * number of audio frames
+			 * frame size = channels * sample size (4 bytes per channel) */
 			uint32_t requiredBufSize = get_audio_channels(speakers) * frames * 4;
-			if (silence.size() < requiredBufSize) {
+			if (silence.size() < requiredBufSize)
 				silence.resize(requiredBufSize);
-			}
-
 			buffer = silence.data();
 		}
 
@@ -1084,15 +1189,12 @@ bool WASAPISource::ProcessCaptureData()
 			data.timestamp = ts * 100;
 		} else {
 			data.timestamp = useDeviceTiming ? ts * 100 : os_gettime_ns();
-
-			if (!useDeviceTiming) {
+			if (!useDeviceTiming)
 				data.timestamp -= util_mul_div64(frames, UINT64_C(1000000000), sampleRate);
-			}
 		}
 
 		if (reroute_target) {
 			obs_source_t *target = obs_weak_source_get_source(reroute_target);
-
 			if (target) {
 				obs_source_output_audio(target, &data);
 				obs_source_release(target);
@@ -1104,7 +1206,53 @@ bool WASAPISource::ProcessCaptureData()
 		capture->ReleaseBuffer(frames);
 	}
 
-	return true;
+	const uint64_t callback_end_ns = os_gettime_ns();
+	const uint64_t callback_wall_ns =
+		callback_end_ns >= callback_start_ns ? callback_end_ns - callback_start_ns : 0;
+	capture_callbacks.fetch_add(1, std::memory_order_relaxed);
+	if (!packets_this_callback)
+		capture_empty_callbacks.fetch_add(1, std::memory_order_relaxed);
+	uint64_t max_packets = capture_packets_per_callback_max.load(std::memory_order_relaxed);
+	while (max_packets < packets_this_callback &&
+	       !capture_packets_per_callback_max.compare_exchange_weak(max_packets, packets_this_callback,
+									std::memory_order_relaxed)) {
+	}
+	capture_callback_wall_ns_total.fetch_add(callback_wall_ns, std::memory_order_relaxed);
+	uint64_t max_wall_ns = capture_callback_wall_ns_max.load(std::memory_order_relaxed);
+	while (max_wall_ns < callback_wall_ns &&
+	       !capture_callback_wall_ns_max.compare_exchange_weak(max_wall_ns, callback_wall_ns,
+								    std::memory_order_relaxed)) {
+	}
+
+	if (cpu_start_valid) {
+		FILETIME kernel_end_time{}, user_end_time{};
+		if (GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_end_time, &user_end_time)) {
+			ULARGE_INTEGER kernel_end{}, user_end{};
+			kernel_end.LowPart = kernel_end_time.dwLowDateTime;
+			kernel_end.HighPart = kernel_end_time.dwHighDateTime;
+			user_end.LowPart = user_end_time.dwLowDateTime;
+			user_end.HighPart = user_end_time.dwHighDateTime;
+			if (kernel_end.QuadPart >= kernel_start.QuadPart && user_end.QuadPart >= user_start.QuadPart) {
+				const uint64_t kernel_delta = kernel_end.QuadPart - kernel_start.QuadPart;
+				const uint64_t user_delta = user_end.QuadPart - user_start.QuadPart;
+				if (kernel_delta <= std::numeric_limits<uint64_t>::max() - user_delta) {
+					const uint64_t cpu_100ns = kernel_delta + user_delta;
+					if (cpu_100ns <= std::numeric_limits<uint64_t>::max() / 100ULL) {
+						const uint64_t cpu_ns = cpu_100ns * 100ULL;
+						capture_callback_cpu_ns_total.fetch_add(cpu_ns, std::memory_order_relaxed);
+						capture_callback_cpu_samples.fetch_add(1, std::memory_order_relaxed);
+						uint64_t max_cpu_ns = capture_callback_cpu_ns_max.load(std::memory_order_relaxed);
+						while (max_cpu_ns < cpu_ns &&
+						       !capture_callback_cpu_ns_max.compare_exchange_weak(max_cpu_ns, cpu_ns,
+												 std::memory_order_relaxed)) {
+						}
+					}
+				}
+			}
+		}
+	}
+	log_capture_stats_if_due();
+	return success;
 }
 
 #define RECONNECT_INTERVAL 3000
