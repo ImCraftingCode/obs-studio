@@ -2098,7 +2098,7 @@ void nvenc_record_latency_histogram(uint64_t *histogram, uint64_t elapsed_ns)
 	histogram[NVENC_LATENCY_HISTOGRAM_BUCKETS - 1]++;
 }
 
-/* Returns a bucket upper bound; the final bucket is an open-ended tail. */
+/* Returns a bucket threshold; 1,024,001 denotes the open-ended >1,024,000 us tail. */
 static uint64_t nvenc_latency_percentile_bucket_us(const uint64_t *histogram, uint64_t samples,
 						    uint64_t percentile_permille)
 {
@@ -2406,7 +2406,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)(stats.retention_wait_ns_max / 1000),
 	     (unsigned long long)stats.retention_wait_samples);
 
-	info("NVENC stage latency percentiles (bucket upper bounds, us; p50/p95/p99): "
+	info("NVENC stage latency percentiles (bucket us; p50/p95/p99; 1,024,001 means >1,024,000): "
 	     "worker=%llu/%llu/%llu pre_api=%llu/%llu/%llu nvenc_api=%llu/%llu/%llu "
 	     "external_map=%llu/%llu/%llu texture_lookup=%llu/%llu/%llu keyed_mutex=%llu/%llu/%llu "
 	     "registration=%llu/%llu/%llu submit_to_completion=%llu/%llu/%llu "
@@ -2458,8 +2458,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.encode_base_pre_api_cycles_samples,
 	     (unsigned long long)stats.encode_base_pre_api_cycles_at_max_wall);
 
-	info("NVENC slowest submission sample: pts=%lld output_slot=%zu external_texture=%zu "
+	info("NVENC slowest submission sample: count=%llu pts=%lld output_slot=%zu external_texture=%zu "
 	     "submit_queue_depth=%zu encoder_in_flight=%d worker_wall_max_us=%llu worker_cpu_cycles=%llu",
+	     (unsigned long long)stats.worker_to_submit_samples,
 	     (long long)stats.worker_to_submit_pts_at_max,
 	     stats.worker_to_submit_output_slot_at_max,
 	     stats.worker_to_submit_external_texture_at_max,
