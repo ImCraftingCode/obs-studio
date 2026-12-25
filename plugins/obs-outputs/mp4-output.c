@@ -43,6 +43,7 @@
 
 #define MP4_MAX_PENDING_CHAPTERS 1024
 #define MP4_MAX_CHAPTER_NAME_LENGTH 512
+#define MP4_RECORD_LATENCY_BUCKETS 15
 
 struct chapter {
 	uint64_t ts;
@@ -112,12 +113,15 @@ struct mp4_output {
 	uint64_t record_queue_wait_over_1ms;
 	uint64_t record_queue_wait_over_4ms;
 	uint64_t record_queue_wait_over_16ms;
+	uint64_t record_queue_wait_histogram[MP4_RECORD_LATENCY_BUCKETS];
 	uint64_t record_worker_process_ns_total;
 	uint64_t record_worker_process_ns_max;
 	uint64_t record_worker_process_samples;
+	uint64_t record_worker_process_histogram[MP4_RECORD_LATENCY_BUCKETS];
 	uint64_t mux_submit_ns_total;
 	uint64_t mux_submit_ns_max;
 	uint64_t mux_submit_samples;
+	uint64_t mux_submit_histogram[MP4_RECORD_LATENCY_BUCKETS];
 	uint64_t mux_submit_failures;
 	size_t audio_queue_packets, audio_queue_bytes;
 	size_t audio_in_flight_packets, audio_in_flight_bytes;
@@ -176,6 +180,41 @@ struct mp4_output {
 	/* Packets held across a file split are owned by the recording worker. */
 	DARRAY(struct mp4_record_item) split_buffer;
 };
+
+static const uint64_t mp4_record_latency_bucket_upper_us[MP4_RECORD_LATENCY_BUCKETS - 1] = {
+	100, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, 256000, 512000, 1024000,
+};
+
+static void mp4_record_latency_sample(uint64_t *histogram, uint64_t elapsed_ns)
+{
+	for (size_t i = 0; i < MP4_RECORD_LATENCY_BUCKETS - 1; i++) {
+		if (elapsed_ns <= mp4_record_latency_bucket_upper_us[i] * 1000) {
+			histogram[i]++;
+			return;
+		}
+	}
+	histogram[MP4_RECORD_LATENCY_BUCKETS - 1]++;
+}
+
+/* 1,024,001 denotes the open-ended >1,024,000 us tail bucket. */
+static uint64_t mp4_record_latency_percentile_us(const uint64_t *histogram, uint64_t samples,
+						  uint64_t percentile_permille)
+{
+	if (!samples)
+		return 0;
+
+	const uint64_t target = (samples * percentile_permille + 999) / 1000;
+	uint64_t cumulative = 0;
+	for (size_t i = 0; i < MP4_RECORD_LATENCY_BUCKETS; i++) {
+		cumulative += histogram[i];
+		if (cumulative >= target) {
+			if (i == MP4_RECORD_LATENCY_BUCKETS - 1)
+				return mp4_record_latency_bucket_upper_us[i - 1] + 1;
+			return mp4_record_latency_bucket_upper_us[i];
+		}
+	}
+	return mp4_record_latency_bucket_upper_us[MP4_RECORD_LATENCY_BUCKETS - 2] + 1;
+}
 
 static inline bool stopping(struct mp4_output *out)
 {
@@ -1097,12 +1136,15 @@ static bool mp4_output_start(void *data)
 	out->record_queue_wait_over_1ms = 0;
 	out->record_queue_wait_over_4ms = 0;
 	out->record_queue_wait_over_16ms = 0;
+	memset(out->record_queue_wait_histogram, 0, sizeof(out->record_queue_wait_histogram));
 	out->record_worker_process_ns_total = 0;
 	out->record_worker_process_ns_max = 0;
 	out->record_worker_process_samples = 0;
+	memset(out->record_worker_process_histogram, 0, sizeof(out->record_worker_process_histogram));
 	out->mux_submit_ns_total = 0;
 	out->mux_submit_ns_max = 0;
 	out->mux_submit_samples = 0;
+	memset(out->mux_submit_histogram, 0, sizeof(out->mux_submit_histogram));
 	out->mux_submit_failures = 0;
 	out->video_queue_packets = 0;
 	out->video_queue_bytes = 0;
@@ -1358,6 +1400,7 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 		if (mux_submit_ns > out->mux_submit_ns_max)
 			out->mux_submit_ns_max = mux_submit_ns;
 		out->mux_submit_samples++;
+		mp4_record_latency_sample(out->mux_submit_histogram, mux_submit_ns);
 		out->mux_submit_failures++;
 		pthread_mutex_unlock(&out->record_queue_mutex);
 		return false;
@@ -1373,6 +1416,7 @@ static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item 
 	if (mux_submit_ns > out->mux_submit_ns_max)
 		out->mux_submit_ns_max = mux_submit_ns;
 	out->mux_submit_samples++;
+	mp4_record_latency_sample(out->mux_submit_histogram, mux_submit_ns);
 	if (pkt->type == OBS_ENCODER_AUDIO) {
 		item->packet_muxed = true;
 		out->audio_packets_submitted_to_muxer++;
@@ -1577,6 +1621,9 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	uint64_t queue_wait_over_1ms, queue_wait_over_4ms, queue_wait_over_16ms;
 	uint64_t worker_process_ns_total, worker_process_ns_max, worker_process_samples;
 	uint64_t mux_submit_ns_total, mux_submit_ns_max, mux_submit_samples, mux_submit_failures;
+	uint64_t queue_wait_histogram[MP4_RECORD_LATENCY_BUCKETS];
+	uint64_t worker_process_histogram[MP4_RECORD_LATENCY_BUCKETS];
+	uint64_t mux_submit_histogram[MP4_RECORD_LATENCY_BUCKETS];
 	size_t record_queue_peak_packets, record_queue_peak_bytes, retained_peak_bytes;
 	pthread_mutex_lock(&out->record_queue_mutex);
 	audio_queued = out->audio_packets_queued;
@@ -1616,6 +1663,9 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	mux_submit_ns_max = out->mux_submit_ns_max;
 	mux_submit_samples = out->mux_submit_samples;
 	mux_submit_failures = out->mux_submit_failures;
+	memcpy(queue_wait_histogram, out->record_queue_wait_histogram, sizeof(queue_wait_histogram));
+	memcpy(worker_process_histogram, out->record_worker_process_histogram, sizeof(worker_process_histogram));
+	memcpy(mux_submit_histogram, out->mux_submit_histogram, sizeof(mux_submit_histogram));
 	record_queue_peak_packets = out->record_queue_peak_count;
 	record_queue_peak_bytes = out->record_queue_peak_bytes;
 	retained_peak_bytes = out->record_retained_peak_bytes;
@@ -1651,6 +1701,17 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	     (unsigned long long)(mux_submit_ns_max / 1000), (unsigned long long)mux_submit_samples,
 	     (unsigned long long)mux_submit_failures, record_queue_peak_packets, record_queue_peak_bytes,
 	     retained_peak_bytes);
+	info("Recording worker latency buckets_us(p50/p95/p99; 1,024,001 means >1,024,000): "
+	     "queue_wait=%llu/%llu/%llu packet_process=%llu/%llu/%llu mux_submit=%llu/%llu/%llu.",
+	     (unsigned long long)mp4_record_latency_percentile_us(queue_wait_histogram, queue_wait_samples, 500),
+	     (unsigned long long)mp4_record_latency_percentile_us(queue_wait_histogram, queue_wait_samples, 950),
+	     (unsigned long long)mp4_record_latency_percentile_us(queue_wait_histogram, queue_wait_samples, 990),
+	     (unsigned long long)mp4_record_latency_percentile_us(worker_process_histogram, worker_process_samples, 500),
+	     (unsigned long long)mp4_record_latency_percentile_us(worker_process_histogram, worker_process_samples, 950),
+	     (unsigned long long)mp4_record_latency_percentile_us(worker_process_histogram, worker_process_samples, 990),
+	     (unsigned long long)mp4_record_latency_percentile_us(mux_submit_histogram, mux_submit_samples, 500),
+	     (unsigned long long)mp4_record_latency_percentile_us(mux_submit_histogram, mux_submit_samples, 950),
+	     (unsigned long long)mp4_record_latency_percentile_us(mux_submit_histogram, mux_submit_samples, 990));
 
 	uint64_t mux_finalise_ns = 0;
 	if (out->muxer) {
@@ -1801,6 +1862,7 @@ static void *mp4_record_worker_thread(void *data)
 				if (queue_wait_ns > out->record_queue_wait_ns_max)
 					out->record_queue_wait_ns_max = queue_wait_ns;
 				out->record_queue_wait_samples++;
+				mp4_record_latency_sample(out->record_queue_wait_histogram, queue_wait_ns);
 				if (queue_wait_ns > 1000000ULL)
 					out->record_queue_wait_over_1ms++;
 				if (queue_wait_ns > 4000000ULL)
@@ -1856,6 +1918,7 @@ static void *mp4_record_worker_thread(void *data)
 				if (process_ns > out->record_worker_process_ns_max)
 					out->record_worker_process_ns_max = process_ns;
 				out->record_worker_process_samples++;
+				mp4_record_latency_sample(out->record_worker_process_histogram, process_ns);
 				if (!process_success) {
 					warn("The recording worker could not submit a packet to the MP4/MOV muxer.");
 					mp4_record_request_failure(out, OBS_OUTPUT_ERROR);
