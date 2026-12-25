@@ -3796,6 +3796,7 @@ static void *nvenc_submission_thread(void *data)
 
 		uint64_t submission_worker_cycles_start = 0;
 		bool submission_worker_cycles_valid = false;
+		bool success = true;
 #ifdef _WIN32
 		ULONG64 worker_cycles = 0;
 		if (QueryThreadCycleTime(GetCurrentThread(), &worker_cycles)) {
@@ -3984,9 +3985,14 @@ static void *nvenc_submission_thread(void *data)
 		const uint64_t worker_submit_complete_ns = os_gettime_ns();
 		uint64_t submission_worker_cycles = 0;
 #ifdef _WIN32
-		if (submission_worker_cycles_valid && QueryThreadCycleTime(GetCurrentThread(), &worker_cycles) &&
-		    (uint64_t)worker_cycles >= submission_worker_cycles_start)
-			submission_worker_cycles = (uint64_t)worker_cycles - submission_worker_cycles_start;
+		if (submission_worker_cycles_valid) {
+			if (QueryThreadCycleTime(GetCurrentThread(), &worker_cycles) &&
+			    (uint64_t)worker_cycles >= submission_worker_cycles_start) {
+				submission_worker_cycles = (uint64_t)worker_cycles - submission_worker_cycles_start;
+			} else {
+				submission_worker_cycles_valid = false;
+			}
+		}
 #endif
 		pthread_mutex_lock(&enc->output_mutex);
 		if (submitted || enc->iterative_enabled) {
