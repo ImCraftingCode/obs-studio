@@ -1008,12 +1008,10 @@ static bool gpu_encoder_refresh_memory_budget(struct obs_core_video_mix *video)
 	uint64_t usage_bytes = 0;
 	if (!gpu_dispatch_query_memory_budget(video, &budget_bytes, &usage_bytes)) {
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		/* Preserve the last known pool allowance; stale budget data is flagged
+		 * invalid, but the UI can still show actual allocation against the last
+		 * valid limit and recording does not spuriously collapse its own budget. */
 		video->gpu_encoder_memory_budget_valid = false;
-		video->gpu_encoder_pool_budget_bytes = video->gpu_encoder_pool_allocated_bytes;
-		video->gpu_encoder_surface_budget = video->gpu_encoder_frame_bytes
-							    ? (size_t)(video->gpu_encoder_pool_budget_bytes /
-								       video->gpu_encoder_frame_bytes)
-							    : 0;
 		pthread_mutex_unlock(&video->gpu_encoder_mutex);
 		return false;
 	}
@@ -1069,6 +1067,22 @@ static void gpu_encoder_trim_lane_reserve(struct obs_core_video_mix *video, size
 		deque_pop_front(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
 		released[released_count++] = frame;
 		available--;
+		if (video->gpu_encoder_surface_count)
+			video->gpu_encoder_surface_count--;
+		if (video->gpu_encoder_pool_allocated_bytes >= video->gpu_encoder_frame_bytes)
+			video->gpu_encoder_pool_allocated_bytes -= video->gpu_encoder_frame_bytes;
+		else
+			video->gpu_encoder_pool_allocated_bytes = 0;
+		video->gpu_encoder_pool_release_count++;
+	}
+	/* Surfaces retired during a failed/aborted lane remain isolated from reuse.
+	 * At the final-lane boundary all NVENC registrations have been removed, so
+	 * these can now be physically released as well. */
+	while (video->gpu_encoder_lane_retired_queue.size >= sizeof(struct obs_tex_frame) &&
+	       released_count < MAX_ENCODE_TEXTURES) {
+		struct obs_tex_frame frame = {0};
+		deque_pop_front(&video->gpu_encoder_lane_retired_queue, &frame, sizeof(frame));
+		released[released_count++] = frame;
 		if (video->gpu_encoder_surface_count)
 			video->gpu_encoder_surface_count--;
 		if (video->gpu_encoder_pool_allocated_bytes >= video->gpu_encoder_frame_bytes)
@@ -2391,6 +2405,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encoder_pool_allocated_bytes += frame_bytes;
 		video->gpu_encoder_pool_allocation_count++;
 	}
+	video->gpu_encoder_pool_peak_allocated_bytes = video->gpu_encoder_pool_allocated_bytes;
 
 size_t lane_surfaces_created = 0;
 #ifdef _WIN32
@@ -2501,6 +2516,16 @@ fail:
 	video->gpu_encoder_surface_budget = 0;
 	video->gpu_encoder_source_capacity = 0;
 	video->gpu_encoder_pool_budget_bytes = 0;
+	video->gpu_encoder_frame_bytes = 0;
+	video->gpu_encoder_pool_allocated_bytes = 0;
+	video->gpu_encoder_pool_peak_allocated_bytes = 0;
+	video->gpu_encoder_pool_allocation_count = 0;
+	video->gpu_encoder_pool_release_count = 0;
+	video->gpu_encoder_pool_growth_requests = 0;
+	video->gpu_encoder_pool_growth_successes = 0;
+	video->gpu_encoder_pool_growth_failures = 0;
+	video->gpu_encoder_pool_growth_budget_denials = 0;
+	video->gpu_encoder_pool_trim_requested = false;
 	return false;
 }
 

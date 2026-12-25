@@ -1124,6 +1124,15 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 			? QTStr("Basic.Stats.NVENC.SharedGPUMemoryDeferred")
 			: (!stats.shared_gpu_memory_budget_valid
 				   ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryUnknown")
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_allocated_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_budget_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_pool_peak_allocated_bytes))
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_successes)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_requests)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_failures)
+					     .arg((qulonglong)stats.shared_gpu_pool_allocation_count)
+					     .arg((qulonglong)stats.shared_gpu_pool_release_count)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_budget_denials)
 				   : QTStr("Basic.Stats.NVENC.SharedGPUMemory")
 					     .arg(FormatStorageBytes(stats.shared_gpu_pool_allocated_bytes))
 					     .arg(FormatStorageBytes(stats.shared_gpu_pool_budget_bytes))
@@ -1244,9 +1253,7 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 				: 0);
 		row.sharedGpuMemoryProgress->setFormat(!stats.shared_gpu_snapshot_valid
 							 ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryDeferred")
-							 : (!stats.shared_gpu_memory_budget_valid
-								    ? QTStr("Basic.Stats.NVENC.SharedGPUMemoryUnknown")
-								    : QTStr("Basic.Stats.NVENC.SharedGPUMemoryProgress")));
+							 : QTStr("Basic.Stats.NVENC.SharedGPUMemoryProgress"));
 		row.laneProgress->setValue(stats.lane_snapshot_valid && stats.lane_present
 						    ? StorageUsagePercent(stats.lane_surfaces_in_use,
 									   stats.lane_surface_capacity)
