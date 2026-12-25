@@ -2221,7 +2221,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 
 	info("NVENC pipeline summary: async=%s input_callbacks=%llu callback_failures=%llu retention_waits=%llu "
 	     "retention_wait_timeouts=%llu retention_drain_timeouts=%llu "
-	     "input_slots_unavailable=%llu deferred_frames_queued=%llu deferred_frames_promoted=%llu deferred_pool_exhausted=%llu "
+	     "input_slots_unavailable=%llu deferred_frames_queued=%llu "
+	     "deferred_frames_promoted=%llu deferred_pool_exhausted=%llu "
 	     "keyed_mutex_timeouts=%llu keyed_mutex_failures=%llu "
 	     "requests_queued=%llu submission_requests_started=%llu unsubmitted_requests_abandoned=%llu "
 	     "encode_picture_attempts=%llu submissions_accepted=%llu need_more_input=%llu submission_busy=%llu "
