@@ -2109,21 +2109,23 @@ bool stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 	return true;
 }
 
-void free_gpu_encoding(struct obs_core_video_mix *video)
+/* Caller holds gpu_encoder_mutex so the pool counters form one snapshot. */
+void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, const char *reason)
 {
-	if (video->gpu_encode_thread_initialized) {
-		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher is still running.");
+	if (!video)
 		return;
-	}
+
 	const uint64_t fanout_average_us = video->gpu_encoder_fanout_samples
 					 ? video->gpu_encoder_fanout_time_ns_total /
 						   video->gpu_encoder_fanout_samples / 1000
 					 : 0;
 	blog(LOG_INFO,
-	     "GPU encoder source-pool summary: capacity=%zu available=%zu queued=%zu retired=%zu "
-	     "lane_reserve_available=%zu reserve_loans=%llu preacceptance_drops=%llu "
-	     "coalesced_intervals=%llu accepted_abandoned=%llu fanout_failures=%llu "
-	     "sequence=%llu/%llu fanout_us(avg/max)=%llu/%llu.",
+	     "GPU encoder source-pool summary (%s): total=%zu source_capacity=%zu source_available=%zu "
+	     "source_queued=%zu source_retired=%zu lane_reserve_available=%zu loans=%llu "
+	     "preacceptance_drops=%llu coalesced_intervals=%llu accepted_abandoned=%llu "
+	     "fanout_failures=%llu sequence=%llu/%llu dispatching=%zu producers=%zu "
+	     "fanout_us(avg/max)=%llu/%llu.",
+	     reason ? reason : "snapshot", video->gpu_encoder_surface_budget,
 	     video->gpu_encoder_source_capacity,
 	     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
 	     video->gpu_encoder_queue.size / sizeof(struct obs_tex_frame),
@@ -2136,8 +2138,18 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	     (unsigned long long)video->gpu_encoder_source_fanout_failures,
 	     (unsigned long long)video->gpu_encoder_completed_sequence,
 	     (unsigned long long)video->gpu_encoder_next_sequence,
+	     video->gpu_encoder_dispatching, video->gpu_encoder_producers,
 	     (unsigned long long)fanout_average_us,
 	     (unsigned long long)(video->gpu_encoder_fanout_time_ns_max / 1000));
+}
+
+void free_gpu_encoding(struct obs_core_video_mix *video)
+{
+	if (video->gpu_encode_thread_initialized) {
+		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher is still running.");
+		return;
+	}
+	log_gpu_encoder_source_pool_stats_locked(video, "mix_teardown");
 
 	if (video->gpu_encode_semaphore) {
 		os_sem_destroy(video->gpu_encode_semaphore);
