@@ -1325,9 +1325,11 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 			    (surface.dispatch_mutex_timeout_count % 60) == 0) {
 				blog(LOG_WARNING,
 				     "GPU encoder lane '%s' is retrying isolated input texture key %llu after WAIT_TIMEOUT "
-				     "(source_sequence=%llu retries=%u unavailable_ms=%llu).",
+				     "(source_sequence=%llu handle=0x%08lX texture=%p keyed_mutex=%p retries=%u "
+				     "unavailable_ms=%llu).",
 				     lane->encoder->context.name, (unsigned long long)surface.lock_key,
-				     (unsigned long long)source->sequence, surface.dispatch_mutex_timeout_count,
+				     (unsigned long long)source->sequence, (unsigned long)surface.handle,
+				     surface.dispatch_texture, surface.dispatch_mutex, surface.dispatch_mutex_timeout_count,
 				     (unsigned long long)(elapsed_ns / 1000000ULL));
 			}
 			return true;
@@ -1344,9 +1346,11 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 	if (acquire_hr != S_OK) {
 		if (acquire_hr != WAIT_TIMEOUT) {
 			blog(LOG_ERROR,
-			     "GPU encoder lane '%s' could not acquire input texture key %llu for sequence %llu (HRESULT 0x%08lX).",
+			     "GPU encoder lane '%s' could not acquire input texture key %llu for sequence %llu "
+			     "(handle=0x%08lX texture=%p keyed_mutex=%p HRESULT 0x%08lX).",
 			     lane->encoder->context.name, (unsigned long long)surface.lock_key,
-			     (unsigned long long)source->sequence, (unsigned long)acquire_hr);
+			     (unsigned long long)source->sequence, (unsigned long)surface.handle,
+			     surface.dispatch_texture, surface.dispatch_mutex, (unsigned long)acquire_hr);
 		}
 		pthread_mutex_lock(&lane->mutex);
 		if (lane->surface_dispatching)
@@ -1371,6 +1375,14 @@ static bool dispatch_source_to_lane(struct obs_core_video_mix *video, struct obs
 
 	const uint64_t next_key = surface.lock_key + 1;
 	const HRESULT release_hr = keyed_mutex->lpVtbl->ReleaseSync(keyed_mutex, next_key);
+	if (source->sequence < 8) {
+		blog(release_hr == S_OK ? LOG_INFO : LOG_ERROR,
+		     "GPU encoder lane '%s' dispatcher handoff: sequence=%llu handle=0x%08lX "
+		     "texture=%p keyed_mutex=%p acquired_key=%llu released_key=%llu result=0x%08lX.",
+		     lane->encoder->context.name, (unsigned long long)source->sequence,
+		     (unsigned long)surface.handle, surface.dispatch_texture, surface.dispatch_mutex,
+		     (unsigned long long)surface.lock_key, (unsigned long long)next_key, (unsigned long)release_hr);
+	}
 	if (release_hr != S_OK) {
 		pthread_mutex_lock(&lane->mutex);
 		if (lane->surface_dispatching)
