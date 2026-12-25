@@ -131,6 +131,25 @@ struct nvenc_external_lease {
 	bool copy_path;
 };
 
+/* Bounded per-frame telemetry. Wall times are ns; cycle counts are CPU cycles. */
+#define NVENC_SLOW_FRAME_SAMPLE_COUNT 8
+struct nvenc_frame_telemetry {
+	bool valid;
+	int64_t pts, output_pts;
+	size_t output_slot, input_surface_index, external_texture_index, submit_queue_depth;
+	int32_t encoder_in_flight, nvenc_status;
+	uint32_t input_route, picture_type;
+	uint64_t callback_start_ns, queued_ns, callback_to_queue_ns, texture_slot_wait_ns;
+	uint64_t queue_wait_ns, worker_wall_ns, worker_cpu_cycles, input_slot_wait_ns;
+	uint64_t staging_copy_ns, staging_sync_ns, d3d11_copy_ns, surface_wait_ns, input_map_ns;
+	uint64_t external_input_map_ns, texture_lookup_ns, keyed_mutex_wait_ns, external_registration_ns;
+	uint64_t encode_pre_api_ns, encode_pre_api_cycles, encode_api_ns, encode_api_cycles;
+	uint64_t encode_post_api_ns, output_mutex_wait_ns, submitted_ns;
+	uint64_t completion_worker_delay_ns, completion_event_wait_ns, submit_to_completion_ns;
+	uint64_t bitstream_lock_ns, bitstream_copy_ns, bitstream_unlock_ns, input_release_ns;
+	uint64_t output_processing_ns, completed_ns, end_to_end_ns, bytes;
+};
+
 struct nvenc_input_request {
 	size_t input_surface_index; /* SIZE_MAX while a deferred D3D11 frame awaits a registered surface. */
 	size_t staging_surface_index; /* SIZE_MAX when input comes from a shared texture. */
@@ -142,6 +161,7 @@ struct nvenc_input_request {
 	uint64_t queued_ns;
 	uint64_t worker_start_ns;
 	bool queue_idle_when_enqueued;
+	struct nvenc_frame_telemetry telemetry;
 };
 
 struct nvenc_staging_surface {
@@ -161,6 +181,11 @@ struct nvenc_staging_surface {
 #define NVENC_LATENCY_HISTOGRAM_BUCKETS 15
 
 struct nvenc_pipeline_stats {
+	struct nvenc_frame_telemetry slow_frames[NVENC_SLOW_FRAME_SAMPLE_COUNT];
+	uint32_t slow_frame_count;
+	uint64_t direct_input_requests, copy_fallback_requests, direct_registration_fallbacks;
+	uint64_t external_input_map_failures, input_release_failures;
+	uint64_t bitstream_lock_failures, bitstream_unlock_failures;
 	uint64_t submit_queue_depth_peak;
 	uint64_t buffers_queued_peak;
 	uint64_t queue_dispatch_ns_total;
@@ -471,6 +496,7 @@ struct nv_bitstream {
 	size_t input_surface_index;
 	size_t external_texture_index; /* SIZE_MAX unless an OBS shared D3D11 texture is retained. */
 	uint64_t submitted_ns;
+	struct nvenc_frame_telemetry telemetry;
 #ifdef _WIN32
 	HANDLE completion_event;
 	bool event_registered;
@@ -520,7 +546,8 @@ void nvenc_record_latency_histogram(uint64_t *histogram, uint64_t elapsed_ns);
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
-		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet);
+		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet,
+		       struct nvenc_frame_telemetry *telemetry);
 bool nvenc_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
 bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface_index);
 void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index);
@@ -530,9 +557,11 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
 bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surface_index,
 				     size_t *pending_texture_index, bool *retention_failed);
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
-				struct encoder_packet *packet, bool *received_packet);
+				const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				bool *received_packet);
 bool nvenc_queue_input_external(struct nvenc_data *enc, size_t external_texture_index, int64_t pts,
-				struct encoder_packet *packet, bool *received_packet);
+				const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				bool *received_packet);
 bool d3d11_register_external_input(struct nvenc_data *enc, size_t external_texture_index);
 bool d3d11_map_external_input(struct nvenc_data *enc, size_t external_texture_index);
 bool d3d11_complete_external_input(struct nvenc_data *enc, size_t external_texture_index);
@@ -542,7 +571,8 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 bool nvenc_acquire_staging_slot(struct nvenc_data *enc, size_t *staging_surface_index);
 void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_index);
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
-		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet);
+		       uint64_t d3d11_copy_call_ns, const struct nvenc_frame_telemetry *telemetry,
+		       struct encoder_packet *packet, bool *received_packet);
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet);
 bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,

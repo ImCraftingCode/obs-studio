@@ -878,6 +878,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	size_t input_surface_index = SIZE_MAX;
 	size_t pending_texture_index = SIZE_MAX;
 	bool deferred = false;
+	struct nvenc_frame_telemetry frame_telemetry = {0};
+	frame_telemetry.pts = pts;
+	frame_telemetry.callback_start_ns = os_gettime_ns();
 
 	*texture_returned = false;
 	*frame_submitted = false;
@@ -895,6 +898,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 			    &enc->pipeline_stats.external_texture_lookup_ns_max,
 			    &enc->pipeline_stats.external_texture_lookup_ns_samples,
 			    enc->pipeline_stats.external_texture_lookup_histogram, texture_lookup_ns, 0);
+	frame_telemetry.texture_lookup_ns = texture_lookup_ns;
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		*next_key = lock_key;
@@ -915,6 +919,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 			    &enc->pipeline_stats.keyed_mutex_wait_ns_samples,
 			    enc->pipeline_stats.keyed_mutex_wait_histogram, keyed_mutex_wait_ns,
 			    keyed_mutex_timeouts);
+	frame_telemetry.keyed_mutex_wait_ns = keyed_mutex_wait_ns;
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
@@ -988,6 +993,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 				    &enc->pipeline_stats.external_registration_ns_max,
 				    &enc->pipeline_stats.external_registration_ns_samples,
 				    enc->pipeline_stats.external_registration_histogram, registration_ns, 0);
+		frame_telemetry.external_registration_ns = registration_ns;
 	}
 	if (direct_input_registered) {
 		pthread_mutex_lock(&enc->output_mutex);
@@ -1007,8 +1013,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 			return false;
 		}
 
-		*frame_submitted = nvenc_queue_input_external(enc, external_texture_index, pts, packet,
-							       received_packet);
+		frame_telemetry.input_route = 1;
+		*frame_submitted = nvenc_queue_input_external(enc, external_texture_index, pts, &frame_telemetry,
+							       packet, received_packet);
 		if (trace) {
 			blog(*frame_submitted ? LOG_INFO : LOG_WARNING,
 			     "NVENC D3D11 direct-input route: texture=%zu lease=%llu pts=%lld queued=%s.",
@@ -1026,6 +1033,10 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		}
 		return false;
 	}
+
+	if (!enc->iterative_enabled && !enc->force_copy_shared_input)
+		nvenc_stat_increment(enc, &enc->pipeline_stats.direct_registration_fallbacks);
+	frame_telemetry.input_route = 2;
 
 	/*
 	 * The direct-input path above retains its lease in lease_id. The copy path
@@ -1049,7 +1060,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * backpressure while NVENC returns an input or deferred slot.
 	 */
 	bool retention_failed = false;
+	const uint64_t texture_slot_wait_start_ns = os_gettime_ns();
 	if (!nvenc_wait_acquire_texture_slot(enc, &input_surface_index, &pending_texture_index, &retention_failed)) {
+		frame_telemetry.texture_slot_wait_ns = os_gettime_ns() - texture_slot_wait_start_ns;
 		if (d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key,
 					     "ReleaseSync after NVENC retention wait")) {
 			*texture_returned = true;
@@ -1069,6 +1082,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
+	frame_telemetry.texture_slot_wait_ns = os_gettime_ns() - texture_slot_wait_start_ns;
 	deferred = pending_texture_index != SIZE_MAX;
 	output_tex = deferred ? enc->pending_textures.array[pending_texture_index].tex
 			      : enc->textures.array[input_surface_index].tex;
@@ -1076,6 +1090,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	const uint64_t copy_call_start_ns = os_gettime_ns();
 	context->lpVtbl->CopyResource(context, (ID3D11Resource *)output_tex, (ID3D11Resource *)input_tex);
 	const uint64_t copy_call_ns = os_gettime_ns() - copy_call_start_ns;
+	frame_telemetry.d3d11_copy_ns = copy_call_ns;
 
 	if (!d3d11_return_keyed_mutex(enc, external_texture_index, km, *next_key, "ReleaseSync")) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
@@ -1096,9 +1111,9 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	pthread_mutex_unlock(&enc->output_mutex);
 	*texture_returned = true;
 	const bool queued = deferred
-				    ? nvenc_queue_input_deferred(enc, pending_texture_index, pts, packet,
+				    ? nvenc_queue_input_deferred(enc, pending_texture_index, pts, &frame_telemetry, packet,
 							 received_packet)
-				    : nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, packet,
+				    : nvenc_queue_input(enc, input_surface_index, pts, copy_call_ns, &frame_telemetry, packet,
 							received_packet);
 	*frame_submitted = queued;
 	if (trace) {

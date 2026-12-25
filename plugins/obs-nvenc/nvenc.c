@@ -38,12 +38,32 @@ void nvenc_stat_increment(struct nvenc_data *enc, uint64_t *counter)
 	pthread_mutex_unlock(&enc->output_mutex);
 }
 
+/* Called with output_mutex held. Retain the eight slowest completed frames. */
+static void nvenc_record_slow_frame_locked(struct nvenc_pipeline_stats *stats,
+					   const struct nvenc_frame_telemetry *frame)
+{
+	if (!stats || !frame || !frame->valid || !frame->end_to_end_ns)
+		return;
+	size_t at = 0;
+	while (at < stats->slow_frame_count &&
+	       stats->slow_frames[at].end_to_end_ns >= frame->end_to_end_ns)
+		at++;
+	if (at >= NVENC_SLOW_FRAME_SAMPLE_COUNT && stats->slow_frame_count >= NVENC_SLOW_FRAME_SAMPLE_COUNT)
+		return;
+	if (stats->slow_frame_count < NVENC_SLOW_FRAME_SAMPLE_COUNT)
+		stats->slow_frame_count++;
+	for (size_t i = stats->slow_frame_count - 1; i > at; i--)
+		stats->slow_frames[i] = stats->slow_frames[i - 1];
+	stats->slow_frames[at] = *frame;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Bitstream Buffer                                                          */
 
 static bool nv_bitstream_init(struct nvenc_data *enc, struct nv_bitstream *bs)
 {
 	NV_ENC_CREATE_BITSTREAM_BUFFER buf = {NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
+	memset(&bs->telemetry, 0, sizeof(bs->telemetry));
 
 	if (NV_FAILED(nv.nvEncCreateBitstreamBuffer(enc->session, &buf))) {
 		return false;
@@ -2468,6 +2488,46 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     stats.worker_to_submit_buffers_queued_at_max,
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
 	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall);
+
+	info("NVENC route/failure accounting: direct=%llu copy_fallback=%llu registration_fallback=%llu "
+	     "external_map_failures=%llu input_release_failures=%llu bitstream_lock_failures=%llu "
+	     "bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
+	     (unsigned long long)stats.direct_input_requests, (unsigned long long)stats.copy_fallback_requests,
+	     (unsigned long long)stats.direct_registration_fallbacks,
+	     (unsigned long long)stats.external_input_map_failures, (unsigned long long)stats.input_release_failures,
+	     (unsigned long long)stats.bitstream_lock_failures, (unsigned long long)stats.bitstream_unlock_failures,
+	     stats.slow_frame_count);
+	for (uint32_t i = 0; i < stats.slow_frame_count; i++) {
+		const struct nvenc_frame_telemetry *x = &stats.slow_frames[i];
+		info("NVENC slow frame[%u]: pts=%lld output_pts=%lld slot=%zu route=%u queue=%zu in_flight=%d "
+		     "cb_queue_us=%llu texture_wait_us=%llu lookup_us=%llu keyed_us=%llu register_us=%llu "
+		     "queue_us=%llu worker_us=%llu worker_cycles=%llu input_wait_us=%llu d3d_copy_us=%llu "
+		     "stage_copy_us=%llu stage_sync_us=%llu surface_wait_us=%llu input_map_us=%llu ext_map_us=%llu "
+		     "pre_api_us=%llu pre_api_cycles=%llu api_us=%llu api_cycles=%llu post_api_us=%llu mutex_us=%llu "
+		     "completion_dispatch_us=%llu completion_wait_us=%llu submit_completion_us=%llu "
+		     "bitstream_lock_us=%llu bitstream_copy_us=%llu bitstream_unlock_us=%llu input_release_us=%llu "
+		     "output_us=%llu end_to_end_us=%llu bytes=%llu picture_type=%u status=%d.",
+		     i, (long long)x->pts, (long long)x->output_pts, x->output_slot, x->input_route,
+		     x->submit_queue_depth, x->encoder_in_flight,
+		     (unsigned long long)(x->callback_to_queue_ns/1000), (unsigned long long)(x->texture_slot_wait_ns/1000),
+		     (unsigned long long)(x->texture_lookup_ns/1000), (unsigned long long)(x->keyed_mutex_wait_ns/1000),
+		     (unsigned long long)(x->external_registration_ns/1000), (unsigned long long)(x->queue_wait_ns/1000),
+		     (unsigned long long)(x->worker_wall_ns/1000), (unsigned long long)x->worker_cpu_cycles,
+		     (unsigned long long)(x->input_slot_wait_ns/1000), (unsigned long long)(x->d3d11_copy_ns/1000),
+		     (unsigned long long)(x->staging_copy_ns/1000), (unsigned long long)(x->staging_sync_ns/1000),
+		     (unsigned long long)(x->surface_wait_ns/1000), (unsigned long long)(x->input_map_ns/1000),
+		     (unsigned long long)(x->external_input_map_ns/1000), (unsigned long long)(x->encode_pre_api_ns/1000),
+		     (unsigned long long)x->encode_pre_api_cycles, (unsigned long long)(x->encode_api_ns/1000),
+		     (unsigned long long)x->encode_api_cycles, (unsigned long long)(x->encode_post_api_ns/1000),
+		     (unsigned long long)(x->output_mutex_wait_ns/1000),
+		     (unsigned long long)(x->completion_worker_delay_ns/1000),
+		     (unsigned long long)(x->completion_event_wait_ns/1000),
+		     (unsigned long long)(x->submit_to_completion_ns/1000),
+		     (unsigned long long)(x->bitstream_lock_ns/1000), (unsigned long long)(x->bitstream_copy_ns/1000),
+		     (unsigned long long)(x->bitstream_unlock_ns/1000), (unsigned long long)(x->input_release_ns/1000),
+		     (unsigned long long)(x->output_processing_ns/1000), (unsigned long long)(x->end_to_end_ns/1000),
+		     (unsigned long long)x->bytes, x->picture_type, x->nvenc_status);
+	}
 }
 
 static void nvenc_destroy(void *data)
@@ -2847,6 +2907,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 {
 	const uint64_t output_processing_start_ns = os_gettime_ns();
 	uint64_t bitstream_lock_call_ns = 0;
+	uint64_t bitstream_copy_ns = 0, bitstream_unlock_ns = 0, input_release_ns = 0;
 	void *s = enc->session;
 
 	size_t cur_bs_idx = enc->cur_bitstream;
@@ -2880,12 +2941,15 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		NVENCSTATUS lock_status = nv.nvEncLockBitstream(s, &lock);
 		bitstream_lock_call_ns = os_gettime_ns() - bitstream_lock_start_ns;
 		if (NV_FAILED(lock_status)) {
+			nvenc_stat_increment(enc, &enc->pipeline_stats.bitstream_lock_failures);
 			nv_failed(enc->encoder, lock_status, __FUNCTION__, "nvEncLockBitstream");
 			return false;
 		}
 		struct nvenc_packet output = {0};
 		if (lock.bitstreamSizeInBytes) {
+			const uint64_t bitstream_copy_start_ns = os_gettime_ns();
 			output.data = bmemdup(lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
+			bitstream_copy_ns = os_gettime_ns() - bitstream_copy_start_ns;
 			if (!output.data) {
 				nv.nvEncUnlockBitstream(s, bs->ptr);
 				return false;
@@ -2915,8 +2979,11 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			output.priority = OBS_NAL_PRIORITY_DISPOSABLE;
 		}
 
+		const uint64_t bitstream_unlock_start_ns = os_gettime_ns();
 		NVENCSTATUS unlock_status = nv.nvEncUnlockBitstream(s, bs->ptr);
+		bitstream_unlock_ns = os_gettime_ns() - bitstream_unlock_start_ns;
 		if (NV_FAILED(unlock_status)) {
+			nvenc_stat_increment(enc, &enc->pipeline_stats.bitstream_unlock_failures);
 			nv_failed(enc->encoder, unlock_status, __FUNCTION__, "nvEncUnlockBitstream");
 			bfree(output.data);
 			return false;
@@ -2928,6 +2995,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		 * would allow OBS to consume output from an encoder whose resource
 		 * ownership has not been returned successfully.
 		 */
+		const uint64_t input_release_start_ns = os_gettime_ns();
 #ifdef _WIN32
 		if (external_texture_index != SIZE_MAX) {
 			if (enc->pipeline_stats.bitstream_locks < 4) {
@@ -2936,6 +3004,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 				     cur_bs_idx, external_texture_index, (long long)output.pts, lock.bitstreamSizeInBytes);
 			}
 			if (!d3d11_complete_external_input(enc, external_texture_index)) {
+				nvenc_stat_increment(enc, &enc->pipeline_stats.input_release_failures);
 				bfree(output.data);
 				return false;
 			}
@@ -2943,6 +3012,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		} else if (nvtex && nvtex->mapped_res) {
 			NVENCSTATUS err = nv.nvEncUnmapInputResource(s, nvtex->mapped_res);
 			if (nv_failed(enc->encoder, err, __FUNCTION__, "unmap")) {
+				nvenc_stat_increment(enc, &enc->pipeline_stats.input_release_failures);
 				bfree(output.data);
 				return false;
 			}
@@ -2954,16 +3024,19 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		if (surf && surf->mapped_res) {
 			NVENCSTATUS err = nv.nvEncUnmapInputResource(s, surf->mapped_res);
 			if (nv_failed(enc->encoder, err, __FUNCTION__, "unmap")) {
+				nvenc_stat_increment(enc, &enc->pipeline_stats.input_release_failures);
 				bfree(output.data);
 				return false;
 			}
 			surf->mapped_res = NULL;
 		}
+		input_release_ns = os_gettime_ns() - input_release_start_ns;
 
 		/* ---------------- */
 
 		int64_t dts = 0;
-		const uint64_t output_processing_ns = os_gettime_ns() - output_processing_start_ns;
+		const uint64_t completed_ns = os_gettime_ns();
+		const uint64_t output_processing_ns = completed_ns - output_processing_start_ns;
 		pthread_mutex_lock(&enc->output_mutex);
 		enc->pipeline_stats.bitstream_locks++;
 		enc->pipeline_stats.bitstream_lock_call_ns_total += bitstream_lock_call_ns;
@@ -2976,6 +3049,20 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		enc->pipeline_stats.output_processing_samples++;
 		nvenc_record_latency_histogram(enc->pipeline_stats.output_processing_histogram,
 					       output_processing_ns);
+		if (bs->telemetry.valid) {
+			bs->telemetry.output_pts = output.pts;
+			bs->telemetry.picture_type = (uint32_t)lock.pictureType;
+			bs->telemetry.bytes = lock.bitstreamSizeInBytes;
+			bs->telemetry.bitstream_lock_ns = bitstream_lock_call_ns;
+			bs->telemetry.bitstream_copy_ns = bitstream_copy_ns;
+			bs->telemetry.bitstream_unlock_ns = bitstream_unlock_ns;
+			bs->telemetry.input_release_ns = input_release_ns;
+			bs->telemetry.output_processing_ns = output_processing_ns;
+			bs->telemetry.completed_ns = completed_ns;
+			const uint64_t start_ns = bs->telemetry.callback_start_ns ? bs->telemetry.callback_start_ns : bs->telemetry.queued_ns;
+			bs->telemetry.end_to_end_ns = start_ns && completed_ns >= start_ns ? completed_ns - start_ns : 0;
+			nvenc_record_slow_frame_locked(&enc->pipeline_stats, &bs->telemetry);
+		}
 		if (enc->buffers_queued <= 0 || enc->dts_list.size < sizeof(dts)) {
 			pthread_mutex_unlock(&enc->output_mutex);
 			bfree(output.data);
@@ -3419,7 +3506,8 @@ void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_i
 static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surface_index,
 				       size_t staging_surface_index, size_t pending_texture_index,
 				       size_t external_texture_index, int64_t pts, uint64_t d3d11_copy_call_ns,
-				       struct encoder_packet *packet, bool *received_packet)
+				       const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				       bool *received_packet)
 {
 	const bool has_input_surface = input_surface_index != SIZE_MAX;
 	const bool has_pending_texture = pending_texture_index != SIZE_MAX;
@@ -3447,7 +3535,14 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		.pts = pts,
 		.timebase_num = packet->timebase_num,
 		.timebase_den = packet->timebase_den,
-	};
+};
+	if (telemetry)
+		request.telemetry = *telemetry;
+	request.telemetry.valid = true;
+	request.telemetry.pts = pts;
+	request.telemetry.input_surface_index = input_surface_index;
+	request.telemetry.external_texture_index = external_texture_index;
+	request.telemetry.d3d11_copy_ns = d3d11_copy_call_ns;
 
 	pthread_mutex_lock(&enc->output_mutex);
 	if (enc->submit_stop || enc->output_stop || enc->output_failed || enc->iterative_flushing) {
@@ -3463,12 +3558,19 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		return false;
 	}
 	request.queued_ns = os_gettime_ns();
+	request.telemetry.queued_ns = request.queued_ns;
+	if (request.telemetry.callback_start_ns && request.queued_ns >= request.telemetry.callback_start_ns)
+		request.telemetry.callback_to_queue_ns = request.queued_ns - request.telemetry.callback_start_ns;
 	request.queue_idle_when_enqueued = !enc->submit_processing && !enc->submit_queue.num &&
 					   enc->buffers_queued < (int)enc->buf_count &&
 					   (!enc->iterative_enabled ||
 					    (!enc->iterative_progress_requested && !enc->iterative_ready_outputs));
 	da_push_back(enc->submit_queue, &request);
 	enc->pipeline_stats.requests_queued++;
+	if (request.telemetry.input_route == 1)
+		enc->pipeline_stats.direct_input_requests++;
+	else if (request.telemetry.input_route == 2)
+		enc->pipeline_stats.copy_fallback_requests++;
 	if (!has_input_surface)
 		enc->pipeline_stats.deferred_frames_queued++;
 	if (enc->submit_queue.num > enc->pipeline_stats.submit_queue_depth_peak)
@@ -3487,39 +3589,42 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 }
 
 bool nvenc_queue_input(struct nvenc_data *enc, size_t input_surface_index, int64_t pts,
-		       uint64_t d3d11_copy_call_ns, struct encoder_packet *packet, bool *received_packet)
+		       uint64_t d3d11_copy_call_ns, const struct nvenc_frame_telemetry *telemetry,
+		       struct encoder_packet *packet, bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, input_surface_index, SIZE_MAX, SIZE_MAX, SIZE_MAX, pts,
-				  d3d11_copy_call_ns, packet, received_packet);
+				  d3d11_copy_call_ns, telemetry, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged(struct nvenc_data *enc, size_t input_surface_index, size_t staging_surface_index,
 			      int64_t pts, struct encoder_packet *packet, bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, input_surface_index, staging_surface_index, SIZE_MAX, SIZE_MAX,
-				  pts, 0, packet, received_packet);
+				  pts, 0, NULL, packet, received_packet);
 }
 
 bool nvenc_queue_input_staged_deferred(struct nvenc_data *enc, size_t staging_surface_index, int64_t pts,
 				       struct encoder_packet *packet, bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, SIZE_MAX, staging_surface_index, SIZE_MAX, SIZE_MAX, pts,
-				  0, packet, received_packet);
+				  0, NULL, packet, received_packet);
 }
 
 #ifdef _WIN32
 bool nvenc_queue_input_deferred(struct nvenc_data *enc, size_t pending_texture_index, int64_t pts,
-				struct encoder_packet *packet, bool *received_packet)
+				const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, pending_texture_index, SIZE_MAX, pts, 0,
-				  packet, received_packet);
+				  telemetry, packet, received_packet);
 }
 
 bool nvenc_queue_input_external(struct nvenc_data *enc, size_t external_texture_index, int64_t pts,
-				struct encoder_packet *packet, bool *received_packet)
+				const struct nvenc_frame_telemetry *telemetry, struct encoder_packet *packet,
+				bool *received_packet)
 {
 	return nvenc_queue_input_internal(enc, SIZE_MAX, SIZE_MAX, SIZE_MAX, external_texture_index, pts, 0,
-				  packet, received_packet);
+				  telemetry, packet, received_packet);
 }
 #endif
 
@@ -3642,6 +3747,10 @@ static void *nvenc_submission_thread(void *data)
 						enc->submit_queue.array[0].worker_start_ns = request.worker_start_ns;
 						enc->pipeline_stats.submission_requests_started++;
 					}
+					request.telemetry.queue_wait_ns = request.worker_start_ns >= request.queued_ns
+								 ? request.worker_start_ns - request.queued_ns : 0;
+					request.telemetry.submit_queue_depth = enc->submit_queue.num;
+					request.telemetry.encoder_in_flight = enc->buffers_queued;
 
 					/* CPU-input frames can be retained in staging while every
 					 * iterative surface is still owned by a prior frame. Do not
@@ -3874,7 +3983,9 @@ static void *nvenc_submission_thread(void *data)
 		}
 		if (request.pending_texture_index != SIZE_MAX) {
 			size_t input_surface_index = SIZE_MAX;
+			const uint64_t input_slot_wait_start_ns = os_gettime_ns();
 			success = nvenc_wait_acquire_input_slot(enc, &input_surface_index);
+			request.telemetry.input_slot_wait_ns += os_gettime_ns() - input_slot_wait_start_ns;
 			if (success) {
 				struct nv_pending_texture *pending =
 					&enc->pending_textures.array[request.pending_texture_index];
@@ -3883,6 +3994,7 @@ static void *nvenc_submission_thread(void *data)
 				enc->context->lpVtbl->CopyResource(enc->context, (ID3D11Resource *)destination->tex,
 								  (ID3D11Resource *)pending->tex);
 				const uint64_t copy_ns = os_gettime_ns() - copy_start_ns;
+				request.telemetry.d3d11_copy_ns = copy_ns;
 
 				pthread_mutex_lock(&enc->output_mutex);
 				const bool queue_head_matches =
@@ -3916,7 +4028,9 @@ static void *nvenc_submission_thread(void *data)
 		if (success && request.staging_surface_index != SIZE_MAX &&
 		    request.input_surface_index == SIZE_MAX) {
 			size_t input_surface_index = SIZE_MAX;
+			const uint64_t input_slot_wait_start_ns = os_gettime_ns();
 			success = nvenc_wait_acquire_input_slot(enc, &input_surface_index);
+			request.telemetry.input_slot_wait_ns += os_gettime_ns() - input_slot_wait_start_ns;
 			if (success) {
 				pthread_mutex_lock(&enc->output_mutex);
 				const bool queue_head_matches =
@@ -3940,10 +4054,15 @@ static void *nvenc_submission_thread(void *data)
 			}
 		}
 		if (success && request.staging_surface_index != SIZE_MAX) {
+			const uint64_t staging_copy_start_ns = os_gettime_ns();
 			success = cuda_copy_staged_frame(enc, request.input_surface_index,
 						 request.staging_surface_index);
-			if (success)
+			request.telemetry.staging_copy_ns = os_gettime_ns() - staging_copy_start_ns;
+			if (success) {
+				const uint64_t staging_sync_start_ns = os_gettime_ns();
 				success = cuda_wait_for_staging(enc, request.staging_surface_index);
+				request.telemetry.staging_sync_ns = os_gettime_ns() - staging_sync_start_ns;
+			}
 			staging_ready = success;
 		}
 
@@ -3968,6 +4087,9 @@ static void *nvenc_submission_thread(void *data)
 			const uint64_t external_map_start_ns = os_gettime_ns();
 			success = d3d11_map_external_input(enc, request.external_texture_index);
 			external_input_map_call_ns = os_gettime_ns() - external_map_start_ns;
+			request.telemetry.external_input_map_ns = external_input_map_call_ns;
+			if (!success)
+				nvenc_stat_increment(enc, &enc->pipeline_stats.external_input_map_failures);
 			if (success) {
 				/* The output ring slot is owned by this request until its
 				 * completion event releases the shared texture lease. */
@@ -3979,11 +4101,13 @@ static void *nvenc_submission_thread(void *data)
 			const uint64_t wait_start_ns = os_gettime_ns();
 			success = cuda_wait_for_surface(enc, request.input_surface_index);
 			surface_wait_call_ns = os_gettime_ns() - wait_start_ns;
+			request.telemetry.surface_wait_ns = surface_wait_call_ns;
 		}
 		if (success && !external_input) {
 			const uint64_t map_start_ns = os_gettime_ns();
 			success = nvenc_map_input_surface(enc, request.input_surface_index);
 			input_map_call_ns = os_gettime_ns() - map_start_ns;
+			request.telemetry.input_map_ns = input_map_call_ns;
 		}
 
 		bool submitted = false;
@@ -4026,9 +4150,12 @@ static void *nvenc_submission_thread(void *data)
 #endif
 				mapped = enc->surfaces.array[request.input_surface_index].mapped_res;
 
+			request.telemetry.input_surface_index = request.input_surface_index;
+			request.telemetry.external_texture_index = request.external_texture_index;
+			request.telemetry.output_slot = output_index;
 			success = nvenc_encode_base(enc, &enc->bitstreams.array[output_index], mapped, request.pts,
 						    NULL, external_input ? SIZE_MAX : request.input_surface_index,
-						    &request_packet, &received_packet, &submitted, false);
+						    &request_packet, &received_packet, &submitted, false, &request.telemetry);
 		}
 
 		if (!success) {
@@ -4094,6 +4221,12 @@ static void *nvenc_submission_thread(void *data)
 				}
 
 				const uint64_t worker_to_submit_ns = worker_submit_complete_ns - request.worker_start_ns;
+				if (submitted && !enc->iterative_enabled && request.telemetry.valid) {
+					struct nv_bitstream *submitted_bs = &enc->bitstreams.array[output_index];
+					submitted_bs->telemetry.worker_wall_ns = worker_to_submit_ns;
+					submitted_bs->telemetry.worker_cpu_cycles = submission_worker_cycles_valid ? submission_worker_cycles : 0;
+					pthread_cond_signal(&enc->completion_cond);
+				}
 				enc->pipeline_stats.worker_to_submit_ns_total += worker_to_submit_ns;
 				if (worker_to_submit_ns > enc->pipeline_stats.worker_to_submit_ns_max) {
 					enc->pipeline_stats.worker_to_submit_ns_max = worker_to_submit_ns;
@@ -4367,6 +4500,11 @@ static void *nvenc_output_thread(void *data)
 				completion_worker_delay_valid = true;
 				completion_latency_ns = completion_wait_end_ns - submitted_ns;
 				completion_latency_valid = true;
+			}
+			if (bs->telemetry.valid) {
+				bs->telemetry.completion_worker_delay_ns = completion_worker_delay_valid ? completion_worker_delay_ns : 0;
+				bs->telemetry.completion_event_wait_ns = completion_event_wait_ns;
+				bs->telemetry.submit_to_completion_ns = completion_latency_valid ? completion_latency_ns : 0;
 			}
 		}
 #endif
@@ -6005,7 +6143,7 @@ static bool nvenc_iterative_process_ready_inputs(struct nvenc_data *enc, struct 
 				return false;
 			bool submitted = false;
 			if (!nvenc_encode_base(enc, bitstream, surface->mapped_res, frame->pts, frame,
-					       frame->input_surface_idx, packet, received_packet, &submitted, true))
+					       frame->input_surface_idx, packet, received_packet, &submitted, true, NULL))
 				return false;
 			if (!submitted)
 				return true;
@@ -6340,7 +6478,8 @@ bool nvenc_encode_iterative(struct nvenc_data *enc, struct encoder_frame *frame,
 
 bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pic, int64_t pts,
 		       struct nvenc_iterative_frame *iterative_seed, size_t input_surface_index,
-		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet)
+		       struct encoder_packet *packet, bool *received_packet, bool *submitted, bool take_packet,
+		       struct nvenc_frame_telemetry *telemetry)
 {
 	if (submitted)
 		*submitted = false;
@@ -6469,11 +6608,28 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		}
 	}
 #endif
+	uint64_t encode_picture_call_cycles = 0;
+	bool encode_picture_call_cycles_valid = false;
+#ifdef _WIN32
+	ULONG64 encode_picture_cycles_start = 0;
+	if (QueryThreadCycleTime(GetCurrentThread(), &encode_picture_cycles_start))
+		encode_picture_call_cycles_valid = true;
+#endif
 	NVENCSTATUS err = enc->iterative_enabled && enc->iterative_flushing
 				 ? nvenc_encode_picture_retry(enc, &params)
 				 : nvenc_encode_picture_once(enc, &params);
 	const uint64_t encode_picture_end_ns = os_gettime_ns();
 	const uint64_t encode_picture_call_ns = encode_picture_end_ns - encode_picture_start_ns;
+#ifdef _WIN32
+	if (encode_picture_call_cycles_valid) {
+		ULONG64 encode_picture_cycles_end = 0;
+		if (QueryThreadCycleTime(GetCurrentThread(), &encode_picture_cycles_end) &&
+		    encode_picture_cycles_end >= encode_picture_cycles_start)
+			encode_picture_call_cycles = (uint64_t)(encode_picture_cycles_end - encode_picture_cycles_start);
+		else
+			encode_picture_call_cycles_valid = false;
+	}
+#endif
 
 	if (err == NV_ENC_ERR_ENCODER_BUSY)
 		nvenc_stat_increment(enc, &enc->pipeline_stats.submissions_busy);
@@ -6537,6 +6693,22 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		pthread_mutex_lock(&enc->output_mutex);
 		const uint64_t output_mutex_lock_wait_ns = os_gettime_ns() - output_mutex_lock_start_ns;
 		bs->submitted_ns = os_gettime_ns();
+		if (telemetry) {
+			bs->telemetry = *telemetry;
+			bs->telemetry.valid = true;
+			bs->telemetry.pts = pts;
+			bs->telemetry.output_slot = (size_t)(bs - enc->bitstreams.array);
+			bs->telemetry.input_surface_index = input_surface_index;
+			bs->telemetry.external_texture_index = external_input ? bs->external_texture_index : SIZE_MAX;
+			bs->telemetry.encode_pre_api_ns = encode_base_pre_api_ns;
+			bs->telemetry.encode_pre_api_cycles = encode_base_pre_api_cycles_valid ? encode_base_pre_api_cycles : 0;
+			bs->telemetry.encode_api_ns = encode_picture_call_ns;
+			bs->telemetry.encode_api_cycles = encode_picture_call_cycles_valid ? encode_picture_call_cycles : 0;
+			bs->telemetry.encode_post_api_ns = encode_base_post_api_ns;
+			bs->telemetry.output_mutex_wait_ns = output_mutex_lock_wait_ns;
+			bs->telemetry.submitted_ns = bs->submitted_ns;
+			bs->telemetry.nvenc_status = (int32_t)err;
+		}
 		enc->pipeline_stats.encode_base_pre_api_ns_total += encode_base_pre_api_ns;
 		if (encode_base_pre_api_ns > enc->pipeline_stats.encode_base_pre_api_ns_max)
 			enc->pipeline_stats.encode_base_pre_api_ns_max = encode_base_pre_api_ns;
@@ -6574,11 +6746,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			enc->pipeline_stats.buffers_queued_peak = (uint64_t)enc->buffers_queued;
 		if (enc->async_enabled) {
 			enc->output_pending++;
-			pthread_cond_signal(&enc->completion_cond);
+			if (!telemetry)
+				pthread_cond_signal(&enc->completion_cond);
 		} else if (err == NV_ENC_SUCCESS) {
 			const uint32_t processing = enc->output_processing ? 1U : 0U;
 			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
-			if (enc->output_pending)
+			if (enc->output_pending && !telemetry)
 				pthread_cond_signal(&enc->completion_cond);
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
