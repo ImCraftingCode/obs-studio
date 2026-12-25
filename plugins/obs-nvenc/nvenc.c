@@ -2231,8 +2231,9 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
 	     "output_failed=%s retention_failed=%s submit_queue_peak=%llu buffers_queued_peak=%llu "
 	     "timing_us(avg/max): queue_wait=%llu/%llu(%llu) queue_wait_bucket_us(p50/p95/p99)=%llu/%llu/%llu "
-	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) "
+	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) iterative_progress=%llu/%llu(%llu) "
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
+	     "external_input_map_call=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
 	     "submit_to_completion=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
 	     "output_processing=%llu/%llu(%llu) retention_wait=%llu/%llu(%llu)",
@@ -2288,6 +2289,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.input_surface_wait_samples),
 	     (unsigned long long)(stats.input_surface_wait_ns_max / 1000),
 	     (unsigned long long)stats.input_surface_wait_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.iterative_progress_ns_total,
+							 stats.iterative_progress_samples),
+	     (unsigned long long)(stats.iterative_progress_ns_max / 1000),
+	     (unsigned long long)stats.iterative_progress_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.worker_to_submit_ns_total,
 							 stats.worker_to_submit_samples),
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
@@ -2300,6 +2305,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.input_map_call_samples),
 	     (unsigned long long)(stats.input_map_call_ns_max / 1000),
 	     (unsigned long long)stats.input_map_call_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.external_input_map_call_ns_total,
+							 stats.external_input_map_call_samples),
+	     (unsigned long long)(stats.external_input_map_call_ns_max / 1000),
+	     (unsigned long long)stats.external_input_map_call_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.d3d11_copy_call_ns_total,
 							 stats.d3d11_copy_call_samples),
 	     (unsigned long long)(stats.d3d11_copy_call_ns_max / 1000),
@@ -3565,11 +3574,17 @@ static void *nvenc_submission_thread(void *data)
 
 		if (iterative_progress) {
 			const uint32_t ready_before = enc->iterative_ready_outputs;
+			const uint64_t progress_start_ns = os_gettime_ns();
 			const bool success = nvenc_iterative_worker_progress(enc);
+			const uint64_t progress_ns = os_gettime_ns() - progress_start_ns;
 			const bool output_still_pending = enc->iterative_ready_outputs != 0 &&
 						  enc->iterative_ready_outputs == ready_before;
 
 			pthread_mutex_lock(&enc->output_mutex);
+			enc->pipeline_stats.iterative_progress_ns_total += progress_ns;
+			if (progress_ns > enc->pipeline_stats.iterative_progress_ns_max)
+				enc->pipeline_stats.iterative_progress_ns_max = progress_ns;
+			enc->pipeline_stats.iterative_progress_samples++;
 			enc->submit_processing = false;
 			if (!success)
 				enc->output_failed = true;
@@ -3789,9 +3804,12 @@ static void *nvenc_submission_thread(void *data)
 
 		uint64_t surface_wait_call_ns = 0;
 		uint64_t input_map_call_ns = 0;
+		uint64_t external_input_map_call_ns = 0;
 		const bool external_input = request.external_texture_index != SIZE_MAX;
 		if (success && external_input) {
+			const uint64_t external_map_start_ns = os_gettime_ns();
 			success = d3d11_map_external_input(enc, request.external_texture_index);
+			external_input_map_call_ns = os_gettime_ns() - external_map_start_ns;
 			if (success) {
 				/* The output ring slot is owned by this request until its
 				 * completion event releases the shared texture lease. */
@@ -3909,6 +3927,11 @@ static void *nvenc_submission_thread(void *data)
 				if (input_map_call_ns > enc->pipeline_stats.input_map_call_ns_max)
 					enc->pipeline_stats.input_map_call_ns_max = input_map_call_ns;
 				enc->pipeline_stats.input_map_call_samples++;
+				enc->pipeline_stats.external_input_map_call_ns_total += external_input_map_call_ns;
+				if (external_input_map_call_ns > enc->pipeline_stats.external_input_map_call_ns_max)
+					enc->pipeline_stats.external_input_map_call_ns_max = external_input_map_call_ns;
+				if (external_input)
+					enc->pipeline_stats.external_input_map_call_samples++;
 			}
 			da_erase(enc->submit_queue, 0);
 			enc->submit_processing = false;
