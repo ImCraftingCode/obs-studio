@@ -2891,6 +2891,7 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 			if (surf)
 				surf->busy = false;
 		enc->output_processing = false;
+		pthread_cond_broadcast(&enc->submit_cond);
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 
@@ -2967,7 +2968,7 @@ bool nvenc_wait_acquire_input_slot(struct nvenc_data *enc, size_t *input_surface
 			return false;
 		}
 		enc->pipeline_stats.input_slots_unavailable++;
-		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+		pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 	}
 }
 
@@ -2987,6 +2988,7 @@ void nvenc_release_input_slot(struct nvenc_data *enc, size_t input_surface_index
 #endif
 			enc->surfaces.array[input_surface_index].busy = false;
 	}
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
@@ -3024,6 +3026,7 @@ void nvenc_release_pending_texture_slot(struct nvenc_data *enc, size_t pending_t
 
 	pthread_mutex_lock(&enc->output_mutex);
 	enc->pending_textures.array[pending_texture_index].busy = false;
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
@@ -3206,6 +3209,7 @@ bool nvenc_wait_acquire_texture_slot(struct nvenc_data *enc, size_t *input_surfa
 			enc->pipeline_stats.retention_drain_timeouts++;
 		enc->retention_drain_closed = true;
 	}
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 
 	size_t busy_input_slots = 0;
@@ -3295,6 +3299,7 @@ void nvenc_release_staging_slot(struct nvenc_data *enc, size_t staging_surface_i
 
 	pthread_mutex_lock(&enc->output_mutex);
 	enc->staging_surfaces.array[staging_surface_index].busy = false;
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
