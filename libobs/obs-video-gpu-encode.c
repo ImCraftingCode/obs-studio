@@ -54,10 +54,10 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 	pthread_mutex_unlock(&lane->mutex);
 }
 
-#define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 2
+#define GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN 8
 #define GPU_ENCODE_LANE_MIN_TEXTURES OBS_GPU_ENCODER_LANE_MIN_TEXTURES
 #define GPU_ENCODE_LANE_INITIAL_TEXTURES 2 /* Every encoder receives a baseline pair before shared-pool growth. */
-#define GPU_ENCODE_LANE_MAX_TEXTURES 16
+#define GPU_ENCODE_LANE_MAX_TEXTURES 64
 #define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES GPU_ENCODE_LANE_MAX_TEXTURES
 #define NBSP "\xC2\xA0"
 
@@ -1908,7 +1908,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_pool_budget_bytes = (uint64_t)surface_budget * frame_bytes;
 
 	/*
-	 * Keep up to sixteen preallocated surfaces for independent encoder lanes,
+	 * Keep up to sixty-four preallocated surfaces for independent encoder lanes,
 	 * then give every remaining surface to the shared source-frame burst pool.
 	 * Idle lane-reserve surfaces can be borrowed temporarily by the source
 	 * producer, so a 4K source burst is not artificially limited to five
