@@ -2504,7 +2504,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		const struct nvenc_frame_telemetry *x = &stats.slow_frames[i];
 		info("NVENC slow frame[%u]: pts=%lld output_pts=%lld slot=%zu route=%u queue=%zu in_flight=%d "
 		     "cb_queue_us=%llu texture_wait_us=%llu lookup_us=%llu keyed_us=%llu register_us=%llu "
-		     "queue_us=%llu worker_us=%llu worker_cycles=%llu input_wait_us=%llu d3d_copy_us=%llu "
+		     "queue_us=%llu worker_us=%llu worker_cycles=%llu input_wait_us=%llu "
 		     "stage_copy_us=%llu stage_sync_us=%llu d3d11_copy_us=%llu source_copy_call_us=%llu "
 		     "surface_wait_us=%llu input_map_us=%llu ext_map_us=%llu "
 		     "pre_api_us=%llu pre_api_cycles=%llu api_us=%llu api_cycles=%llu post_api_us=%llu mutex_us=%llu "
@@ -2517,7 +2517,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 		     (unsigned long long)(x->texture_lookup_ns/1000), (unsigned long long)(x->keyed_mutex_wait_ns/1000),
 		     (unsigned long long)(x->external_registration_ns/1000), (unsigned long long)(x->queue_wait_ns/1000),
 		     (unsigned long long)(x->worker_wall_ns/1000), (unsigned long long)x->worker_cpu_cycles,
-		     (unsigned long long)(x->input_slot_wait_ns/1000), (unsigned long long)(x->d3d11_copy_ns/1000),
+		     (unsigned long long)(x->input_slot_wait_ns/1000),
 		     (unsigned long long)(x->staging_copy_ns/1000), (unsigned long long)(x->staging_sync_ns/1000),
 		     (unsigned long long)(x->d3d11_copy_ns/1000), (unsigned long long)(x->source_copy_call_ns/1000),
 		     (unsigned long long)(x->surface_wait_ns/1000), (unsigned long long)(x->input_map_ns/1000),
@@ -4240,7 +4240,20 @@ static void *nvenc_submission_thread(void *data)
 					struct nv_bitstream *submitted_bs = &enc->bitstreams.array[output_index];
 					submitted_bs->telemetry.worker_wall_ns = worker_to_submit_ns;
 					submitted_bs->telemetry.worker_cpu_cycles = submission_worker_cycles_valid ? submission_worker_cycles : 0;
-					pthread_cond_signal(&enc->completion_cond);
+					/*
+					 * Publish completion work only after this slot's correlated
+					 * telemetry is complete. The output worker may already be
+					 * awake for an older frame and observe output_pending without
+					 * receiving another signal, so the count itself is deferred too.
+					 */
+					if (enc->async_enabled) {
+						enc->output_pending++;
+					} else if (submitted_bs->telemetry.nvenc_status == NV_ENC_SUCCESS) {
+						const uint32_t processing = enc->output_processing ? 1U : 0U;
+						enc->output_pending = (uint32_t)enc->buffers_queued - processing;
+					}
+					if (enc->output_pending)
+						pthread_cond_signal(&enc->completion_cond);
 				}
 				enc->pipeline_stats.worker_to_submit_ns_total += worker_to_submit_ns;
 				if (worker_to_submit_ns > enc->pipeline_stats.worker_to_submit_ns_max) {
@@ -6759,15 +6772,16 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 		enc->buffers_queued++;
 		if ((uint64_t)enc->buffers_queued > enc->pipeline_stats.buffers_queued_peak)
 			enc->pipeline_stats.buffers_queued_peak = (uint64_t)enc->buffers_queued;
-		if (enc->async_enabled) {
-			enc->output_pending++;
-			if (!telemetry)
+		if (!telemetry) {
+			if (enc->async_enabled) {
+				enc->output_pending++;
 				pthread_cond_signal(&enc->completion_cond);
-		} else if (err == NV_ENC_SUCCESS) {
-			const uint32_t processing = enc->output_processing ? 1U : 0U;
-			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
-			if (enc->output_pending && !telemetry)
-				pthread_cond_signal(&enc->completion_cond);
+			} else if (err == NV_ENC_SUCCESS) {
+				const uint32_t processing = enc->output_processing ? 1U : 0U;
+				enc->output_pending = (uint32_t)enc->buffers_queued - processing;
+				if (enc->output_pending)
+					pthread_cond_signal(&enc->completion_cond);
+			}
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
 	}

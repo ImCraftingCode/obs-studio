@@ -138,7 +138,7 @@ struct nvenc_frame_telemetry {
 	int64_t pts, output_pts;
 	size_t output_slot, input_surface_index, external_texture_index, submit_queue_depth;
 	int32_t encoder_in_flight, nvenc_status;
-	uint32_t input_route, picture_type;
+	uint32_t input_route, picture_type; /* 1/2=D3D11, 3/4=OpenGL, 5/6=CPU staging. */
 	uint64_t callback_start_ns, queued_ns, callback_to_queue_ns, texture_slot_wait_ns;
 	uint64_t queue_wait_ns, worker_wall_ns, worker_cpu_cycles, input_slot_wait_ns;
 	uint64_t staging_copy_ns, staging_sync_ns, d3d11_copy_ns, source_copy_call_ns, surface_wait_ns, input_map_ns;
