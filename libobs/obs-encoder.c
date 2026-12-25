@@ -904,6 +904,8 @@ static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 {
 	void *context_data = NULL;
 	struct obs_encoder_info context_info = {0};
+	struct obs_core_video_mix *pool_trim_video = encoder->gpu_pool_trim_video;
+	encoder->gpu_pool_trim_video = NULL;
 	pthread_mutex_lock(&encoder->video_stats_mutex);
 	context_data = encoder->context.data;
 	context_info = encoder->info;
@@ -914,6 +916,10 @@ static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 	if (context_data) {
 		if (context_info.destroy)
 			context_info.destroy(context_data);
+		/* The backend's destroy callback has now released any NVENC
+		 * registrations and COM references to shared lane textures. */
+		if (pool_trim_video)
+			request_gpu_encoder_pool_trim(pool_trim_video);
 		pthread_mutex_lock(&encoder->video_stats_mutex);
 		encoder->context.data = NULL;
 		pthread_mutex_unlock(&encoder->video_stats_mutex);
@@ -928,6 +934,10 @@ static void obs_encoder_shutdown_internal(struct obs_encoder *encoder)
 		}
 		da_free(encoder->paired_encoders);
 	}
+	/* A context-less encoder can still carry a deferred request after a failed
+	 * backend initialization, so do not leave the video mix waiting forever. */
+	if (!context_data && pool_trim_video)
+		request_gpu_encoder_pool_trim(pool_trim_video);
 	obs_encoder_set_last_error(encoder, NULL);
 }
 

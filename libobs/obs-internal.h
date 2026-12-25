@@ -1590,6 +1590,8 @@ struct obs_encoder {
 	bool shutdown_owner_ref_released;
 	/* The lane remains attached when backend texture cleanup must be retried. */
 	struct obs_gpu_encoder_lane *gpu_lane;
+	/* Deferred until after the backend context releases its NVENC resource registrations. */
+	struct obs_core_video_mix *gpu_pool_trim_video;
 	/* Protected by the owning video mix's gpu_encoder_mutex. */
 	bool gpu_encode_stop_pending;
 	uint64_t gpu_encode_stop_sequence;

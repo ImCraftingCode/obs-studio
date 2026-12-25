@@ -4017,7 +4017,9 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	 * rather than waiting for video-mix teardown.
 	 */
 	if (final_lane && video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized) {
-		request_gpu_encoder_pool_trim(video);
+		/* Backend destroy unregisters all cached NVENC input textures later in
+		 * obs_encoder_shutdown_internal. Defer physical reclamation until after it. */
+		encoder->gpu_pool_trim_video = video;
 		log_gpu_encoder_source_pool_stats_locked(video, "recording_stop");
 	}
 #endif

@@ -1137,9 +1137,13 @@ void OBSBasicStats::UpdateNVENCStats(obs_output_t *stream, obs_output_t *record)
 					     .arg(FormatStorageBytes(stats.shared_gpu_pool_allocated_bytes))
 					     .arg(FormatStorageBytes(stats.shared_gpu_pool_budget_bytes))
 					     .arg(FormatStorageBytes(stats.shared_gpu_pool_peak_allocated_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_adapter_budget_bytes))
+					     .arg(FormatStorageBytes(stats.shared_gpu_adapter_usage_bytes))
 					     .arg(FormatStorageBytes(stats.shared_gpu_adapter_headroom_bytes))
 					     .arg((qulonglong)stats.shared_gpu_pool_growth_successes)
 					     .arg((qulonglong)stats.shared_gpu_pool_growth_requests)
+					     .arg((qulonglong)stats.shared_gpu_pool_growth_failures)
+					     .arg((qulonglong)stats.shared_gpu_pool_allocation_count)
 					     .arg((qulonglong)stats.shared_gpu_pool_release_count)
 					     .arg((qulonglong)stats.shared_gpu_pool_growth_budget_denials));
 		const QString lane = !stats.lane_snapshot_valid
