@@ -2430,7 +2430,10 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "worker=%llu/%llu/%llu pre_api=%llu/%llu/%llu nvenc_api=%llu/%llu/%llu "
 	     "external_map=%llu/%llu/%llu texture_lookup=%llu/%llu/%llu keyed_mutex=%llu/%llu/%llu "
 	     "registration=%llu/%llu/%llu submit_to_completion=%llu/%llu/%llu "
-	     "completion_dispatch=%llu/%llu/%llu completion_wait=%llu/%llu/%llu output=%llu/%llu/%llu",
+	     "completion_dispatch=%llu/%llu/%llu completion_wait=%llu/%llu/%llu output=%llu/%llu/%llu "
+	     "input_slot_wait=%llu/%llu/%llu staging_copy=%llu/%llu/%llu staging_sync=%llu/%llu/%llu "
+	     "d3d11_copy=%llu/%llu/%llu source_copy_call=%llu/%llu/%llu surface_wait=%llu/%llu/%llu "
+	     "input_map=%llu/%llu/%llu bitstream_lock=%llu/%llu/%llu",
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 950),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.worker_to_submit_histogram, stats.worker_to_submit_samples, 990),
@@ -2463,7 +2466,31 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.completion_event_wait_histogram, stats.completion_event_wait_ns_samples, 990),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.output_processing_histogram, stats.output_processing_samples, 500),
 	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.output_processing_histogram, stats.output_processing_samples, 950),
-	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.output_processing_histogram, stats.output_processing_samples, 990));
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.output_processing_histogram, stats.output_processing_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_slot_wait_histogram, stats.input_slot_wait_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_slot_wait_histogram, stats.input_slot_wait_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_slot_wait_histogram, stats.input_slot_wait_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_copy_histogram, stats.staging_copy_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_copy_histogram, stats.staging_copy_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_copy_histogram, stats.staging_copy_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_sync_histogram, stats.staging_sync_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_sync_histogram, stats.staging_sync_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.staging_sync_histogram, stats.staging_sync_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_copy_histogram, stats.d3d11_copy_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_copy_histogram, stats.d3d11_copy_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.d3d11_copy_histogram, stats.d3d11_copy_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.source_copy_call_histogram, stats.source_copy_call_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.source_copy_call_histogram, stats.source_copy_call_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.source_copy_call_histogram, stats.source_copy_call_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.surface_wait_histogram, stats.surface_wait_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.surface_wait_histogram, stats.surface_wait_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.surface_wait_histogram, stats.surface_wait_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_map_histogram, stats.input_map_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_map_histogram, stats.input_map_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.input_map_histogram, stats.input_map_histogram_samples, 990),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 500),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 950),
+	     (unsigned long long)nvenc_latency_percentile_bucket_us(stats.bitstream_lock_call_histogram, stats.bitstream_lock_histogram_samples, 990));
 
 	info("NVENC thread CPU cycles (not elapsed-time units): submission_worker_avg=%llu max=%llu samples=%llu "
 	     "worker_wall_max_sample=%llu encode_pre_api_avg=%llu max=%llu samples=%llu pre_api_wall_max_sample=%llu",
@@ -3050,6 +3077,9 @@ static bool get_encoded_packet(struct nvenc_data *enc)
 		if (bitstream_lock_call_ns > enc->pipeline_stats.bitstream_lock_call_ns_max)
 			enc->pipeline_stats.bitstream_lock_call_ns_max = bitstream_lock_call_ns;
 		enc->pipeline_stats.bitstream_lock_call_samples++;
+		nvenc_record_latency_histogram(enc->pipeline_stats.bitstream_lock_call_histogram,
+					       bitstream_lock_call_ns);
+		enc->pipeline_stats.bitstream_lock_histogram_samples++;
 		enc->pipeline_stats.output_processing_ns_total += output_processing_ns;
 		if (output_processing_ns > enc->pipeline_stats.output_processing_ns_max)
 			enc->pipeline_stats.output_processing_ns_max = output_processing_ns;
@@ -4014,7 +4044,7 @@ static void *nvenc_submission_thread(void *data)
 				enc->context->lpVtbl->CopyResource(enc->context, (ID3D11Resource *)destination->tex,
 								  (ID3D11Resource *)pending->tex);
 				const uint64_t copy_ns = os_gettime_ns() - copy_start_ns;
-				request.telemetry.d3d11_copy_ns = copy_ns;
+				request.telemetry.d3d11_copy_ns += copy_ns;
 
 				pthread_mutex_lock(&enc->output_mutex);
 				const bool queue_head_matches =
@@ -4297,6 +4327,37 @@ static void *nvenc_submission_thread(void *data)
 					enc->pipeline_stats.external_input_map_call_samples++;
 					nvenc_record_latency_histogram(enc->pipeline_stats.external_input_map_histogram,
 								       external_input_map_call_ns);
+				}
+				if (request.telemetry.input_slot_wait_ns) {
+					nvenc_record_latency_histogram(enc->pipeline_stats.input_slot_wait_histogram,
+								       request.telemetry.input_slot_wait_ns);
+					enc->pipeline_stats.input_slot_wait_histogram_samples++;
+				}
+				if (request.telemetry.input_route >= 3 && request.telemetry.input_route <= 6) {
+					nvenc_record_latency_histogram(enc->pipeline_stats.staging_copy_histogram,
+								       request.telemetry.staging_copy_ns);
+					enc->pipeline_stats.staging_copy_histogram_samples++;
+					nvenc_record_latency_histogram(enc->pipeline_stats.staging_sync_histogram,
+								       request.telemetry.staging_sync_ns);
+					enc->pipeline_stats.staging_sync_histogram_samples++;
+					nvenc_record_latency_histogram(enc->pipeline_stats.source_copy_call_histogram,
+								       request.telemetry.source_copy_call_ns);
+					enc->pipeline_stats.source_copy_call_histogram_samples++;
+				}
+				if (request.telemetry.input_route == 2) {
+					nvenc_record_latency_histogram(enc->pipeline_stats.d3d11_copy_histogram,
+								       request.telemetry.d3d11_copy_ns);
+					enc->pipeline_stats.d3d11_copy_histogram_samples++;
+				}
+				if (!external_input && surface_wait_call_ns) {
+					nvenc_record_latency_histogram(enc->pipeline_stats.surface_wait_histogram,
+								       surface_wait_call_ns);
+					enc->pipeline_stats.surface_wait_histogram_samples++;
+				}
+				if (!external_input && input_map_call_ns) {
+					nvenc_record_latency_histogram(enc->pipeline_stats.input_map_histogram,
+								       input_map_call_ns);
+					enc->pipeline_stats.input_map_histogram_samples++;
 				}
 			}
 			da_erase(enc->submit_queue, 0);
