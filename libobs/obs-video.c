@@ -551,6 +551,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		 * rather than taking the render-thread mutex once per duplicate.
 		 */
 		queued->count += duplicate_count;
+		video->gpu_encoder_source_coalesced_intervals += (uint64_t)duplicate_count;
 		video->gpu_encoder_next_sequence += (uint64_t)duplicate_count;
 		vframe_info->count = 1;
 		/* Publish the wake before stop can destroy the semaphore. */
@@ -566,10 +567,31 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 		return false;
 	}
 
+	/*
+	 * A short source burst must not be rejected while the mix still has
+	 * unassigned lane textures. Borrow only when the source pool is empty and
+	 * preserve two lane credits per active lane plus one baseline pair for a
+	 * subsequently started encoder. The descriptor is returned to the lane
+	 * reserve after fan-out; this is a temporary transfer, not a pool resize.
+	 */
 	if (!video->gpu_encoder_avail_queue.size) {
-		mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
-		pthread_mutex_unlock(&video->gpu_encoder_mutex);
-		return false;
+#ifdef _WIN32
+		const size_t lane_reserve_available =
+			video->gpu_encoder_lane_avail_queue.size / sizeof(tf);
+		const size_t lane_reserve_floor =
+			(video->gpu_encoder_lanes.num + 1) * OBS_GPU_ENCODER_LANE_MIN_TEXTURES;
+		if (lane_reserve_available > lane_reserve_floor) {
+			deque_pop_front(&video->gpu_encoder_lane_avail_queue, &tf, sizeof(tf));
+			tf.lane_reserve_loan = true;
+			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
+			video->gpu_encoder_source_lane_reserve_loans++;
+		}
+#endif
+		if (!video->gpu_encoder_avail_queue.size) {
+			mark_gpu_encoder_source_backpressure_drop_locked(video, vframe_info->count);
+			pthread_mutex_unlock(&video->gpu_encoder_mutex);
+			return false;
+		}
 	}
 
 	attempts = video->gpu_encoder_avail_queue.size / sizeof(tf);
