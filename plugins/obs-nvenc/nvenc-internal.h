@@ -157,15 +157,21 @@ struct nvenc_staging_surface {
 	bool busy; /* Protected by output_mutex. */
 };
 
+#define NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS 15
+
 struct nvenc_pipeline_stats {
 	uint64_t submit_queue_depth_peak;
 	uint64_t buffers_queued_peak;
 	uint64_t queue_dispatch_ns_total;
 	uint64_t queue_dispatch_ns_max;
 	uint64_t queue_dispatch_samples;
+	uint64_t queue_wait_histogram[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS];
 	uint64_t submit_capacity_wait_ns_total;
 	uint64_t submit_capacity_wait_ns_max;
 	uint64_t submit_capacity_wait_samples;
+	uint64_t input_surface_wait_ns_total;
+	uint64_t input_surface_wait_ns_max;
+	uint64_t input_surface_wait_samples;
 	uint64_t worker_to_submit_ns_total;
 	uint64_t worker_to_submit_ns_max;
 	uint64_t worker_to_submit_samples;
