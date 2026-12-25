@@ -2409,6 +2409,8 @@ static void nvenc_destroy(void *data)
 		force_session_teardown = true;
 		pthread_mutex_lock(&enc->output_mutex);
 		enc->output_failed = true;
+		pthread_cond_broadcast(&enc->submit_cond);
+		pthread_cond_broadcast(&enc->completion_cond);
 		pthread_cond_broadcast(&enc->output_cond);
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
@@ -3622,6 +3624,8 @@ static void *nvenc_submission_thread(void *data)
 			enc->submit_processing = false;
 			if (!success)
 				enc->output_failed = true;
+			if (!success)
+				pthread_cond_broadcast(&enc->completion_cond);
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 
@@ -3649,6 +3653,7 @@ static void *nvenc_submission_thread(void *data)
 					pthread_mutex_lock(&enc->output_mutex);
 					enc->submit_processing = false;
 					enc->output_failed = true;
+					pthread_cond_broadcast(&enc->completion_cond);
 					pthread_cond_broadcast(&enc->output_cond);
 					pthread_mutex_unlock(&enc->output_mutex);
 					error("NVENC asynchronous EOS has no free registered completion event.");
@@ -3696,6 +3701,7 @@ static void *nvenc_submission_thread(void *data)
 			if (status != NV_ENC_ERR_ENCODER_BUSY) {
 				enc->output_failed = true;
 				enc->output_stop = true;
+				pthread_cond_broadcast(&enc->completion_cond);
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
@@ -3720,6 +3726,7 @@ static void *nvenc_submission_thread(void *data)
 			if (nvenc_busy_no_progress_timed_out(eos_busy_timer_started, eos_busy_since_ns, busy_now_ns)) {
 				enc->output_failed = true;
 				enc->output_stop = true;
+				pthread_cond_broadcast(&enc->submit_cond);
 				pthread_cond_broadcast(&enc->output_cond);
 				pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
@@ -3920,6 +3927,7 @@ static void *nvenc_submission_thread(void *data)
 			enc->pipeline_stats.input_pipeline_errors++;
 			enc->submit_processing = false;
 			enc->output_failed = true;
+			pthread_cond_broadcast(&enc->completion_cond);
 			pthread_cond_broadcast(&enc->output_cond);
 			pthread_mutex_unlock(&enc->output_mutex);
 			obs_encoder_signal_failure(enc->encoder);
@@ -4041,6 +4049,7 @@ static bool nvenc_stop_submission_thread(struct nvenc_data *enc)
 	while ((enc->submit_queue.num || enc->submit_processing) && !enc->output_failed)
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
 	enc->submit_stop = true;
+	pthread_cond_broadcast(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
@@ -4251,6 +4260,7 @@ static bool nvenc_stop_output_thread(struct nvenc_data *enc)
 
 	pthread_mutex_lock(&enc->output_mutex);
 	enc->output_stop = true;
+	pthread_cond_broadcast(&enc->completion_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 #ifdef _WIN32
