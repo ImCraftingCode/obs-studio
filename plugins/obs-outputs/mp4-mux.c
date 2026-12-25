@@ -555,7 +555,7 @@ struct mp4_mux *mp4_mux_create(obs_output_t *output, struct serializer *serializ
 		return NULL;
 	}
 
-	info("Created FFmpeg %s muxer with hybrid fragmented output and an initial empty moov header; "
+	blog(LOG_INFO, "Created FFmpeg %s muxer with hybrid fragmented output and an initial empty moov header; "
 	     "fragment flush trigger is %llu ms or %zu MiB.",
 	     format_name, (unsigned long long)(MP4_MOV_FRAGMENT_DURATION_US / 1000),
 	     MP4_MOV_FRAGMENT_MAX_BYTES / (1024 * 1024));
