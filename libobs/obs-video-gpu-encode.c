@@ -1979,13 +1979,13 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		video->gpu_encoder_surface_count++;
 	}
 
+size_t lane_surfaces_created = 0;
 #ifdef _WIN32
 	/*
 	 * Preallocate a shared GS-backed lane pool with the mix. NVENC consumes
 	 * each surface's native handle, while other encoder plugins can also use
 	 * its GS wrappers. Output start only leases descriptors from this pool.
 	 */
-	size_t lane_surfaces_created = 0;
 	const size_t lane_budget = surface_budget - source_capacity;
 	size_t preallocated_lane_count = lane_budget < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
 					 ? lane_budget
