@@ -3362,7 +3362,7 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 			enc->pipeline_stats.d3d11_copy_call_ns_max = d3d11_copy_call_ns;
 		enc->pipeline_stats.d3d11_copy_call_samples++;
 	}
-	pthread_cond_signal(&enc->output_cond);
+	pthread_cond_signal(&enc->submit_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 
 	nvenc_take_packet(enc, packet, received_packet);
@@ -3504,7 +3504,7 @@ static void *nvenc_submission_thread(void *data)
 				/* Flush owns the iterative state machine after it has waited
 				 * for queued requests and this worker's active request to finish. */
 				if (enc->iterative_flushing) {
-					pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+					pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 					continue;
 				}
 
@@ -3536,7 +3536,7 @@ static void *nvenc_submission_thread(void *data)
 						if (!nvenc_find_free_input_slot_locked(enc, &input_surface_index)) {
 							enc->pipeline_stats.input_slots_unavailable++;
 							const uint64_t surface_wait_start_ns = os_gettime_ns();
-							pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+							pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 							const uint64_t surface_wait_ns = os_gettime_ns() - surface_wait_start_ns;
 							enc->pipeline_stats.input_surface_wait_ns_total += surface_wait_ns;
 							if (surface_wait_ns > enc->pipeline_stats.input_surface_wait_ns_max)
@@ -3554,7 +3554,7 @@ static void *nvenc_submission_thread(void *data)
 					break;
 				}
 
-				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 				continue;
 			}
 
@@ -3567,7 +3567,7 @@ static void *nvenc_submission_thread(void *data)
 				if (enc->submit_queue.num && enc->buffers_queued >= (int)enc->buf_count &&
 				    !capacity_wait_start_ns)
 					capacity_wait_start_ns = os_gettime_ns();
-				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 			}
 
 			if (capacity_wait_start_ns) {
@@ -3728,7 +3728,7 @@ static void *nvenc_submission_thread(void *data)
 			if (queued_before > 0) {
 				while (enc->buffers_queued >= queued_before && !enc->output_failed &&
 				       !enc->submit_stop)
-					pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+					pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 				if (enc->buffers_queued < queued_before) {
 					eos_busy_timer_started = false;
 					eos_busy_since_ns = 0;
@@ -4003,7 +4003,7 @@ static void *nvenc_submission_thread(void *data)
 		if (queued_before > 0) {
 			while (enc->buffers_queued >= queued_before && !enc->output_failed &&
 			       !enc->submit_stop)
-				pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+				pthread_cond_wait(&enc->submit_cond, &enc->output_mutex);
 			if (enc->buffers_queued < queued_before) {
 				busy_timer_started = false;
 				busy_since_ns = 0;
@@ -4101,7 +4101,7 @@ static void *nvenc_output_thread(void *data)
 	for (;;) {
 		pthread_mutex_lock(&enc->output_mutex);
 		while (!enc->output_pending && !enc->output_stop && !enc->output_failed)
-			pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+			pthread_cond_wait(&enc->completion_cond, &enc->output_mutex);
 
 		if (enc->output_stop || enc->output_failed) {
 			enc->output_processing = false;
