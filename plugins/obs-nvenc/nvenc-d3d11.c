@@ -660,7 +660,7 @@ bool d3d11_cancel_external_input(struct nvenc_data *enc, size_t external_texture
 		const uint64_t mutex_release_start_ns = telemetry ? os_gettime_ns() : 0;
 		const bool mutex_released = d3d11_return_keyed_mutex(
 			enc, external_texture_index, mutex, next_key,
-			"ReleaseSync after external input cancel");
+			"ReleaseSync returning external input ownership");
 		if (telemetry)
 			telemetry->keyed_mutex_release_ns = os_gettime_ns() - mutex_release_start_ns;
 		if (!mutex_released)
