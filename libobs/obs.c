@@ -3433,6 +3433,34 @@ static bool gpu_encoder_lane_needs_graphics_cleanup(struct obs_gpu_encoder_lane 
 	return lane && !lane->preallocated_pool;
 }
 
+/* Caller holds gpu_encoder_mutex. Reset only between fully drained recordings. */
+static bool reset_gpu_encoder_recording_stats_locked(struct obs_core_video_mix *video)
+{
+	if (!video || video->gpu_encoder_lanes.num || video->gpu_encoder_producers ||
+	    video->gpu_encoder_dispatching || video->gpu_encoder_queue.size ||
+	    video->gpu_encoder_completed_sequence != video->gpu_encoder_next_sequence)
+		return false;
+
+	video->gpu_encoder_next_sequence = 0;
+	video->gpu_encoder_completed_sequence = 0;
+	video->gpu_encoder_active_sequence = 0;
+	video->gpu_encoder_active_since_ns = 0;
+	video->gpu_encoder_fanout_time_ns_total = 0;
+	video->gpu_encoder_fanout_time_ns_max = 0;
+	video->gpu_encoder_fanout_samples = 0;
+	video->gpu_encoder_fanout_failures = 0;
+	video->gpu_encoder_source_backpressure_drops = 0;
+	video->gpu_encoder_source_coalesced_intervals = 0;
+	video->gpu_encoder_source_lane_reserve_loans = 0;
+	video->gpu_encoder_source_backpressure_last_ns = 0;
+	video->gpu_encoder_source_frames_abandoned = 0;
+	video->gpu_encoder_source_first_abandoned_sequence = 0;
+	video->gpu_encoder_source_last_abandoned_sequence = 0;
+	video->gpu_encoder_source_fanout_failures = 0;
+	video->gpu_encoder_failure_reported = false;
+	return true;
+}
+
 bool start_gpu_encode(obs_encoder_t *encoder)
 {
 	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
@@ -3500,7 +3528,22 @@ bool start_gpu_encode(obs_encoder_t *encoder)
 	}
 #endif
 
-	/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
+	/*
+ * Begin a fresh accounting epoch only after the previous recording's source
+ * descriptors have drained. Sequence IDs are local to one recording, which
+ * keeps accepted/drop counts and final stop summaries directly comparable.
+ */
+if (success) {
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	if (!reset_gpu_encoder_recording_stats_locked(video)) {
+		obs_encoder_set_last_error(
+			encoder, "The previous GPU recording has not completed its source-texture drain boundary.");
+		success = false;
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+}
+
+/* Windows lanes lease preallocated GS-backed textures; no graphics lock is needed here. */
 
 #ifndef _WIN32
 	if (success && !video->gpu_encode_thread_initialized) {
