@@ -104,6 +104,13 @@ struct obs_encoder_video_pipeline_stats {
 	uint64_t shared_gpu_sequence_backlog;
 	uint64_t shared_gpu_fanout_avg_us, shared_gpu_fanout_max_us;
 	uint64_t shared_gpu_fanout_failures;
+	bool shared_gpu_memory_budget_valid;
+	uint64_t shared_gpu_pool_allocated_bytes, shared_gpu_pool_peak_allocated_bytes;
+	uint64_t shared_gpu_pool_budget_bytes;
+	uint64_t shared_gpu_adapter_budget_bytes, shared_gpu_adapter_usage_bytes, shared_gpu_adapter_headroom_bytes;
+	uint64_t shared_gpu_pool_allocation_count, shared_gpu_pool_release_count;
+	uint64_t shared_gpu_pool_growth_requests, shared_gpu_pool_growth_successes;
+	uint64_t shared_gpu_pool_growth_failures, shared_gpu_pool_growth_budget_denials;
 
 	/* Per-encoder isolation lane; the shared source pool is reported separately. */
 	bool lane_snapshot_valid;

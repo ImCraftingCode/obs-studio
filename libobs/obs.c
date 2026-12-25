@@ -4016,8 +4016,10 @@ void stop_gpu_encode(obs_encoder_t *encoder)
 	 * final-lane boundary, after the lane has drained and returned its surfaces,
 	 * rather than waiting for video-mix teardown.
 	 */
-	if (final_lane && video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized)
+	if (final_lane && video->gpu_encoder_preinitialized && video->gpu_encode_thread_initialized) {
+		request_gpu_encoder_pool_trim(video);
 		log_gpu_encoder_source_pool_stats_locked(video, "recording_stop");
+	}
 #endif
 	encoder->gpu_encode_stop_pending = false;
 	cleanup_clear_requested = encoder->gpu_texture_cleanup_clear_requested;

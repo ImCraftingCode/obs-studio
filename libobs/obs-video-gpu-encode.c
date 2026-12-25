@@ -58,7 +58,9 @@ void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder)
 #define GPU_ENCODE_LANE_MIN_TEXTURES OBS_GPU_ENCODER_LANE_MIN_TEXTURES
 #define GPU_ENCODE_LANE_INITIAL_TEXTURES 2 /* Every encoder receives a baseline pair before shared-pool growth. */
 #define GPU_ENCODE_LANE_MAX_TEXTURES 64
-#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES GPU_ENCODE_LANE_MAX_TEXTURES
+#define GPU_ENCODE_PREALLOCATED_LANE_TEXTURES 8
+#define GPU_ENCODE_LANE_GROWTH_LOW_WATERMARK 2
+#define GPU_ENCODE_MEMORY_RESERVE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define NBSP "\xC2\xA0"
 
 #ifdef _WIN32
@@ -257,6 +259,110 @@ fail:
 	if (dxgi_device)
 		dxgi_device->lpVtbl->Release(dxgi_device);
 	return false;
+}
+
+
+static bool gpu_dispatch_init_budget_monitor(struct obs_core_video_mix *video)
+{
+	if (!video || !video->gpu_dispatch_device)
+		return false;
+
+	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
+	IDXGIDevice *dxgi_device = NULL;
+	IDXGIAdapter *adapter = NULL;
+	IDXGIAdapter3 *adapter3 = NULL;
+	HRESULT hr = device->lpVtbl->QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+	if (FAILED(hr) || !dxgi_device)
+		goto fail;
+
+	hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
+	dxgi_device->lpVtbl->Release(dxgi_device);
+	dxgi_device = NULL;
+	if (FAILED(hr) || !adapter)
+		goto fail;
+
+	hr = adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&adapter3);
+	adapter->lpVtbl->Release(adapter);
+	adapter = NULL;
+	if (FAILED(hr) || !adapter3)
+		goto fail;
+
+	video->gpu_encoder_allocator_growth_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	video->gpu_encoder_allocator_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+	video->gpu_encoder_allocator_trim_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	video->gpu_encoder_memory_budget_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!video->gpu_encoder_allocator_growth_event || !video->gpu_encoder_allocator_stop_event ||
+	    !video->gpu_encoder_allocator_trim_event || !video->gpu_encoder_memory_budget_event)
+		goto fail;
+
+	DWORD cookie = 0;
+	hr = adapter3->lpVtbl->RegisterVideoMemoryBudgetChangeNotificationEvent(
+		adapter3, (HANDLE)video->gpu_encoder_memory_budget_event, &cookie);
+	if (FAILED(hr)) {
+		CloseHandle((HANDLE)video->gpu_encoder_memory_budget_event);
+		video->gpu_encoder_memory_budget_event = NULL;
+		blog(LOG_WARNING,
+		     "GPU encoder allocator could not register a DXGI memory-budget notification (0x%08lX); "
+		     "it will refresh the budget on demand.",
+		     (unsigned long)hr);
+	} else {
+		video->gpu_encoder_budget_notification_cookie = cookie;
+	}
+	video->gpu_dispatch_adapter3 = adapter3;
+	return true;
+
+fail:
+	if (adapter3)
+		adapter3->lpVtbl->Release(adapter3);
+	if (adapter)
+		adapter->lpVtbl->Release(adapter);
+	if (dxgi_device)
+		dxgi_device->lpVtbl->Release(dxgi_device);
+	void **events[] = {
+		&video->gpu_encoder_allocator_growth_event,
+		&video->gpu_encoder_allocator_stop_event,
+		&video->gpu_encoder_allocator_trim_event,
+		&video->gpu_encoder_memory_budget_event,
+	};
+	for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
+		if (*events[i]) {
+			CloseHandle((HANDLE)*events[i]);
+			*events[i] = NULL;
+		}
+	}
+	return false;
+}
+
+static void gpu_dispatch_cleanup_budget_monitor(struct obs_core_video_mix *video)
+{
+	if (!video)
+		return;
+	IDXGIAdapter3 *adapter3 = (IDXGIAdapter3 *)video->gpu_dispatch_adapter3;
+	if (adapter3) {
+		if (video->gpu_encoder_budget_notification_cookie) {
+			HRESULT hr = adapter3->lpVtbl->UnregisterVideoMemoryBudgetChangeNotification(
+				adapter3, video->gpu_encoder_budget_notification_cookie);
+			if (FAILED(hr))
+				blog(LOG_WARNING,
+				     "GPU encoder allocator could not unregister its DXGI budget notification (0x%08lX).",
+				     (unsigned long)hr);
+			video->gpu_encoder_budget_notification_cookie = 0;
+		}
+		adapter3->lpVtbl->Release(adapter3);
+		video->gpu_dispatch_adapter3 = NULL;
+	}
+	void **events[] = {
+		&video->gpu_encoder_allocator_growth_event,
+		&video->gpu_encoder_allocator_stop_event,
+		&video->gpu_encoder_allocator_trim_event,
+		&video->gpu_encoder_memory_budget_event,
+	};
+	for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
+		if (*events[i]) {
+			CloseHandle((HANDLE)*events[i]);
+			*events[i] = NULL;
+		}
+	}
 }
 
 static bool gpu_dispatch_open_texture(struct obs_core_video_mix *video, struct obs_tex_frame *frame)
@@ -894,6 +1000,292 @@ static bool reserve_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 }
 #endif
 
+
+#ifdef _WIN32
+static bool gpu_encoder_refresh_memory_budget(struct obs_core_video_mix *video)
+{
+	uint64_t budget_bytes = 0;
+	uint64_t usage_bytes = 0;
+	if (!gpu_dispatch_query_memory_budget(video, &budget_bytes, &usage_bytes)) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		video->gpu_encoder_memory_budget_valid = false;
+		video->gpu_encoder_pool_budget_bytes = video->gpu_encoder_pool_allocated_bytes;
+		video->gpu_encoder_surface_budget = video->gpu_encoder_frame_bytes
+							    ? (size_t)(video->gpu_encoder_pool_budget_bytes /
+								       video->gpu_encoder_frame_bytes)
+							    : 0;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return false;
+	}
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	video->gpu_encoder_memory_budget_valid = true;
+	video->gpu_encoder_adapter_budget_bytes = budget_bytes;
+	video->gpu_encoder_adapter_usage_bytes = usage_bytes;
+	video->gpu_encoder_adapter_headroom_bytes =
+		usage_bytes < budget_bytes ? budget_bytes - usage_bytes : 0;
+	video->gpu_encoder_pool_budget_bytes = gpu_encode_select_total_pool_budget(
+		GPU_ENCODE_TEXTURE_BUDGET_BYTES, video->gpu_encoder_pool_allocated_bytes,
+		budget_bytes, usage_bytes, GPU_ENCODE_MEMORY_RESERVE_BYTES, true);
+	const uint64_t max_surface_bytes =
+		video->gpu_encoder_frame_bytes > UINT64_MAX / MAX_ENCODE_TEXTURES
+			? UINT64_MAX
+			: video->gpu_encoder_frame_bytes * MAX_ENCODE_TEXTURES;
+	if (video->gpu_encoder_pool_budget_bytes > max_surface_bytes)
+		video->gpu_encoder_pool_budget_bytes = max_surface_bytes;
+	video->gpu_encoder_surface_budget = video->gpu_encoder_frame_bytes
+						    ? (size_t)(video->gpu_encoder_pool_budget_bytes /
+							       video->gpu_encoder_frame_bytes)
+						    : 0;
+	if (video->gpu_encoder_surface_budget > MAX_ENCODE_TEXTURES)
+		video->gpu_encoder_surface_budget = MAX_ENCODE_TEXTURES;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return true;
+}
+
+static size_t gpu_encoder_idle_lane_target(struct obs_core_video_mix *video)
+{
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	size_t target = video->gpu_encoder_surface_budget > video->gpu_encoder_source_capacity
+				? video->gpu_encoder_surface_budget - video->gpu_encoder_source_capacity
+				: 0;
+	if (target > GPU_ENCODE_PREALLOCATED_LANE_TEXTURES)
+		target = GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
+	if (target < GPU_ENCODE_LANE_MIN_TEXTURES)
+		target = GPU_ENCODE_LANE_MIN_TEXTURES;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	return target;
+}
+
+static void gpu_encoder_trim_lane_reserve(struct obs_core_video_mix *video, size_t target)
+{
+	struct obs_tex_frame released[MAX_ENCODE_TEXTURES];
+	size_t released_count = 0;
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	size_t available = video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
+	while (available > target && released_count < MAX_ENCODE_TEXTURES) {
+		struct obs_tex_frame frame = {0};
+		deque_pop_front(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+		released[released_count++] = frame;
+		available--;
+		if (video->gpu_encoder_surface_count)
+			video->gpu_encoder_surface_count--;
+		if (video->gpu_encoder_pool_allocated_bytes >= video->gpu_encoder_frame_bytes)
+			video->gpu_encoder_pool_allocated_bytes -= video->gpu_encoder_frame_bytes;
+		else
+			video->gpu_encoder_pool_allocated_bytes = 0;
+		video->gpu_encoder_pool_release_count++;
+	}
+	const uint64_t allocated_after = video->gpu_encoder_pool_allocated_bytes;
+	const uint64_t budget_bytes = video->gpu_encoder_pool_budget_bytes;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	if (!released_count)
+		return;
+
+	obs_enter_graphics();
+	for (size_t i = 0; i < released_count; i++)
+		destroy_gpu_frame(&released[i]);
+	obs_leave_graphics();
+
+	blog(LOG_INFO,
+	     "GPU encoder allocator reclaimed %zu idle lane surface(s); pool now %llu MiB / %llu MiB.",
+	     released_count, (unsigned long long)(allocated_after / (1024ULL * 1024ULL)),
+	     (unsigned long long)(budget_bytes / (1024ULL * 1024ULL)));
+}
+
+static void gpu_encoder_process_trim(struct obs_core_video_mix *video)
+{
+	if (!os_atomic_load_bool(&video->gpu_encoder_pool_trim_requested))
+		return;
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	const bool safe_to_trim =
+		video->gpu_encoder_lanes.num == 0 && video->gpu_encoder_retired_lanes.num == 0 &&
+		os_atomic_load_long(&video->gpu_encoder_active) == 0 && video->gpu_encoder_producers == 0 &&
+		video->gpu_encoder_dispatching == 0 && video->gpu_encoder_queue.size == 0 &&
+		video->gpu_encoder_retired_queue.size == 0;
+	os_atomic_set_bool(&video->gpu_encoder_pool_trim_requested, false);
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	if (!safe_to_trim) {
+		blog(LOG_DEBUG, "GPU encoder pool trim deferred because a lane or source sequence still owns resources.");
+		return;
+	}
+
+	(void)gpu_encoder_refresh_memory_budget(video);
+	gpu_encoder_trim_lane_reserve(video, gpu_encoder_idle_lane_target(video));
+}
+
+static void gpu_encoder_process_growth(struct obs_core_video_mix *video)
+{
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	video->gpu_encoder_allocator_growth_pending = false;
+	const bool active = os_atomic_load_long(&video->gpu_encoder_active) > 0;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	if (!active)
+		return;
+
+	if (!gpu_encoder_refresh_memory_budget(video)) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		video->gpu_encoder_pool_growth_failures++;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return;
+	}
+
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	const uint64_t frame_bytes = video->gpu_encoder_frame_bytes;
+	const bool within_hard_cap =
+		frame_bytes && frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
+		video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes;
+	const bool within_current_budget =
+		frame_bytes && video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
+		within_hard_cap && video->gpu_encoder_pool_allocated_bytes + frame_bytes <=
+					   video->gpu_encoder_pool_budget_bytes;
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+	if (!within_current_budget) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		video->gpu_encoder_pool_growth_budget_denials++;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		return;
+	}
+
+	struct obs_tex_frame frame = {0};
+	obs_enter_graphics();
+	const bool created = create_gpu_lane_frame(video, &frame);
+	obs_leave_graphics();
+	if (!created) {
+		pthread_mutex_lock(&video->gpu_encoder_mutex);
+		video->gpu_encoder_pool_growth_failures++;
+		pthread_mutex_unlock(&video->gpu_encoder_mutex);
+		blog(LOG_WARNING, "GPU encoder allocator could not allocate an additional D3D11 lane surface.");
+		return;
+	}
+
+	bool retained = false;
+	pthread_mutex_lock(&video->gpu_encoder_mutex);
+	const bool still_allowed =
+		os_atomic_load_long(&video->gpu_encoder_active) > 0 &&
+		video->gpu_encoder_surface_count < video->gpu_encoder_surface_budget &&
+		frame_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES &&
+		video->gpu_encoder_pool_allocated_bytes <= GPU_ENCODE_TEXTURE_BUDGET_BYTES - frame_bytes &&
+		video->gpu_encoder_pool_allocated_bytes + frame_bytes <= video->gpu_encoder_pool_budget_bytes;
+	if (still_allowed) {
+		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
+		video->gpu_encoder_surface_count++;
+		video->gpu_encoder_pool_allocated_bytes += frame_bytes;
+		video->gpu_encoder_pool_allocation_count++;
+		video->gpu_encoder_pool_growth_successes++;
+		if (video->gpu_encoder_pool_allocated_bytes > video->gpu_encoder_pool_peak_allocated_bytes)
+			video->gpu_encoder_pool_peak_allocated_bytes = video->gpu_encoder_pool_allocated_bytes;
+		retained = true;
+	} else {
+		video->gpu_encoder_pool_growth_budget_denials++;
+	}
+	pthread_mutex_unlock(&video->gpu_encoder_mutex);
+
+	if (!retained) {
+		obs_enter_graphics();
+		destroy_gpu_frame(&frame);
+		obs_leave_graphics();
+	}
+}
+
+static void *gpu_encoder_allocator_thread(void *data)
+{
+	struct obs_core_video_mix *video = data;
+	os_set_thread_name("obs gpu resource allocator");
+	HANDLE events[4];
+	DWORD event_count = 0;
+	events[event_count++] = (HANDLE)video->gpu_encoder_allocator_stop_event;
+	events[event_count++] = (HANDLE)video->gpu_encoder_allocator_growth_event;
+	events[event_count++] = (HANDLE)video->gpu_encoder_allocator_trim_event;
+	if (video->gpu_encoder_memory_budget_event)
+		events[event_count++] = (HANDLE)video->gpu_encoder_memory_budget_event;
+
+	for (;;) {
+		const DWORD wait = WaitForMultipleObjects(event_count, events, FALSE, INFINITE);
+		if (wait == WAIT_OBJECT_0)
+			break;
+		if (wait == WAIT_OBJECT_0 + 1) {
+			gpu_encoder_process_growth(video);
+		} else if (wait == WAIT_OBJECT_0 + 2) {
+			gpu_encoder_process_trim(video);
+		} else if (video->gpu_encoder_memory_budget_event && wait == WAIT_OBJECT_0 + 3) {
+			(void)gpu_encoder_refresh_memory_budget(video);
+		} else {
+			blog(LOG_ERROR,
+			     "GPU encoder allocator wait failed (%lu); dynamic pool growth is disabled.",
+			     (unsigned long)GetLastError());
+			break;
+		}
+	}
+	return NULL;
+}
+
+static bool gpu_encoder_start_allocator_thread(struct obs_core_video_mix *video)
+{
+	if (!video->gpu_encoder_allocator_growth_event || !video->gpu_encoder_allocator_stop_event ||
+	    !video->gpu_encoder_allocator_trim_event)
+		return false;
+	if (pthread_create(&video->gpu_encoder_allocator_thread, NULL, gpu_encoder_allocator_thread, video) != 0) {
+		blog(LOG_WARNING, "GPU encoder allocator thread could not start; the initial lane reserve remains available.");
+		return false;
+	}
+	video->gpu_encoder_allocator_thread_initialized = true;
+	return true;
+}
+
+static bool gpu_encoder_stop_allocator_thread(struct obs_core_video_mix *video)
+{
+	if (!video->gpu_encoder_allocator_thread_initialized)
+		return true;
+	if (pthread_equal(pthread_self(), video->gpu_encoder_allocator_thread)) {
+		blog(LOG_ERROR, "GPU encoder allocator attempted to join itself.");
+		return false;
+	}
+	SetEvent((HANDLE)video->gpu_encoder_allocator_stop_event);
+	const int result = pthread_join(video->gpu_encoder_allocator_thread, NULL);
+	if (result != 0) {
+		blog(LOG_ERROR, "GPU encoder allocator join failed (%d); retaining its resources.", result);
+		return false;
+	}
+	video->gpu_encoder_allocator_thread_initialized = false;
+	video->gpu_encoder_allocator_growth_pending = false;
+	return true;
+}
+
+static void gpu_encoder_request_lane_growth_locked(struct obs_core_video_mix *video)
+{
+	if (!video->gpu_encoder_allocator_thread_initialized || video->gpu_encoder_allocator_growth_pending ||
+	    os_atomic_load_long(&video->gpu_encoder_active) <= 0 || !video->gpu_encoder_frame_bytes ||
+	    video->gpu_encoder_frame_bytes > GPU_ENCODE_TEXTURE_BUDGET_BYTES ||
+	    video->gpu_encoder_surface_count >= video->gpu_encoder_surface_budget ||
+	    video->gpu_encoder_pool_allocated_bytes > GPU_ENCODE_TEXTURE_BUDGET_BYTES -
+							 video->gpu_encoder_frame_bytes ||
+	    video->gpu_encoder_pool_allocated_bytes + video->gpu_encoder_frame_bytes >
+		    video->gpu_encoder_pool_budget_bytes)
+		return;
+	video->gpu_encoder_allocator_growth_pending = true;
+	video->gpu_encoder_pool_growth_requests++;
+	SetEvent((HANDLE)video->gpu_encoder_allocator_growth_event);
+}
+#endif
+
+void request_gpu_encoder_pool_trim(struct obs_core_video_mix *video)
+{
+#ifdef _WIN32
+	if (!video || !video->gpu_encoder_allocator_thread_initialized ||
+	    !video->gpu_encoder_allocator_trim_event)
+		return;
+	os_atomic_set_bool(&video->gpu_encoder_pool_trim_requested, true);
+	SetEvent((HANDLE)video->gpu_encoder_allocator_trim_event);
+#else
+	UNUSED_PARAMETER(video);
+#endif
+}
+
 #ifdef _WIN32
 static bool return_preallocated_lane_surfaces(struct obs_core_video_mix *video,
 					      struct obs_gpu_encoder_lane *lane)
@@ -1305,6 +1697,17 @@ static bool try_acquire_lane_surface(struct obs_core_video_mix *video, struct ob
 			lane->surface_capacity++;
 			lane->surface_dispatching++;
 			acquired = true;
+#ifdef _WIN32
+			const size_t reserve_remaining =
+				video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame);
+			if (reserve_remaining <= GPU_ENCODE_LANE_GROWTH_LOW_WATERMARK)
+				gpu_encoder_request_lane_growth_locked(video);
+#endif
+		} else {
+#ifdef _WIN32
+			if (*eligible)
+				gpu_encoder_request_lane_growth_locked(video);
+#endif
 		}
 	}
 	pthread_mutex_unlock(&lane->mutex);
@@ -1868,6 +2271,9 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 	}
 	if (!gpu_dispatch_initialize_device(video))
 		goto fail;
+	if (!gpu_dispatch_init_budget_monitor(video))
+		blog(LOG_WARNING,
+		     "DXGI budget notifications are unavailable; the resource allocator will only use the initial lane reserve.");
 
 	uint64_t adapter_budget_bytes = 0;
 	uint64_t current_usage_bytes = 0;
@@ -1879,7 +2285,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 			current_usage_bytes < adapter_budget_bytes ? adapter_budget_bytes - current_usage_bytes : 0;
 		selected_budget_bytes = gpu_encode_select_memory_budget(
 			GPU_ENCODE_TEXTURE_BUDGET_BYTES, adapter_budget_bytes, current_usage_bytes,
-			64ULL * 1024ULL * 1024ULL, true);
+			GPU_ENCODE_MEMORY_RESERVE_BYTES, true);
 		blog(LOG_INFO,
 		     "GPU encoder texture budget: DXGI local budget=%llu MiB usage=%llu MiB headroom=%llu MiB; "
 		     "reserving 64 MiB for OBS rendering/other allocations; encoder pool cap=%llu MiB.",
@@ -1906,19 +2312,24 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		goto fail;
 	}
 	video->gpu_encoder_pool_budget_bytes = (uint64_t)surface_budget * frame_bytes;
+	video->gpu_encoder_frame_bytes = frame_bytes;
+	video->gpu_encoder_pool_allocated_bytes = 0;
+	video->gpu_encoder_pool_peak_allocated_bytes = 0;
+	video->gpu_encoder_pool_allocation_count = 0;
+	video->gpu_encoder_pool_release_count = 0;
+	video->gpu_encoder_pool_growth_requests = 0;
+	video->gpu_encoder_pool_growth_successes = 0;
+	video->gpu_encoder_pool_growth_failures = 0;
+	video->gpu_encoder_pool_growth_budget_denials = 0;
+	video->gpu_encoder_pool_trim_requested = false;
+	video->gpu_encoder_allocator_growth_pending = false;
 
 	/*
-	 * Keep up to sixty-four preallocated surfaces for independent encoder lanes,
-	 * then give every remaining surface to the shared source-frame burst pool.
-	 * Idle lane-reserve surfaces can be borrowed temporarily by the source
-	 * producer, so a 4K source burst is not artificially limited to five
-	 * descriptors while the lane reserve is still unassigned.
+	 * Keep the source working set at eight frames and preallocate only a small
+	 * shared lane reserve. The remaining pool budget is a ceiling for elastic
+	 * growth, not an eager GPU allocation target.
 	 */
-	const size_t lane_capacity =
-		surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN < GPU_ENCODE_PREALLOCATED_LANE_TEXTURES
-			? surface_budget - GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN
-			: GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
-	const size_t source_capacity = surface_budget - lane_capacity;
+	const size_t source_capacity = GPU_ENCODE_SOURCE_TEXTURE_COUNT_MIN;
 
 	video->gpu_encode_stop = false;
 	video->gpu_encode_thread_exited = false;
@@ -1977,6 +2388,8 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 			goto fail;
 		deque_push_back(&video->gpu_encoder_avail_queue, &frame, sizeof(frame));
 		video->gpu_encoder_surface_count++;
+		video->gpu_encoder_pool_allocated_bytes += frame_bytes;
+		video->gpu_encoder_pool_allocation_count++;
 	}
 
 size_t lane_surfaces_created = 0;
@@ -1994,8 +2407,8 @@ size_t lane_surfaces_created = 0;
 		blog(LOG_ERROR, "The GPU retention budget cannot reserve the minimum isolated NVENC lane pool.");
 		goto fail;
 	}
-	deque_reserve(&video->gpu_encoder_lane_avail_queue, preallocated_lane_count);
-	deque_reserve(&video->gpu_encoder_lane_retired_queue, preallocated_lane_count);
+	deque_reserve(&video->gpu_encoder_lane_avail_queue, lane_budget);
+	deque_reserve(&video->gpu_encoder_lane_retired_queue, lane_budget);
 	for (; lane_surfaces_created < preallocated_lane_count; lane_surfaces_created++) {
 		struct obs_tex_frame frame = {0};
 		if (!create_gpu_lane_frame(video, &frame)) {
@@ -2006,7 +2419,10 @@ size_t lane_surfaces_created = 0;
 		}
 		deque_push_back(&video->gpu_encoder_lane_avail_queue, &frame, sizeof(frame));
 		video->gpu_encoder_surface_count++;
+		video->gpu_encoder_pool_allocated_bytes += frame_bytes;
+		video->gpu_encoder_pool_allocation_count++;
 	}
+	video->gpu_encoder_pool_peak_allocated_bytes = video->gpu_encoder_pool_allocated_bytes;
 	if (lane_surfaces_created < GPU_ENCODE_LANE_MIN_TEXTURES) {
 		blog(LOG_ERROR, "The graphics device could not allocate the minimum two shared GPU lane surfaces.");
 		goto fail;
@@ -2015,10 +2431,12 @@ size_t lane_surfaces_created = 0;
 
 	blog(LOG_INFO,
 	     "GPU encoder texture pools: total=%zu source=%zu lane_reserve=%zu preallocated_lane=%zu "
-	     "frame_bytes=%llu pool_bytes=%llu.",
+	     "frame_bytes=%llu allocated_bytes=%llu peak_bytes=%llu budget_bytes=%llu (elastic lane reserve).",
 	     surface_budget, source_capacity,
 	     video->gpu_encoder_lane_avail_queue.size / sizeof(struct obs_tex_frame), lane_surfaces_created,
-	     (unsigned long long)frame_bytes, (unsigned long long)video->gpu_encoder_pool_budget_bytes);
+	     (unsigned long long)frame_bytes, (unsigned long long)video->gpu_encoder_pool_allocated_bytes,
+	     (unsigned long long)video->gpu_encoder_pool_peak_allocated_bytes,
+	     (unsigned long long)video->gpu_encoder_pool_budget_bytes);
 
 	if (os_sem_init(&video->gpu_encode_semaphore, 0) != 0)
 		goto fail;
@@ -2031,6 +2449,11 @@ size_t lane_surfaces_created = 0;
 
 	os_event_signal(video->gpu_encode_inactive);
 	video->gpu_encode_thread_initialized = true;
+#ifdef _WIN32
+	if (!gpu_encoder_start_allocator_thread(video))
+		blog(LOG_WARNING,
+		     "GPU encoder dynamic growth is disabled; the small preallocated lane reserve remains available.");
+#endif
 	return true;
 
 fail:
@@ -2058,6 +2481,7 @@ fail:
 	deque_free(&video->gpu_encoder_retired_queue);
 	deque_free(&video->gpu_encoder_lane_retired_queue);
 #ifdef _WIN32
+	gpu_dispatch_cleanup_budget_monitor(video);
 	if (video->gpu_dispatch_context) {
 		((ID3D11DeviceContext *)video->gpu_dispatch_context)->lpVtbl->Release(
 			(ID3D11DeviceContext *)video->gpu_dispatch_context);
@@ -2082,8 +2506,13 @@ fail:
 
 bool stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 {
-	if (!video->gpu_encode_thread_initialized)
+	if (!video->gpu_encode_thread_initialized) {
+#ifdef _WIN32
+		return gpu_encoder_stop_allocator_thread(video);
+#else
 		return true;
+#endif
+	}
 
 	if (pthread_equal(pthread_self(), video->gpu_encode_thread)) {
 		blog(LOG_ERROR, "GPU fan-out dispatcher attempted to join itself.");
@@ -2106,6 +2535,10 @@ bool stop_gpu_encoding_thread(struct obs_core_video_mix *video)
 	}
 
 	video->gpu_encode_thread_initialized = false;
+#ifdef _WIN32
+	if (!gpu_encoder_stop_allocator_thread(video))
+		return false;
+#endif
 	return true;
 }
 
@@ -2124,7 +2557,9 @@ void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, 
 	     "source_queued=%zu source_retired=%zu lane_reserve_available=%zu lane_retired=%zu loans=%llu "
 	     "preacceptance_drops=%llu coalesced_intervals=%llu accepted_abandoned=%llu "
 	     "fanout_failures=%llu sequence=%llu/%llu dispatching=%zu producers=%zu "
-	     "fanout_us(avg/max)=%llu/%llu.",
+	     "fanout_us(avg/max)=%llu/%llu · pool_MiB(current/peak/cap)=%llu/%llu/%llu "
+	     "DXGI_MiB(budget/usage/headroom)=%llu/%llu/%llu alloc/free=%llu/%llu "
+	     "growth(request/success/fail/denied)=%llu/%llu/%llu/%llu.",
 	     reason ? reason : "snapshot", video->gpu_encoder_surface_budget,
 	     video->gpu_encoder_source_capacity,
 	     video->gpu_encoder_avail_queue.size / sizeof(struct obs_tex_frame),
@@ -2141,13 +2576,25 @@ void log_gpu_encoder_source_pool_stats_locked(struct obs_core_video_mix *video, 
 	     (unsigned long long)video->gpu_encoder_next_sequence,
 	     video->gpu_encoder_dispatching, video->gpu_encoder_producers,
 	     (unsigned long long)fanout_average_us,
-	     (unsigned long long)(video->gpu_encoder_fanout_time_ns_max / 1000));
+	     (unsigned long long)(video->gpu_encoder_fanout_time_ns_max / 1000),
+	     (unsigned long long)(video->gpu_encoder_pool_allocated_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)(video->gpu_encoder_pool_peak_allocated_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)(video->gpu_encoder_pool_budget_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)(video->gpu_encoder_adapter_budget_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)(video->gpu_encoder_adapter_usage_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)(video->gpu_encoder_adapter_headroom_bytes / (1024ULL * 1024ULL)),
+	     (unsigned long long)video->gpu_encoder_pool_allocation_count,
+	     (unsigned long long)video->gpu_encoder_pool_release_count,
+	     (unsigned long long)video->gpu_encoder_pool_growth_requests,
+	     (unsigned long long)video->gpu_encoder_pool_growth_successes,
+	     (unsigned long long)video->gpu_encoder_pool_growth_failures,
+	     (unsigned long long)video->gpu_encoder_pool_growth_budget_denials);
 }
 
 void free_gpu_encoding(struct obs_core_video_mix *video)
 {
-	if (video->gpu_encode_thread_initialized) {
-		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher is still running.");
+	if (video->gpu_encode_thread_initialized || video->gpu_encoder_allocator_thread_initialized) {
+		blog(LOG_ERROR, "Refusing to free GPU encoder resources while the dispatcher or resource allocator is still running.");
 		return;
 	}
 	log_gpu_encoder_source_pool_stats_locked(video, "mix_teardown");
@@ -2179,6 +2626,7 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 #undef free_deque
 
 #ifdef _WIN32
+	gpu_dispatch_cleanup_budget_monitor(video);
 	if (video->gpu_dispatch_context) {
 		((ID3D11DeviceContext *)video->gpu_dispatch_context)->lpVtbl->Release(
 			(ID3D11DeviceContext *)video->gpu_dispatch_context);
@@ -2201,6 +2649,16 @@ void free_gpu_encoding(struct obs_core_video_mix *video)
 	video->gpu_encoder_adapter_usage_bytes = 0;
 	video->gpu_encoder_adapter_headroom_bytes = 0;
 	video->gpu_encoder_pool_budget_bytes = 0;
+	video->gpu_encoder_frame_bytes = 0;
+	video->gpu_encoder_pool_allocated_bytes = 0;
+	video->gpu_encoder_pool_peak_allocated_bytes = 0;
+	video->gpu_encoder_pool_allocation_count = 0;
+	video->gpu_encoder_pool_release_count = 0;
+	video->gpu_encoder_pool_growth_requests = 0;
+	video->gpu_encoder_pool_growth_successes = 0;
+	video->gpu_encoder_pool_growth_failures = 0;
+	video->gpu_encoder_pool_growth_budget_denials = 0;
+	video->gpu_encoder_pool_trim_requested = false;
 	video->gpu_encoder_memory_budget_valid = false;
 	da_free(video->gpu_encoder_lanes);
 	da_free(video->gpu_encoder_retired_lanes);

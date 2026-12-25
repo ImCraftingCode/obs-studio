@@ -474,7 +474,17 @@ struct obs_core_video_mix {
 	uint64_t gpu_encoder_adapter_usage_bytes;
 	uint64_t gpu_encoder_adapter_headroom_bytes;
 	uint64_t gpu_encoder_pool_budget_bytes;
+	uint64_t gpu_encoder_frame_bytes;
+	uint64_t gpu_encoder_pool_allocated_bytes;
+	uint64_t gpu_encoder_pool_peak_allocated_bytes;
+	uint64_t gpu_encoder_pool_allocation_count;
+	uint64_t gpu_encoder_pool_release_count;
+	uint64_t gpu_encoder_pool_growth_requests;
+	uint64_t gpu_encoder_pool_growth_successes;
+	uint64_t gpu_encoder_pool_growth_failures;
+	uint64_t gpu_encoder_pool_growth_budget_denials;
 	bool gpu_encoder_memory_budget_valid;
+	volatile bool gpu_encoder_pool_trim_requested;
 	uint64_t gpu_encoder_fanout_time_ns_total;
 	uint64_t gpu_encoder_fanout_time_ns_max;
 	uint64_t gpu_encoder_fanout_samples;
@@ -495,6 +505,15 @@ struct obs_core_video_mix {
 	void *gpu_dispatch_device;
 	void *gpu_dispatch_context;
 	void *gpu_dispatch_module;
+	void *gpu_dispatch_adapter3;
+	void *gpu_encoder_allocator_growth_event;
+	void *gpu_encoder_allocator_stop_event;
+	void *gpu_encoder_allocator_trim_event;
+	void *gpu_encoder_memory_budget_event;
+	uint32_t gpu_encoder_budget_notification_cookie;
+	pthread_t gpu_encoder_allocator_thread;
+	bool gpu_encoder_allocator_thread_initialized;
+	bool gpu_encoder_allocator_growth_pending;
 #endif
 	volatile bool gpu_encoder_overflowed;
 	volatile bool gpu_encoder_drain_requested;
@@ -1655,6 +1674,7 @@ extern void obs_encoder_remove_output(struct obs_encoder *encoder, struct obs_ou
 extern bool start_gpu_encode(obs_encoder_t *encoder);
 extern void activate_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
+extern void request_gpu_encoder_pool_trim(struct obs_core_video_mix *video);
 extern bool obs_is_gpu_encoder_lane_thread(void);
 extern void obs_gpu_encoder_lane_mark_failure(obs_encoder_t *encoder);
 

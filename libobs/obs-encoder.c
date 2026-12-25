@@ -1568,6 +1568,19 @@ bool obs_encoder_get_video_pipeline_stats(const obs_encoder_t *encoder,
 				: 0;
 			stats->shared_gpu_fanout_max_us = mix->gpu_encoder_fanout_time_ns_max / 1000;
 			stats->shared_gpu_fanout_failures = mix->gpu_encoder_fanout_failures;
+			stats->shared_gpu_memory_budget_valid = mix->gpu_encoder_memory_budget_valid;
+			stats->shared_gpu_pool_allocated_bytes = mix->gpu_encoder_pool_allocated_bytes;
+			stats->shared_gpu_pool_peak_allocated_bytes = mix->gpu_encoder_pool_peak_allocated_bytes;
+			stats->shared_gpu_pool_budget_bytes = mix->gpu_encoder_pool_budget_bytes;
+			stats->shared_gpu_adapter_budget_bytes = mix->gpu_encoder_adapter_budget_bytes;
+			stats->shared_gpu_adapter_usage_bytes = mix->gpu_encoder_adapter_usage_bytes;
+			stats->shared_gpu_adapter_headroom_bytes = mix->gpu_encoder_adapter_headroom_bytes;
+			stats->shared_gpu_pool_allocation_count = mix->gpu_encoder_pool_allocation_count;
+			stats->shared_gpu_pool_release_count = mix->gpu_encoder_pool_release_count;
+			stats->shared_gpu_pool_growth_requests = mix->gpu_encoder_pool_growth_requests;
+			stats->shared_gpu_pool_growth_successes = mix->gpu_encoder_pool_growth_successes;
+			stats->shared_gpu_pool_growth_failures = mix->gpu_encoder_pool_growth_failures;
+			stats->shared_gpu_pool_growth_budget_denials = mix->gpu_encoder_pool_growth_budget_denials;
 
 			struct obs_gpu_encoder_lane *lane = encoder->gpu_lane;
 			stats->lane_snapshot_valid = true;
