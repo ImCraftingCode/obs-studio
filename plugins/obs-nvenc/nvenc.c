@@ -2067,6 +2067,41 @@ static uint64_t nvenc_timing_average_us(uint64_t total_ns, uint64_t samples)
 	return samples ? total_ns / samples / 1000 : 0;
 }
 
+static const uint64_t nvenc_queue_wait_bucket_upper_us[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS - 1] = {
+	100, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000, 256000, 512000, 1024000,
+};
+
+static void nvenc_record_queue_wait_sample(uint64_t *histogram, uint64_t elapsed_ns)
+{
+	for (size_t i = 0; i < NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS - 1; i++) {
+		if (elapsed_ns <= nvenc_queue_wait_bucket_upper_us[i] * 1000) {
+			histogram[i]++;
+			return;
+		}
+	}
+	histogram[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS - 1]++;
+}
+
+/* Returns the upper bound of the percentile bucket; the final bucket is an open-ended tail. */
+static uint64_t nvenc_queue_wait_percentile_bucket_us(const uint64_t *histogram, uint64_t samples,
+						       uint64_t percentile_permille)
+{
+	if (!samples)
+		return 0;
+
+	const uint64_t target = (samples * percentile_permille + 999) / 1000;
+	uint64_t cumulative = 0;
+	for (size_t i = 0; i < NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS; i++) {
+		cumulative += histogram[i];
+		if (cumulative >= target) {
+			if (i == NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS - 1)
+				return nvenc_queue_wait_bucket_upper_us[i - 1] + 1;
+			return nvenc_queue_wait_bucket_upper_us[i];
+		}
+	}
+	return nvenc_queue_wait_bucket_upper_us[NVENC_QUEUE_WAIT_HISTOGRAM_BUCKETS - 2] + 1;
+}
+
 static bool nvenc_get_video_pipeline_stats(void *data, struct obs_encoder_video_pipeline_stats *stats)
 {
 	struct nvenc_data *enc = data;
@@ -2195,7 +2230,8 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "completion_errors=%llu bitstream_locks=%llu empty_outputs=%llu packets_produced=%llu bytes_produced=%llu "
 	     "packets_delivered=%llu bytes_delivered=%llu buffers_queued=%d queued_requests=%zu output_pending=%u "
 	     "output_failed=%s retention_failed=%s submit_queue_peak=%llu buffers_queued_peak=%llu "
-	     "timing_us(avg/max): queue_dispatch=%llu/%llu(%llu) capacity_wait=%llu/%llu(%llu) "
+	     "timing_us(avg/max): queue_wait=%llu/%llu(%llu) queue_wait_bucket_us(p50/p95/p99)=%llu/%llu/%llu "
+	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) "
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
 	     "submit_to_completion=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
@@ -2238,10 +2274,20 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)nvenc_timing_average_us(stats.queue_dispatch_ns_total, stats.queue_dispatch_samples),
 	     (unsigned long long)(stats.queue_dispatch_ns_max / 1000),
 	     (unsigned long long)stats.queue_dispatch_samples,
+	     (unsigned long long)nvenc_queue_wait_percentile_bucket_us(stats.queue_wait_histogram,
+										 stats.queue_dispatch_samples, 500),
+	     (unsigned long long)nvenc_queue_wait_percentile_bucket_us(stats.queue_wait_histogram,
+										 stats.queue_dispatch_samples, 950),
+	     (unsigned long long)nvenc_queue_wait_percentile_bucket_us(stats.queue_wait_histogram,
+										 stats.queue_dispatch_samples, 990),
 	     (unsigned long long)nvenc_timing_average_us(stats.submit_capacity_wait_ns_total,
 							 stats.submit_capacity_wait_samples),
 	     (unsigned long long)(stats.submit_capacity_wait_ns_max / 1000),
 	     (unsigned long long)stats.submit_capacity_wait_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.input_surface_wait_ns_total,
+							 stats.input_surface_wait_samples),
+	     (unsigned long long)(stats.input_surface_wait_ns_max / 1000),
+	     (unsigned long long)stats.input_surface_wait_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.worker_to_submit_ns_total,
 							 stats.worker_to_submit_samples),
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
@@ -3451,7 +3497,13 @@ static void *nvenc_submission_thread(void *data)
 						size_t input_surface_index = SIZE_MAX;
 						if (!nvenc_find_free_input_slot_locked(enc, &input_surface_index)) {
 							enc->pipeline_stats.input_slots_unavailable++;
+							const uint64_t surface_wait_start_ns = os_gettime_ns();
 							pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
+							const uint64_t surface_wait_ns = os_gettime_ns() - surface_wait_start_ns;
+							enc->pipeline_stats.input_surface_wait_ns_total += surface_wait_ns;
+							if (surface_wait_ns > enc->pipeline_stats.input_surface_wait_ns_max)
+								enc->pipeline_stats.input_surface_wait_ns_max = surface_wait_ns;
+							enc->pipeline_stats.input_surface_wait_samples++;
 							continue;
 						}
 						enc->submit_queue.array[0].input_surface_index = input_surface_index;
@@ -3839,6 +3891,8 @@ static void *nvenc_submission_thread(void *data)
 				if (queue_dispatch_ns > enc->pipeline_stats.queue_dispatch_ns_max)
 					enc->pipeline_stats.queue_dispatch_ns_max = queue_dispatch_ns;
 				enc->pipeline_stats.queue_dispatch_samples++;
+				nvenc_record_queue_wait_sample(enc->pipeline_stats.queue_wait_histogram,
+						       queue_dispatch_ns);
 
 				const uint64_t worker_to_submit_ns = worker_submit_complete_ns - request.worker_start_ns;
 				enc->pipeline_stats.worker_to_submit_ns_total += worker_to_submit_ns;
