@@ -22,18 +22,6 @@ static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char 
 /* ------------------------------------------------------------------------- */
 /* D3D11 Context/Device management                                           */
 
-static HANDLE get_lib(struct nvenc_data *enc, const char *lib)
-{
-	HMODULE mod = GetModuleHandleA(lib);
-	if (mod)
-		return mod;
-
-	mod = LoadLibraryA(lib);
-	if (!mod)
-		error("Failed to load %s", lib);
-	return mod;
-}
-
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
@@ -43,92 +31,41 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	if (enc->force_copy_shared_input)
 		info("Diagnostic override OBS_NVENC_FORCE_COPY_INPUT=1: bypassing direct NVENC shared-texture registration.");
 
-	HMODULE d3d11 = get_lib(enc, "D3D11.dll");
-	PFN_D3D11_CREATE_DEVICE create_device;
-	IDXGIDevice *dxgi_device = NULL;
-	IDXGIAdapter *adapter = NULL;
-	ID3D11Device *obs_device;
-	ID3D11Device *device = NULL;
-	ID3D11DeviceContext *context = NULL;
-	ID3D11Multithread *multithread = NULL;
-	HRESULT hr;
-
-	if (!d3d11)
-		return false;
-
-	create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11, "D3D11CreateDevice");
-	if (!create_device) {
-		error("Failed to load D3D11CreateDevice");
-		return false;
-	}
-
-	/* Create the encoder device on the same adapter that OBS renders on. */
-	obs_enter_graphics();
-	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11) {
-		obs_leave_graphics();
-		error("OBS is not using the Direct3D 11 graphics device");
-		return false;
-	}
-
-	obs_device = (ID3D11Device *)gs_get_device_obj();
-	if (!obs_device) {
-		obs_leave_graphics();
-		error("Failed to retrieve the OBS Direct3D 11 device");
-		return false;
-	}
-
-	hr = obs_device->lpVtbl->QueryInterface(obs_device, &IID_IDXGIDevice, (void **)&dxgi_device);
-	if (SUCCEEDED(hr) && dxgi_device)
-		hr = dxgi_device->lpVtbl->GetAdapter(dxgi_device, &adapter);
-	else if (SUCCEEDED(hr))
-		hr = E_NOINTERFACE;
-
-	if (dxgi_device)
-		dxgi_device->lpVtbl->Release(dxgi_device);
-	obs_leave_graphics();
-
-	if (FAILED(hr) || !adapter) {
-		if (adapter)
-			adapter->lpVtbl->Release(adapter);
-		if (FAILED(hr))
-			error_hr("Failed to retrieve the OBS rendering adapter");
-		else
-			error("OBS rendering adapter query returned no adapter");
-		return false;
-	}
-
-	hr = create_device(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL,
-			   &context);
-	adapter->lpVtbl->Release(adapter);
-	if (FAILED(hr) || !device || !context) {
-		if (context)
-			context->lpVtbl->Release(context);
-		if (device)
-			device->lpVtbl->Release(device);
-		if (FAILED(hr))
-			error_hr("D3D11CreateDevice failed");
-		else
-			error("D3D11CreateDevice returned incomplete device interfaces");
-		return false;
-	}
-
 	/*
-	 * NVENC's DirectX bitstream lock/unlock path can use the same immediate
-	 * context internally while the GPU-encode worker issues CopyResource.
-	 * D3D11 immediate-context multithread protection is disabled by default;
-	 * enable it before opening the NVENC session so those independent workers
-	 * cannot concurrently enter the same device context.
+	 * The libobs dispatcher and NVENC must use the same D3D11 device for
+	 * lane-texture keyed-mutex ownership. A second device on the same adapter
+	 * can open the resource and pass its own mutex probe, yet fail to observe
+	 * the dispatcher's next hand-off on affected drivers.
+	 *
+	 * libobs returns an AddRef'd device that remains valid until this backend
+	 * releases it. Its immediate context is already multithread protected by
+	 * the dispatcher before the device is exposed.
 	 */
-	hr = context->lpVtbl->QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread);
+	ID3D11Device *device = (ID3D11Device *)obs_encoder_get_gpu_d3d11_device(enc->encoder);
+	if (!device) {
+		error("The libobs GPU dispatcher D3D11 device is unavailable for NVENC.");
+		return false;
+	}
+
+	ID3D11DeviceContext *context = NULL;
+	device->lpVtbl->GetImmediateContext(device, &context);
+	if (!context) {
+		device->lpVtbl->Release(device);
+		error("The shared GPU dispatcher device did not provide an immediate context.");
+		return false;
+	}
+
+	ID3D11Multithread *multithread = NULL;
+	HRESULT hr = context->lpVtbl->QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread);
 	if (FAILED(hr) || !multithread) {
 		if (multithread)
 			multithread->lpVtbl->Release(multithread);
 		context->lpVtbl->Release(context);
 		device->lpVtbl->Release(device);
 		if (FAILED(hr))
-			error_hr("Failed to query D3D11 multithread protection");
+			error_hr("Failed to query shared D3D11 multithread protection");
 		else
-			error("D3D11 multithread protection query returned no interface");
+			error("Shared D3D11 multithread protection query returned no interface");
 		return false;
 	}
 
@@ -138,11 +75,11 @@ bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 	if (!multithread_protected) {
 		context->lpVtbl->Release(context);
 		device->lpVtbl->Release(device);
-		error("D3D11 immediate-context multithread protection could not be enabled");
+		error("Shared D3D11 immediate-context multithread protection could not be verified");
 		return false;
 	}
 
-	info("Enabled D3D11 immediate-context multithread protection for NVENC worker concurrency.");
+	info("Using the libobs GPU dispatcher D3D11 device for NVENC; keyed-mutex hand-offs now remain on one device.");
 	enc->device = device;
 	enc->context = context;
 	return true;

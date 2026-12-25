@@ -76,6 +76,30 @@ static void gpu_dispatch_release_texture(struct obs_tex_frame *frame)
 	}
 }
 
+void *obs_encoder_get_gpu_d3d11_device(obs_encoder_t *encoder)
+{
+#ifdef _WIN32
+	if (!encoder || !encoder->media)
+		return NULL;
+
+	struct obs_core_video_mix *video = get_mix_for_video(encoder->media);
+	if (!video)
+		return NULL;
+
+	pthread_mutex_lock(&video->gpu_encoder_lifecycle_mutex);
+	ID3D11Device *device = (ID3D11Device *)video->gpu_dispatch_device;
+	if (device && !video->gpu_encoder_teardown)
+		device->lpVtbl->AddRef(device);
+	else
+		device = NULL;
+	pthread_mutex_unlock(&video->gpu_encoder_lifecycle_mutex);
+	return device;
+#else
+	UNUSED_PARAMETER(encoder);
+	return NULL;
+#endif
+}
+
 static bool gpu_dispatch_initialize_device(struct obs_core_video_mix *video)
 {
 	HMODULE module = LoadLibraryA("D3D11.dll");
@@ -138,9 +162,38 @@ static bool gpu_dispatch_initialize_device(struct obs_core_video_mix *video)
 		return false;
 	}
 
+	/*
+	 * NVENC encoder sessions share this device and its immediate context with
+	 * the dispatcher. Protect the context before any encoder can retain the
+	 * device; D3D11 immediate-context protection is disabled by default.
+	 */
+	ID3D11Multithread *multithread = NULL;
+	hr = context->lpVtbl->QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread);
+	if (FAILED(hr) || !multithread) {
+		if (multithread)
+			multithread->lpVtbl->Release(multithread);
+		context->lpVtbl->Release(context);
+		device->lpVtbl->Release(device);
+		FreeLibrary(module);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not query D3D11 multithread protection (0x%08lX).",
+		     (unsigned long)hr);
+		return false;
+	}
+	multithread->lpVtbl->SetMultithreadProtected(multithread, TRUE);
+	const BOOL multithread_protected = multithread->lpVtbl->GetMultithreadProtected(multithread);
+	multithread->lpVtbl->Release(multithread);
+	if (!multithread_protected) {
+		context->lpVtbl->Release(context);
+		device->lpVtbl->Release(device);
+		FreeLibrary(module);
+		blog(LOG_ERROR, "GPU encoder dispatcher could not enable D3D11 immediate-context multithread protection.");
+		return false;
+	}
+
 	video->gpu_dispatch_module = module;
 	video->gpu_dispatch_device = device;
 	video->gpu_dispatch_context = context;
+	blog(LOG_INFO, "GPU encoder dispatcher D3D11 device is multithread protected and available to NVENC sessions.");
 	return true;
 }
 

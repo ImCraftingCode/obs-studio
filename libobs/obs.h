@@ -2478,6 +2478,15 @@ EXPORT void obs_encoder_set_audio(obs_encoder_t *encoder, audio_t *audio);
 EXPORT video_t *obs_encoder_video(const obs_encoder_t *encoder);
 
 /**
+ * Returns an AddRef'd ID3D11Device as an opaque pointer for Windows GPU texture
+ * encoders. The device is shared with the libobs GPU encoder dispatcher so
+ * keyed-mutex hand-offs use one D3D11 device. The caller must call Release on
+ * the returned COM interface. Returns NULL when no D3D11 GPU dispatcher exists.
+ * On non-Windows platforms, always returns NULL.
+ */
+EXPORT void *obs_encoder_get_gpu_d3d11_device(obs_encoder_t *encoder);
+
+/**
  * Returns the parent video output context used with this encoder, or NULL if not
  * a video context. Used when an FPS divisor is set, where the original video
  * context would not otherwise be gettable.
