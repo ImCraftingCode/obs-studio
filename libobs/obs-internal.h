@@ -332,6 +332,8 @@ struct obs_tex_frame {
 	int count;
 	bool released;
 	bool sync_error_logged;
+	/* True while a shared source descriptor temporarily borrows an unused lane-reserve texture. */
+	bool lane_reserve_loan;
 	/* Used only by encoders opting into completion-backed GPU texture leases. */
 	bool lease_callback_pending;
 	bool lease_released;
@@ -414,6 +416,8 @@ struct obs_task_info {
 	void *param;
 };
 
+#define OBS_GPU_ENCODER_LANE_MIN_TEXTURES 2
+
 struct obs_core_video_mix {
 	struct obs_view *view;
 	struct obs_canvas *canvas;
@@ -477,6 +481,8 @@ struct obs_core_video_mix {
 	uint64_t gpu_encoder_fanout_failures;
 	/* Source frames rejected before acceptance because the shared source pool had no credit. */
 	uint64_t gpu_encoder_source_backpressure_drops;
+	uint64_t gpu_encoder_source_coalesced_intervals;
+	uint64_t gpu_encoder_source_lane_reserve_loans;
 	uint64_t gpu_encoder_source_backpressure_last_ns;
 	/* Accepted source intervals lost when the shared source texture handoff fails. */
 	uint64_t gpu_encoder_source_frames_abandoned;
