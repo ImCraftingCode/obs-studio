@@ -4452,7 +4452,7 @@ static void nvenc_mark_sync_outputs_ready(struct nvenc_data *enc)
 	const uint32_t processing = enc->output_processing ? 1U : 0U;
 	enc->output_pending = (uint32_t)enc->buffers_queued - processing;
 	if (enc->output_pending)
-		pthread_cond_signal(&enc->output_cond);
+		pthread_cond_signal(&enc->completion_cond);
 	pthread_mutex_unlock(&enc->output_mutex);
 }
 
@@ -4490,6 +4490,7 @@ static bool nvenc_send_eos(struct nvenc_data *enc)
 	}
 
 	enc->submit_eos_requested = true;
+	pthread_cond_signal(&enc->submit_cond);
 	pthread_cond_broadcast(&enc->output_cond);
 	while (!enc->eos_sent && !enc->output_failed)
 		pthread_cond_wait(&enc->output_cond, &enc->output_mutex);
@@ -4867,7 +4868,7 @@ static void *nvenc_iterative_measure_thread(void *data)
 		pthread_mutex_lock(&enc->output_mutex);
 		if (!enc->iterative_flushing && !enc->submit_stop && !enc->output_failed) {
 			enc->iterative_progress_requested = true;
-			pthread_cond_signal(&enc->output_cond);
+			pthread_cond_signal(&enc->submit_cond);
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
@@ -6332,12 +6333,12 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 			enc->pipeline_stats.buffers_queued_peak = (uint64_t)enc->buffers_queued;
 		if (enc->async_enabled) {
 			enc->output_pending++;
-			pthread_cond_signal(&enc->output_cond);
+			pthread_cond_signal(&enc->completion_cond);
 		} else if (err == NV_ENC_SUCCESS) {
 			const uint32_t processing = enc->output_processing ? 1U : 0U;
 			enc->output_pending = (uint32_t)enc->buffers_queued - processing;
 			if (enc->output_pending)
-				pthread_cond_signal(&enc->output_cond);
+				pthread_cond_signal(&enc->completion_cond);
 		}
 		pthread_mutex_unlock(&enc->output_mutex);
 	}
