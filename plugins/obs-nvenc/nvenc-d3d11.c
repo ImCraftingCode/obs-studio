@@ -812,7 +812,8 @@ static HRESULT d3d11_acquire_keyed_mutex(IDXGIKeyedMutex *mutex, UINT64 key,
 }
 
 static void d3d11_record_timing(struct nvenc_data *enc, uint64_t *total_ns, uint64_t *max_ns,
-				 uint64_t *samples, uint64_t elapsed_ns, uint32_t keyed_mutex_timeouts)
+				 uint64_t *samples, uint64_t *histogram, uint64_t elapsed_ns,
+				 uint32_t keyed_mutex_timeouts)
 {
 	if (!enc || !enc->output_sync_initialized)
 		return;
@@ -822,6 +823,7 @@ static void d3d11_record_timing(struct nvenc_data *enc, uint64_t *total_ns, uint
 	if (elapsed_ns > *max_ns)
 		*max_ns = elapsed_ns;
 	(*samples)++;
+	nvenc_record_latency_histogram(histogram, elapsed_ns);
 	enc->pipeline_stats.keyed_mutex_timeouts += keyed_mutex_timeouts;
 	pthread_mutex_unlock(&enc->output_mutex);
 }
@@ -891,7 +893,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	const uint64_t texture_lookup_ns = os_gettime_ns() - texture_lookup_start_ns;
 	d3d11_record_timing(enc, &enc->pipeline_stats.external_texture_lookup_ns_total,
 			    &enc->pipeline_stats.external_texture_lookup_ns_max,
-			    &enc->pipeline_stats.external_texture_lookup_ns_samples, texture_lookup_ns, 0);
+			    &enc->pipeline_stats.external_texture_lookup_ns_samples,
+			    enc->pipeline_stats.external_texture_lookup_histogram, texture_lookup_ns, 0);
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		*next_key = lock_key;
@@ -909,7 +912,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	hr = d3d11_acquire_keyed_mutex(km, lock_key, &keyed_mutex_timeouts, &keyed_mutex_wait_ns);
 	d3d11_record_timing(enc, &enc->pipeline_stats.keyed_mutex_wait_ns_total,
 			    &enc->pipeline_stats.keyed_mutex_wait_ns_max,
-			    &enc->pipeline_stats.keyed_mutex_wait_ns_samples, keyed_mutex_wait_ns,
+			    &enc->pipeline_stats.keyed_mutex_wait_ns_samples,
+			    enc->pipeline_stats.keyed_mutex_wait_histogram, keyed_mutex_wait_ns,
 			    keyed_mutex_timeouts);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
@@ -982,7 +986,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		const uint64_t registration_ns = os_gettime_ns() - registration_start_ns;
 		d3d11_record_timing(enc, &enc->pipeline_stats.external_registration_ns_total,
 				    &enc->pipeline_stats.external_registration_ns_max,
-				    &enc->pipeline_stats.external_registration_ns_samples, registration_ns, 0);
+				    &enc->pipeline_stats.external_registration_ns_samples,
+				    enc->pipeline_stats.external_registration_histogram, registration_ns, 0);
 	}
 	if (direct_input_registered) {
 		pthread_mutex_lock(&enc->output_mutex);
