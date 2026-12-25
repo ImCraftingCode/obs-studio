@@ -2490,10 +2490,12 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall);
 
 	info("NVENC route/failure accounting: D3D11_direct=%llu D3D11_copy=%llu OpenGL_direct=%llu OpenGL_staged=%llu "
-	     "registration_fallback=%llu external_map_failures=%llu input_release_failures=%llu "
-	     "bitstream_lock_failures=%llu bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
+	     "CPU_staged_immediate=%llu CPU_staged_deferred=%llu registration_fallback=%llu "
+	     "external_map_failures=%llu input_release_failures=%llu bitstream_lock_failures=%llu "
+	     "bitstream_unlock_failures=%llu correlated_slow_frames=%u.",
 	     (unsigned long long)stats.direct_input_requests, (unsigned long long)stats.copy_fallback_requests,
 	     (unsigned long long)stats.opengl_direct_requests, (unsigned long long)stats.opengl_staged_requests,
+	     (unsigned long long)stats.cpu_staged_immediate_requests, (unsigned long long)stats.cpu_staged_deferred_requests,
 	     (unsigned long long)stats.direct_registration_fallbacks,
 	     (unsigned long long)stats.external_input_map_failures, (unsigned long long)stats.input_release_failures,
 	     (unsigned long long)stats.bitstream_lock_failures, (unsigned long long)stats.bitstream_unlock_failures,
@@ -3578,6 +3580,10 @@ static bool nvenc_queue_input_internal(struct nvenc_data *enc, size_t input_surf
 		enc->pipeline_stats.opengl_direct_requests++;
 	else if (request.telemetry.input_route == 4)
 		enc->pipeline_stats.opengl_staged_requests++;
+	else if (request.telemetry.input_route == 5)
+		enc->pipeline_stats.cpu_staged_immediate_requests++;
+	else if (request.telemetry.input_route == 6)
+		enc->pipeline_stats.cpu_staged_deferred_requests++;
 	if (!has_input_surface)
 		enc->pipeline_stats.deferred_frames_queued++;
 	if (enc->submit_queue.num > enc->pipeline_stats.submit_queue_depth_peak)

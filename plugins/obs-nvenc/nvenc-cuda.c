@@ -827,6 +827,9 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 	if (!enc || !frame || !packet || !received_packet)
 		return false;
 	*received_packet = false;
+	struct nvenc_frame_telemetry frame_telemetry = {0};
+	frame_telemetry.pts = frame->pts;
+	frame_telemetry.callback_start_ns = os_gettime_ns();
 
 	/* This callback runs on the video-IO producer. It may copy the transient
 	 * source frame into a bounded pinned slot, but it must not perform CUDA
@@ -841,7 +844,11 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 		return false;
 	}
 
-	if (!cuda_stage_frame(enc, frame, staging_surface_index)) {
+	const uint64_t source_copy_start_ns = os_gettime_ns();
+	const bool staged = cuda_stage_frame(enc, frame, staging_surface_index);
+	frame_telemetry.source_copy_call_ns = os_gettime_ns() - source_copy_start_ns;
+	frame_telemetry.input_route = input_surface_available ? 5 : 6;
+	if (!staged) {
 		nvenc_release_staging_slot(enc, staging_surface_index);
 		if (input_surface_available)
 			nvenc_release_input_slot(enc, input_surface_index);
@@ -851,8 +858,8 @@ bool cuda_encode(void *data, struct encoder_frame *frame, struct encoder_packet 
 
 	if (input_surface_available)
 		return nvenc_queue_input_staged(enc, input_surface_index, staging_surface_index, frame->pts,
-						packet, received_packet);
+						&frame_telemetry, packet, received_packet);
 
-	return nvenc_queue_input_staged_deferred(enc, staging_surface_index, frame->pts, packet,
-					 received_packet);
+	return nvenc_queue_input_staged_deferred(enc, staging_surface_index, frame->pts,
+						 &frame_telemetry, packet, received_packet);
 }

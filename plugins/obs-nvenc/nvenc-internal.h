@@ -185,6 +185,7 @@ struct nvenc_pipeline_stats {
 	uint32_t slow_frame_count;
 	uint64_t direct_input_requests, copy_fallback_requests, direct_registration_fallbacks;
 	uint64_t opengl_direct_requests, opengl_staged_requests;
+	uint64_t cpu_staged_immediate_requests, cpu_staged_deferred_requests;
 	uint64_t external_input_map_failures, input_release_failures;
 	uint64_t bitstream_lock_failures, bitstream_unlock_failures;
 	uint64_t submit_queue_depth_peak;
