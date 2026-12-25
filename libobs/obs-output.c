@@ -2299,6 +2299,41 @@ static void interleave_packets(void *data, struct encoder_packet *packet, struct
 		}
 		output->interleaver_rejected_packets++;
 		output->interleaver_rejected_bytes += packet->size;
+		if (signal_interleaver_overflow) {
+			const struct encoder_packet *oldest =
+				output->interleaved_packets.num ? &output->interleaved_packets.array[0] : NULL;
+			const struct encoder_packet *newest = output->interleaved_packets.num
+								      ? &output->interleaved_packets.array[
+										output->interleaved_packets.num - 1]
+								      : NULL;
+			blog(LOG_ERROR,
+			     "Output '%s': interleaver state at overflow: incoming=%s track=%zu dts=%" PRId64
+			     " dts_usec=%" PRId64 " size=%zu; retained=%zu packets/%zu bytes; "
+			     "oldest=%s track=%zu dts_usec=%" PRId64 "; newest=%s track=%zu dts_usec=%" PRId64 ".",
+			     output->context.name, packet->type == OBS_ENCODER_VIDEO ? "video" : "audio",
+			     packet->track_idx, packet->dts, packet->dts_usec, packet->size,
+			     output->interleaved_packets.num, output->interleaved_packet_bytes,
+			     oldest ? (oldest->type == OBS_ENCODER_VIDEO ? "video" : "audio") : "none",
+			     oldest ? oldest->track_idx : 0, oldest ? oldest->dts_usec : INT64_MIN,
+			     newest ? (newest->type == OBS_ENCODER_VIDEO ? "video" : "audio") : "none",
+			     newest ? newest->track_idx : 0, newest ? newest->dts_usec : INT64_MIN);
+			for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+				if (output->video_encoders[i]) {
+					blog(LOG_ERROR,
+					     "Output '%s': video track %zu encoder='%s' received=%s highest_dts_usec=%" PRId64 ".",
+					     output->context.name, i, obs_encoder_get_name(output->video_encoders[i]),
+					     output->received_video[i] ? "true" : "false", output->highest_video_ts[i]);
+				}
+			}
+			for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
+				if (output->audio_encoders[i]) {
+					blog(LOG_ERROR,
+					     "Output '%s': audio track %zu encoder='%s' highest_dts_usec=%" PRId64 ".",
+					     output->context.name, i, obs_encoder_get_name(output->audio_encoders[i]),
+					     output->highest_audio_ts[i]);
+				}
+			}
+		}
 		pthread_mutex_unlock(&output->interleaved_mutex);
 
 		/* Delayed capture transfers packet ownership to this callback. */
@@ -2925,8 +2960,13 @@ static inline void stop_audio_encoders(obs_output_t *output, encoded_callback_t 
 {
 	for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; i++) {
 		obs_encoder_t *audio = output->audio_encoders[i];
-		if (audio)
-			obs_encoder_stop(audio, encoded_callback, output);
+		if (!audio)
+			continue;
+		blog(LOG_INFO, "Output '%s': beginning drain of audio encoder '%s' (track %zu).",
+		     output->context.name, obs_encoder_get_name(audio), i);
+		obs_encoder_stop(audio, encoded_callback, output);
+		blog(LOG_INFO, "Output '%s': audio encoder '%s' (track %zu) drain returned.",
+		     output->context.name, obs_encoder_get_name(audio), i);
 	}
 }
 
@@ -2934,8 +2974,13 @@ static inline void stop_video_encoders(obs_output_t *output, encoded_callback_t 
 {
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *video = output->video_encoders[i];
-		if (video)
-			obs_encoder_stop(video, encoded_callback, output);
+		if (!video)
+			continue;
+		blog(LOG_INFO, "Output '%s': beginning drain of video encoder '%s' (track %zu).",
+		     output->context.name, obs_encoder_get_name(video), i);
+		obs_encoder_stop(video, encoded_callback, output);
+		blog(LOG_INFO, "Output '%s': video encoder '%s' (track %zu) drain returned.",
+		     output->context.name, obs_encoder_get_name(video), i);
 	}
 }
 
