@@ -2247,7 +2247,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "timing_us(avg/max): queue_wait=%llu/%llu(%llu) queue_wait_bucket_us(p50/p95/p99)=%llu/%llu/%llu "
 	     "queue_wait_idle_at_enqueue=%llu/%llu(%llu) queue_wait_busy_or_blocked=%llu/%llu(%llu) "
 	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) iterative_progress=%llu/%llu(%llu) "
-	     "worker_to_submit=%llu/%llu(%llu) encode_base_pre_api=%llu/%llu(%llu) "
+	     "worker_to_submit=%llu/%llu(%llu) worker_wall_max_cycles=%llu encode_base_pre_api=%llu/%llu(%llu) "
 	     "encode_base_post_api=%llu/%llu(%llu) encode_base_mutex_wait=%llu/%llu(%llu) "
 	     "submission_worker_cycles=%llu/%llu(%llu) "
 	     "surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
@@ -2325,6 +2325,7 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.worker_to_submit_samples),
 	     (unsigned long long)(stats.worker_to_submit_ns_max / 1000),
 	     (unsigned long long)stats.worker_to_submit_samples,
+	     (unsigned long long)stats.worker_to_submit_cycles_at_max_wall,
 	     (unsigned long long)nvenc_timing_average_us(stats.encode_base_pre_api_ns_total,
 								 stats.encode_base_pre_api_ns_samples),
 	     (unsigned long long)(stats.encode_base_pre_api_ns_max / 1000),
@@ -4026,8 +4027,11 @@ static void *nvenc_submission_thread(void *data)
 
 				const uint64_t worker_to_submit_ns = worker_submit_complete_ns - request.worker_start_ns;
 				enc->pipeline_stats.worker_to_submit_ns_total += worker_to_submit_ns;
-				if (worker_to_submit_ns > enc->pipeline_stats.worker_to_submit_ns_max)
+				if (worker_to_submit_ns > enc->pipeline_stats.worker_to_submit_ns_max) {
 					enc->pipeline_stats.worker_to_submit_ns_max = worker_to_submit_ns;
+					enc->pipeline_stats.worker_to_submit_cycles_at_max_wall =
+						submission_worker_cycles_valid ? submission_worker_cycles : 0;
+				}
 				enc->pipeline_stats.worker_to_submit_samples++;
 				if (submission_worker_cycles_valid) {
 					enc->pipeline_stats.submission_worker_cycles_total += submission_worker_cycles;
