@@ -328,6 +328,7 @@ struct obs_tex_frame {
 	uint64_t timestamp;
 	uint64_t lock_key;
 	uint64_t sequence;
+	uint64_t queued_ns; /* Monotonic timestamp set when the frame enters an encoder lane queue. */
 	int count;
 	bool released;
 	bool sync_error_logged;
@@ -383,6 +384,15 @@ struct obs_gpu_encoder_lane {
 	uint64_t worker_service_time_ns_total;
 	uint64_t worker_service_time_ns_max;
 	uint64_t worker_service_time_samples;
+	uint64_t queue_wait_ns_total;
+	uint64_t queue_wait_ns_max;
+	uint64_t queue_wait_samples;
+	uint64_t queue_wait_over_1ms;
+	uint64_t queue_wait_over_4ms;
+	uint64_t queue_wait_over_16ms;
+	uint64_t dispatch_copy_ns_total;
+	uint64_t dispatch_copy_ns_max;
+	uint64_t dispatch_copy_samples;
 	uint64_t dispatch_failures;
 	uint64_t queue_saturations;
 	uint64_t callback_failures;
