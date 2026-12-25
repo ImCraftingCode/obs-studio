@@ -340,12 +340,11 @@ static void gpu_dispatch_cleanup_budget_monitor(struct obs_core_video_mix *video
 	IDXGIAdapter3 *adapter3 = (IDXGIAdapter3 *)video->gpu_dispatch_adapter3;
 	if (adapter3) {
 		if (video->gpu_encoder_budget_notification_cookie) {
-			HRESULT hr = adapter3->lpVtbl->UnregisterVideoMemoryBudgetChangeNotification(
+			/* IDXGIAdapter3::UnregisterVideoMemoryBudgetChangeNotification returns
+			 * void; unlike RegisterVideoMemoryBudgetChangeNotificationEvent it
+			 * has no HRESULT to inspect. */
+			adapter3->lpVtbl->UnregisterVideoMemoryBudgetChangeNotification(
 				adapter3, video->gpu_encoder_budget_notification_cookie);
-			if (FAILED(hr))
-				blog(LOG_WARNING,
-				     "GPU encoder allocator could not unregister its DXGI budget notification (0x%08lX).",
-				     (unsigned long)hr);
 			video->gpu_encoder_budget_notification_cookie = 0;
 		}
 		adapter3->lpVtbl->Release(adapter3);
