@@ -56,6 +56,7 @@ struct mp4_record_item {
 	bool packet_muxed;
 	bool has_chapter_tick;
 	uint64_t chapter_cts;
+	uint64_t queued_ns;
 	struct encoder_packet packet;
 };
 
@@ -105,6 +106,19 @@ struct mp4_output {
 	size_t record_queue_peak_count;
 	size_t record_queue_peak_bytes;
 	size_t record_retained_peak_bytes;
+	uint64_t record_queue_wait_ns_total;
+	uint64_t record_queue_wait_ns_max;
+	uint64_t record_queue_wait_samples;
+	uint64_t record_queue_wait_over_1ms;
+	uint64_t record_queue_wait_over_4ms;
+	uint64_t record_queue_wait_over_16ms;
+	uint64_t record_worker_process_ns_total;
+	uint64_t record_worker_process_ns_max;
+	uint64_t record_worker_process_samples;
+	uint64_t mux_submit_ns_total;
+	uint64_t mux_submit_ns_max;
+	uint64_t mux_submit_samples;
+	uint64_t mux_submit_failures;
 	size_t audio_queue_packets, audio_queue_bytes;
 	size_t audio_in_flight_packets, audio_in_flight_bytes;
 	uint64_t audio_packets_queued, audio_bytes_queued;
@@ -302,6 +316,7 @@ static enum mp4_record_queue_result mp4_record_queue_packet(struct mp4_output *o
 	item.queue_accounted = true;
 	item.packet_ref_owned = true;
 	item.has_chapter_tick = has_chapter_tick;
+	item.queued_ns = os_gettime_ns();
 	item.chapter_cts = chapter_cts;
 	obs_encoder_packet_ref(&item.packet, packet);
 
@@ -1076,6 +1091,31 @@ static bool mp4_output_start(void *data)
 	out->record_queue_peak_count = 0;
 	out->record_queue_peak_bytes = 0;
 	out->record_retained_peak_bytes = 0;
+	out->record_queue_wait_ns_total = 0;
+	out->record_queue_wait_ns_max = 0;
+	out->record_queue_wait_samples = 0;
+	out->record_queue_wait_over_1ms = 0;
+	out->record_queue_wait_over_4ms = 0;
+	out->record_queue_wait_over_16ms = 0;
+	out->record_worker_process_ns_total = 0;
+	out->record_worker_process_ns_max = 0;
+	out->record_worker_process_samples = 0;
+	out->mux_submit_ns_total = 0;
+	out->mux_submit_ns_max = 0;
+	out->mux_submit_samples = 0;
+	out->mux_submit_failures = 0;
+	out->video_queue_packets = 0;
+	out->video_queue_bytes = 0;
+	out->video_in_flight_packets = 0;
+	out->video_in_flight_bytes = 0;
+	out->video_packets_queued = 0;
+	out->video_bytes_queued = 0;
+	out->video_packets_submitted_to_muxer = 0;
+	out->video_bytes_submitted_to_muxer = 0;
+	out->video_packets_discarded = 0;
+	out->video_bytes_discarded = 0;
+	out->video_packets_rejected = 0;
+	out->video_bytes_rejected = 0;
 	out->audio_queue_packets = 0;
 	out->audio_queue_bytes = 0;
 	out->audio_in_flight_packets = 0;
@@ -1309,7 +1349,18 @@ static void push_back_packet(struct mp4_output *out, struct mp4_record_item *ite
 static inline bool submit_packet(struct mp4_output *out, struct mp4_record_item *item)
 {
 	struct encoder_packet *pkt = &item->packet;
-	if (mp4_mux_submit_packet(out->muxer, pkt) != MP4_MUX_SUBMIT_SUCCESS)
+	const uint64_t mux_submit_start_ns = os_gettime_ns();
+	const bool mux_submit_success = mp4_mux_submit_packet(out->muxer, pkt) == MP4_MUX_SUBMIT_SUCCESS;
+	const uint64_t mux_submit_ns = os_gettime_ns() - mux_submit_start_ns;
+	pthread_mutex_lock(&out->record_queue_mutex);
+	out->mux_submit_ns_total += mux_submit_ns;
+	if (mux_submit_ns > out->mux_submit_ns_max)
+		out->mux_submit_ns_max = mux_submit_ns;
+	out->mux_submit_samples++;
+	if (!mux_submit_success)
+		out->mux_submit_failures++;
+	pthread_mutex_unlock(&out->record_queue_mutex);
+	if (!mux_submit_success)
 		return false;
 
 	pthread_mutex_lock(&out->mutex);
@@ -1515,6 +1566,14 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	uint64_t audio_queued, audio_queued_bytes, audio_muxed, audio_muxed_bytes;
 	uint64_t audio_discarded, audio_discarded_bytes, audio_rejected, audio_rejected_bytes;
 	size_t audio_queue_pending, audio_queue_pending_bytes, audio_in_flight, audio_in_flight_bytes;
+	uint64_t video_queued, video_queued_bytes, video_muxed, video_muxed_bytes;
+	uint64_t video_discarded, video_discarded_bytes, video_rejected, video_rejected_bytes;
+	size_t video_queue_pending, video_queue_pending_bytes, video_in_flight, video_in_flight_bytes;
+	uint64_t queue_wait_ns_total, queue_wait_ns_max, queue_wait_samples;
+	uint64_t queue_wait_over_1ms, queue_wait_over_4ms, queue_wait_over_16ms;
+	uint64_t worker_process_ns_total, worker_process_ns_max, worker_process_samples;
+	uint64_t mux_submit_ns_total, mux_submit_ns_max, mux_submit_samples, mux_submit_failures;
+	size_t record_queue_peak_packets, record_queue_peak_bytes, retained_peak_bytes;
 	pthread_mutex_lock(&out->record_queue_mutex);
 	audio_queued = out->audio_packets_queued;
 	audio_queued_bytes = out->audio_bytes_queued;
@@ -1528,6 +1587,34 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	audio_queue_pending_bytes = out->audio_queue_bytes;
 	audio_in_flight = out->audio_in_flight_packets;
 	audio_in_flight_bytes = out->audio_in_flight_bytes;
+	video_queued = out->video_packets_queued;
+	video_queued_bytes = out->video_bytes_queued;
+	video_muxed = out->video_packets_submitted_to_muxer;
+	video_muxed_bytes = out->video_bytes_submitted_to_muxer;
+	video_discarded = out->video_packets_discarded;
+	video_discarded_bytes = out->video_bytes_discarded;
+	video_rejected = out->video_packets_rejected;
+	video_rejected_bytes = out->video_bytes_rejected;
+	video_queue_pending = out->video_queue_packets;
+	video_queue_pending_bytes = out->video_queue_bytes;
+	video_in_flight = out->video_in_flight_packets;
+	video_in_flight_bytes = out->video_in_flight_bytes;
+	queue_wait_ns_total = out->record_queue_wait_ns_total;
+	queue_wait_ns_max = out->record_queue_wait_ns_max;
+	queue_wait_samples = out->record_queue_wait_samples;
+	queue_wait_over_1ms = out->record_queue_wait_over_1ms;
+	queue_wait_over_4ms = out->record_queue_wait_over_4ms;
+	queue_wait_over_16ms = out->record_queue_wait_over_16ms;
+	worker_process_ns_total = out->record_worker_process_ns_total;
+	worker_process_ns_max = out->record_worker_process_ns_max;
+	worker_process_samples = out->record_worker_process_samples;
+	mux_submit_ns_total = out->mux_submit_ns_total;
+	mux_submit_ns_max = out->mux_submit_ns_max;
+	mux_submit_samples = out->mux_submit_samples;
+	mux_submit_failures = out->mux_submit_failures;
+	record_queue_peak_packets = out->record_queue_peak_count;
+	record_queue_peak_bytes = out->record_queue_peak_bytes;
+	retained_peak_bytes = out->record_retained_peak_bytes;
 	pthread_mutex_unlock(&out->record_queue_mutex);
 	blog(LOG_INFO,
 	     "[%s output: '%s'] Audio packet summary: queued=%" PRIu64 " queued_bytes=%" PRIu64
@@ -1539,6 +1626,27 @@ static void mp4_record_finish(struct mp4_output *out, int stop_code)
 	     audio_queued, audio_queued_bytes, audio_muxed, audio_muxed_bytes,
 	     audio_discarded, audio_discarded_bytes, audio_rejected, audio_rejected_bytes,
 	     audio_queue_pending, audio_queue_pending_bytes, audio_in_flight, audio_in_flight_bytes);
+	info("Video packet summary: queued=%" PRIu64 " queued_bytes=%" PRIu64
+	     " submitted_to_muxer=%" PRIu64 " submitted_bytes=%" PRIu64
+	     " discarded=%" PRIu64 " discarded_bytes=%" PRIu64
+	     " rejected=%" PRIu64 " rejected_bytes=%" PRIu64
+	     " queue_pending=%zu queue_pending_bytes=%zu in_flight=%zu in_flight_bytes=%zu.",
+	     video_queued, video_queued_bytes, video_muxed, video_muxed_bytes,
+	     video_discarded, video_discarded_bytes, video_rejected, video_rejected_bytes,
+	     video_queue_pending, video_queue_pending_bytes, video_in_flight, video_in_flight_bytes);
+	info("Recording worker timing_us(avg/max): queue_wait=%llu/%llu samples=%llu over_1ms=%llu over_4ms=%llu "
+	     "over_16ms=%llu packet_process=%llu/%llu(%llu) mux_submit=%llu/%llu(%llu) mux_failures=%llu "
+	     "queue_peak=%zu packets/%zu bytes retained_peak=%zu bytes.",
+	     (unsigned long long)(queue_wait_samples ? queue_wait_ns_total / queue_wait_samples / 1000 : 0),
+	     (unsigned long long)(queue_wait_ns_max / 1000), (unsigned long long)queue_wait_samples,
+	     (unsigned long long)queue_wait_over_1ms, (unsigned long long)queue_wait_over_4ms,
+	     (unsigned long long)queue_wait_over_16ms,
+	     (unsigned long long)(worker_process_samples ? worker_process_ns_total / worker_process_samples / 1000 : 0),
+	     (unsigned long long)(worker_process_ns_max / 1000), (unsigned long long)worker_process_samples,
+	     (unsigned long long)(mux_submit_samples ? mux_submit_ns_total / mux_submit_samples / 1000 : 0),
+	     (unsigned long long)(mux_submit_ns_max / 1000), (unsigned long long)mux_submit_samples,
+	     (unsigned long long)mux_submit_failures, record_queue_peak_packets, record_queue_peak_bytes,
+	     retained_peak_bytes);
 
 	if (out->muxer) {
 		bool finalise_success = mp4_mux_finalise(out->muxer);
@@ -1643,6 +1751,20 @@ static void *mp4_record_worker_thread(void *data)
 			out->record_queue_bytes -= item.byte_size;
 			out->record_queue_in_flight_count++;
 			out->record_queue_in_flight_bytes += item.byte_size;
+			if (item.queued_ns) {
+				const uint64_t dequeue_ns = os_gettime_ns();
+				const uint64_t queue_wait_ns = dequeue_ns >= item.queued_ns ? dequeue_ns - item.queued_ns : 0;
+				out->record_queue_wait_ns_total += queue_wait_ns;
+				if (queue_wait_ns > out->record_queue_wait_ns_max)
+					out->record_queue_wait_ns_max = queue_wait_ns;
+				out->record_queue_wait_samples++;
+				if (queue_wait_ns > 1000000ULL)
+					out->record_queue_wait_over_1ms++;
+				if (queue_wait_ns > 4000000ULL)
+					out->record_queue_wait_over_4ms++;
+				if (queue_wait_ns > 16000000ULL)
+					out->record_queue_wait_over_16ms++;
+			}
 			if (item.packet.type == OBS_ENCODER_AUDIO) {
 				if (out->audio_queue_packets)
 					out->audio_queue_packets--;
@@ -1681,9 +1803,20 @@ static void *mp4_record_worker_thread(void *data)
 			mp4_record_begin_shutdown(out, stop_code, false);
 
 		if (have_item) {
-			if (!discard_item && !mp4_record_process_packet(out, &item)) {
-				warn("The recording worker could not submit a packet to the MP4/MOV muxer.");
-				mp4_record_request_failure(out, OBS_OUTPUT_ERROR);
+			if (!discard_item) {
+				const uint64_t process_start_ns = os_gettime_ns();
+				const bool process_success = mp4_record_process_packet(out, &item);
+				const uint64_t process_ns = os_gettime_ns() - process_start_ns;
+				pthread_mutex_lock(&out->record_queue_mutex);
+				out->record_worker_process_ns_total += process_ns;
+				if (process_ns > out->record_worker_process_ns_max)
+					out->record_worker_process_ns_max = process_ns;
+				out->record_worker_process_samples++;
+				pthread_mutex_unlock(&out->record_queue_mutex);
+				if (!process_success) {
+					warn("The recording worker could not submit a packet to the MP4/MOV muxer.");
+					mp4_record_request_failure(out, OBS_OUTPUT_ERROR);
+				}
 			}
 
 			mp4_record_item_release(out, &item);
