@@ -1043,16 +1043,11 @@ static bool gpu_encoder_refresh_memory_budget(struct obs_core_video_mix *video)
 
 static size_t gpu_encoder_idle_lane_target(struct obs_core_video_mix *video)
 {
-	pthread_mutex_lock(&video->gpu_encoder_mutex);
-	size_t target = video->gpu_encoder_surface_budget > video->gpu_encoder_source_capacity
-				? video->gpu_encoder_surface_budget - video->gpu_encoder_source_capacity
-				: 0;
-	if (target > GPU_ENCODE_PREALLOCATED_LANE_TEXTURES)
-		target = GPU_ENCODE_PREALLOCATED_LANE_TEXTURES;
-	if (target < GPU_ENCODE_LANE_MIN_TEXTURES)
-		target = GPU_ENCODE_LANE_MIN_TEXTURES;
-	pthread_mutex_unlock(&video->gpu_encoder_mutex);
-	return target;
+	/* Keep only the minimum two lane surfaces while idle. The eight source
+	 * surfaces remain the mix's baseline working set; additional lane surfaces
+	 * are re-created on demand by the allocator when a recording needs them. */
+	UNUSED_PARAMETER(video);
+	return GPU_ENCODE_LANE_MIN_TEXTURES;
 }
 
 static void gpu_encoder_trim_lane_reserve(struct obs_core_video_mix *video, size_t target)
