@@ -593,6 +593,10 @@ static void *gpu_encoder_lane_thread(void *data)
 				struct encoder_texture texture = {0};
 				texture.handle = frame.handle;
 				texture.lease_id = async_texture_release ? frame.sequence : 0;
+#ifdef _WIN32
+				texture.d3d11_texture = frame.dispatch_texture;
+				texture.d3d11_keyed_mutex = frame.dispatch_mutex;
+#endif
 				if (!encoder->info.texture_handle_only) {
 					texture.tex[0] = frame.tex;
 					texture.tex[1] = frame.tex_uv;

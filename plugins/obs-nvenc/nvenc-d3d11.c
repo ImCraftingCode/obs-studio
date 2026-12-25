@@ -363,17 +363,33 @@ bool d3d11_free_textures(struct nvenc_data *enc)
 
 static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr);
 
-static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t handle,
+static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, const struct encoder_texture *texture,
 					     IDXGIKeyedMutex **km_out, size_t *index_out)
 {
-	ID3D11Device *device = enc->device;
-	IDXGIKeyedMutex *km;
-	ID3D11Texture2D *input_tex;
-	HRESULT hr;
+	if (!enc || !texture || texture->handle == GS_INVALID_HANDLE)
+		return NULL;
+
+	const uint32_t handle = texture->handle;
+	ID3D11Texture2D *native_texture = (ID3D11Texture2D *)texture->d3d11_texture;
+	IDXGIKeyedMutex *native_mutex = (IDXGIKeyedMutex *)texture->d3d11_keyed_mutex;
+	if (!!native_texture != !!native_mutex) {
+		error("libobs supplied an incomplete native D3D11 texture/mutex interface pair.");
+		return NULL;
+	}
 
 	for (size_t i = 0; i < enc->input_textures.num; i++) {
 		struct handle_tex *ht = &enc->input_textures.array[i];
 		if (ht->handle == handle) {
+			/*
+			 * A handle maps to one stable lane surface for the lifetime of the
+			 * video mix. Refuse to silently swap the resource or mutex interface
+			 * underneath an NVENC registration.
+			 */
+			if ((native_texture && ht->tex != native_texture) || (native_mutex && ht->km != native_mutex)) {
+				error("Native D3D11 interface identity changed for cached shared handle 0x%08lX.",
+				      (unsigned long)handle);
+				return NULL;
+			}
 			*km_out = ht->km;
 			if (index_out)
 				*index_out = i;
@@ -381,27 +397,49 @@ static ID3D11Texture2D *get_tex_from_handle(struct nvenc_data *enc, uint32_t han
 		}
 	}
 
-	hr = device->lpVtbl->OpenSharedResource(device, (HANDLE)(uintptr_t)handle, &IID_ID3D11Texture2D, &input_tex);
-	if (FAILED(hr)) {
-		error_hr("OpenSharedResource failed");
-		return NULL;
-	}
+	ID3D11Texture2D *input_tex = native_texture;
+	IDXGIKeyedMutex *km = native_mutex;
+	if (input_tex && km) {
+		/*
+		 * Use the exact resource and keyed-mutex interfaces already opened by
+		 * the dispatcher. Independently reopening the shared handle from the
+		 * same ID3D11Device gave NVENC a second interface pair for one surface.
+		 */
+		input_tex->lpVtbl->AddRef(input_tex);
+		km->lpVtbl->AddRef(km);
+	} else {
+		/*
+		 * Compatibility fallback for legacy texture callbacks that only carry
+		 * a shared handle. The PR3 async NVENC path receives the native pair.
+		 */
+		HRESULT hr = enc->device->lpVtbl->OpenSharedResource(
+			enc->device, (HANDLE)(uintptr_t)handle, &IID_ID3D11Texture2D, (void **)&input_tex);
+		if (FAILED(hr) || !input_tex) {
+			if (input_tex)
+				input_tex->lpVtbl->Release(input_tex);
+			error_hr("OpenSharedResource failed");
+			return NULL;
+		}
 
-	hr = input_tex->lpVtbl->QueryInterface(input_tex, &IID_IDXGIKeyedMutex, &km);
-	if (FAILED(hr)) {
-		error_hr("QueryInterface(IDXGIKeyedMutex) failed");
-		input_tex->lpVtbl->Release(input_tex);
-		return NULL;
+		hr = input_tex->lpVtbl->QueryInterface(input_tex, &IID_IDXGIKeyedMutex, (void **)&km);
+		if (FAILED(hr) || !km) {
+			if (km)
+				km->lpVtbl->Release(km);
+			input_tex->lpVtbl->Release(input_tex);
+			error_hr("QueryInterface(IDXGIKeyedMutex) failed");
+			return NULL;
+		}
 	}
 
 	input_tex->lpVtbl->SetEvictionPriority(input_tex, DXGI_RESOURCE_PRIORITY_MAXIMUM);
-
 	*km_out = km;
 
 	struct handle_tex new_ht = {.handle = handle, .tex = input_tex, .km = km};
 	da_push_back(enc->input_textures, &new_ht);
 	if (index_out)
 		*index_out = enc->input_textures.num - 1;
+	blog(LOG_INFO, "NVENC retained libobs D3D11 resource interfaces: handle=0x%08lX texture=%p keyed_mutex=%p.",
+	     (unsigned long)handle, (void *)input_tex, (void *)km);
 	return input_tex;
 }
 
@@ -850,7 +888,7 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
-	input_tex = get_tex_from_handle(enc, texture->handle, &km, &external_texture_index);
+	input_tex = get_tex_from_handle(enc, texture, &km, &external_texture_index);
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		*next_key = lock_key;

@@ -275,6 +275,15 @@ struct encoder_texture {
 	 * the input texture.
 	 */
 	uint64_t lease_id;
+	/**
+	 * Borrowed native D3D11 interfaces for the same opened resource used by
+	 * libobs's GPU dispatcher. They are valid for the lifetime of this input
+	 * lease. A plugin retaining either interface beyond the callback must
+	 * AddRef it and Release that reference after its registration is removed.
+	 * These are NULL outside the Windows D3D11 GPU-texture path.
+	 */
+	void *d3d11_texture;
+	void *d3d11_keyed_mutex;
 };
 
 /**
