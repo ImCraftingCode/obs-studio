@@ -37,6 +37,8 @@ The Windows NVENC texture encoders opt into the appended `async_texture_release`
 
 For compatible ordinary NVENC input, the existing lane D3D11 texture is registered directly with NVENC. The path requires matching encoder dimensions and native NV12 or P010 format. It removes the additional lane-to-private-input GPU copy. If the resource is incompatible, the previous copy/deferred-input path remains available. Iterative encoding deliberately retains its private input path because one source frame can be submitted repeatedly across candidate states.
 
+For D3D11 hand-off diagnosis, launching OBS with OBS_NVENC_FORCE_COPY_INPUT=1 bypasses direct registration and forces the existing private-input GPU-copy path. This is a temporary comparison switch, not the default or a performance recommendation. The first two keyed-mutex returns also log a same-device AcquireSync/ReleaseSync probe using the just-published key; compare that result with the dispatcher-side acquisition immediately afterwards.
+
 The ownership sequence is:
 
 1. The lane worker acquires the texture's keyed mutex and queues an input request to the NVENC submission worker.

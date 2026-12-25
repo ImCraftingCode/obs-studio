@@ -6,6 +6,8 @@
 #include <media-io/video-io.h>
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <d3d11_4.h>
 
@@ -35,6 +37,11 @@ static HANDLE get_lib(struct nvenc_data *enc, const char *lib)
 bool d3d11_init(struct nvenc_data *enc, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(settings);
+
+	const char *force_copy_env = getenv("OBS_NVENC_FORCE_COPY_INPUT");
+	enc->force_copy_shared_input = force_copy_env && strcmp(force_copy_env, "1") == 0;
+	if (enc->force_copy_shared_input)
+		info("Diagnostic override OBS_NVENC_FORCE_COPY_INPUT=1: bypassing direct NVENC shared-texture registration.");
 
 	HMODULE d3d11 = get_lib(enc, "D3D11.dll");
 	PFN_D3D11_CREATE_DEVICE create_device;
@@ -602,6 +609,29 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 	const HRESULT hr = mutex->lpVtbl->ReleaseSync(mutex, next_key);
 	if (hr == S_OK)
 		input->keyed_mutex_acquired = false;
+
+	HRESULT probe_acquire_hr = S_FALSE;
+	HRESULT probe_release_hr = S_FALSE;
+	if (hr == S_OK && trace) {
+		/*
+		 * Before returning the core lease, verify that the same NVENC-device
+		 * mutex interface can reacquire the exact key it just published. The
+		 * probe returns the same key, so it does not advance the hand-off.
+		 */
+		probe_acquire_hr = mutex->lpVtbl->AcquireSync(mutex, next_key, 0);
+		if (probe_acquire_hr == S_OK) {
+			input->keyed_mutex_acquired = true;
+			probe_release_hr = mutex->lpVtbl->ReleaseSync(mutex, next_key);
+			if (probe_release_hr == S_OK)
+				input->keyed_mutex_acquired = false;
+		}
+		blog(probe_acquire_hr == S_OK && probe_release_hr == S_OK ? LOG_INFO : LOG_WARNING,
+		     "NVENC D3D11 same-device keyed-mutex handoff probe: texture=%zu key=%llu "
+		     "AcquireSync=0x%08lX ReleaseSync=0x%08lX.",
+		     external_texture_index, (unsigned long long)next_key,
+		     (unsigned long)probe_acquire_hr, (unsigned long)probe_release_hr);
+	}
+
 	if (trace) {
 		blog(hr == S_OK ? LOG_INFO : LOG_ERROR,
 		     "NVENC D3D11 keyed-mutex ReleaseSync: texture=%zu lease=%llu key=%llu result=0x%08lX "
@@ -613,6 +643,11 @@ static bool d3d11_return_keyed_mutex(struct nvenc_data *enc, size_t external_tex
 
 	if (hr != S_OK) {
 		d3d11_report_keyed_mutex_failure(enc, operation, hr);
+		return false;
+	}
+	if (probe_acquire_hr == S_OK && probe_release_hr != S_OK) {
+		d3d11_report_keyed_mutex_failure(enc, "ReleaseSync after same-device handoff probe",
+					 probe_release_hr);
 		return false;
 	}
 	return true;
@@ -955,7 +990,8 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * encoding deliberately keeps the private-copy path: one source frame is
 	 * submitted multiple times while its candidate states are evaluated.
 	 */
-	if (!enc->iterative_enabled && d3d11_register_external_input(enc, external_texture_index)) {
+	if (!enc->iterative_enabled && !enc->force_copy_shared_input &&
+	    d3d11_register_external_input(enc, external_texture_index)) {
 		pthread_mutex_lock(&enc->output_mutex);
 		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
 		const bool available = !input->busy;

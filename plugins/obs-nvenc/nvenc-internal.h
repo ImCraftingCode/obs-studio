@@ -294,6 +294,8 @@ struct nvenc_data {
 	pthread_t output_thread;
 #ifdef _WIN32
 	HANDLE output_stop_event;
+	/* Diagnostic override: use the private NVENC copy path instead of direct shared input. */
+	bool force_copy_shared_input;
 #endif
 	int64_t packet_timebase_num;
 
