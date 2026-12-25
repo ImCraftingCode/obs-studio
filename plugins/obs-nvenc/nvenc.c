@@ -2248,9 +2248,11 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 	     "queue_wait_idle_at_enqueue=%llu/%llu(%llu) queue_wait_busy_or_blocked=%llu/%llu(%llu) "
 	     "capacity_wait=%llu/%llu(%llu) input_surface_wait=%llu/%llu(%llu) iterative_progress=%llu/%llu(%llu) "
 	     "worker_to_submit=%llu/%llu(%llu) surface_wait_call=%llu/%llu(%llu) input_map_call=%llu/%llu(%llu) "
-	     "external_input_map_call=%llu/%llu(%llu) "
+	     "external_input_map_call=%llu/%llu(%llu) texture_lookup=%llu/%llu(%llu) "
+	     "keyed_mutex_wait=%llu/%llu(%llu) external_registration=%llu/%llu(%llu) "
 	     "d3d11_copy_call=%llu/%llu(%llu) queue_to_submit=%llu/%llu(%llu) encode_picture_call=%llu/%llu(%llu) "
-	     "submit_to_completion=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
+	     "submit_to_completion=%llu/%llu(%llu) completion_worker_delay=%llu/%llu(%llu) "
+	     "completion_event_wait=%llu/%llu(%llu) bitstream_lock_call=%llu/%llu(%llu) "
 	     "output_processing=%llu/%llu(%llu) retention_wait=%llu/%llu(%llu)",
 	     async_enabled ? "true" : "false",
 	     (unsigned long long)stats.input_callbacks,
@@ -2332,6 +2334,18 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.external_input_map_call_samples),
 	     (unsigned long long)(stats.external_input_map_call_ns_max / 1000),
 	     (unsigned long long)stats.external_input_map_call_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.external_texture_lookup_ns_total,
+								 stats.external_texture_lookup_ns_samples),
+	     (unsigned long long)(stats.external_texture_lookup_ns_max / 1000),
+	     (unsigned long long)stats.external_texture_lookup_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.keyed_mutex_wait_ns_total,
+								 stats.keyed_mutex_wait_ns_samples),
+	     (unsigned long long)(stats.keyed_mutex_wait_ns_max / 1000),
+	     (unsigned long long)stats.keyed_mutex_wait_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.external_registration_ns_total,
+								 stats.external_registration_ns_samples),
+	     (unsigned long long)(stats.external_registration_ns_max / 1000),
+	     (unsigned long long)stats.external_registration_ns_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.d3d11_copy_call_ns_total,
 							 stats.d3d11_copy_call_samples),
 	     (unsigned long long)(stats.d3d11_copy_call_ns_max / 1000),
@@ -2348,6 +2362,14 @@ static void nvenc_log_pipeline_stats(struct nvenc_data *enc)
 							 stats.submit_to_completion_samples),
 	     (unsigned long long)(stats.submit_to_completion_ns_max / 1000),
 	     (unsigned long long)stats.submit_to_completion_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.completion_worker_delay_ns_total,
+								 stats.completion_worker_delay_ns_samples),
+	     (unsigned long long)(stats.completion_worker_delay_ns_max / 1000),
+	     (unsigned long long)stats.completion_worker_delay_ns_samples,
+	     (unsigned long long)nvenc_timing_average_us(stats.completion_event_wait_ns_total,
+								 stats.completion_event_wait_ns_samples),
+	     (unsigned long long)(stats.completion_event_wait_ns_max / 1000),
+	     (unsigned long long)stats.completion_event_wait_ns_samples,
 	     (unsigned long long)nvenc_timing_average_us(stats.bitstream_lock_call_ns_total,
 							 stats.bitstream_lock_call_samples),
 	     (unsigned long long)(stats.bitstream_lock_call_ns_max / 1000),
@@ -4132,7 +4154,11 @@ static void *nvenc_output_thread(void *data)
 
 		bool completion_signalled = false;
 		bool completion_latency_valid = false;
+		bool completion_worker_delay_valid = false;
+		bool completion_event_wait_valid = false;
 		uint64_t completion_latency_ns = 0;
+		uint64_t completion_worker_delay_ns = 0;
+		uint64_t completion_event_wait_ns = 0;
 #ifdef _WIN32
 		if (enc->async_enabled) {
 			const size_t waited_bitstream_index = enc->cur_bitstream;
@@ -4140,7 +4166,10 @@ static void *nvenc_output_thread(void *data)
 			const size_t waited_input_surface_index = bs->input_surface_index;
 			/* Give shutdown priority if completion and stop become signalled together. */
 			HANDLE wait_handles[2] = {enc->output_stop_event, bs->completion_event};
+			const uint64_t completion_wait_start_ns = os_gettime_ns();
+			const uint64_t submitted_ns = bs->submitted_ns;
 			DWORD wait_result = WaitForMultipleObjects(2, wait_handles, FALSE, 20000);
+			const uint64_t completion_wait_end_ns = os_gettime_ns();
 			if (wait_result == WAIT_OBJECT_0) {
 				pthread_mutex_lock(&enc->output_mutex);
 				enc->output_processing = false;
@@ -4206,8 +4235,12 @@ static void *nvenc_output_thread(void *data)
 				break;
 			}
 			completion_signalled = true;
-			if (bs->submitted_ns) {
-				completion_latency_ns = os_gettime_ns() - bs->submitted_ns;
+			completion_event_wait_ns = completion_wait_end_ns - completion_wait_start_ns;
+			completion_event_wait_valid = true;
+			if (submitted_ns && completion_wait_start_ns >= submitted_ns) {
+				completion_worker_delay_ns = completion_wait_start_ns - submitted_ns;
+				completion_worker_delay_valid = true;
+				completion_latency_ns = completion_wait_end_ns - submitted_ns;
 				completion_latency_valid = true;
 			}
 		}
@@ -4221,6 +4254,18 @@ static void *nvenc_output_thread(void *data)
 				if (completion_latency_ns > enc->pipeline_stats.submit_to_completion_ns_max)
 					enc->pipeline_stats.submit_to_completion_ns_max = completion_latency_ns;
 				enc->pipeline_stats.submit_to_completion_samples++;
+			}
+			if (completion_worker_delay_valid) {
+				enc->pipeline_stats.completion_worker_delay_ns_total += completion_worker_delay_ns;
+				if (completion_worker_delay_ns > enc->pipeline_stats.completion_worker_delay_ns_max)
+					enc->pipeline_stats.completion_worker_delay_ns_max = completion_worker_delay_ns;
+				enc->pipeline_stats.completion_worker_delay_ns_samples++;
+			}
+			if (completion_event_wait_valid) {
+				enc->pipeline_stats.completion_event_wait_ns_total += completion_event_wait_ns;
+				if (completion_event_wait_ns > enc->pipeline_stats.completion_event_wait_ns_max)
+					enc->pipeline_stats.completion_event_wait_ns_max = completion_event_wait_ns;
+				enc->pipeline_stats.completion_event_wait_ns_samples++;
 			}
 		}
 		const bool stopping = enc->output_stop || enc->output_failed;

@@ -784,12 +784,14 @@ void d3d11_retire_external_inputs(struct nvenc_data *enc)
  * scheduling delays are not confused with resource corruption. The shared
  * dispatcher, render thread and UI never wait here.
  */
-static HRESULT d3d11_acquire_keyed_mutex(IDXGIKeyedMutex *mutex, UINT64 key)
+static HRESULT d3d11_acquire_keyed_mutex(IDXGIKeyedMutex *mutex, UINT64 key,
+						 uint32_t *timeout_count, uint64_t *elapsed_ns)
 {
 	const uint64_t start_ns = os_gettime_ns();
 	const uint64_t maximum_wait_ns = UINT64_C(5000000000);
 	const uint32_t maximum_attempts = 100;
 	uint32_t attempts = 0;
+	uint32_t timeouts = 0;
 	HRESULT hr;
 
 	do {
@@ -797,11 +799,31 @@ static HRESULT d3d11_acquire_keyed_mutex(IDXGIKeyedMutex *mutex, UINT64 key)
 		attempts++;
 		if (nvenc_d3d11_classify_keyed_mutex_result((uint32_t)hr) !=
 		    NVENC_D3D11_KEYED_MUTEX_TIMEOUT)
-			return hr;
+			break;
+		timeouts++;
 	} while (nvenc_d3d11_keyed_mutex_retryable((uint32_t)hr, attempts, maximum_attempts) &&
 		 os_gettime_ns() - start_ns < maximum_wait_ns);
 
+	if (timeout_count)
+		*timeout_count = timeouts;
+	if (elapsed_ns)
+		*elapsed_ns = os_gettime_ns() - start_ns;
 	return hr;
+}
+
+static void d3d11_record_timing(struct nvenc_data *enc, uint64_t *total_ns, uint64_t *max_ns,
+				 uint64_t *samples, uint64_t elapsed_ns, uint32_t keyed_mutex_timeouts)
+{
+	if (!enc || !enc->output_sync_initialized)
+		return;
+
+	pthread_mutex_lock(&enc->output_mutex);
+	*total_ns += elapsed_ns;
+	if (elapsed_ns > *max_ns)
+		*max_ns = elapsed_ns;
+	(*samples)++;
+	enc->pipeline_stats.keyed_mutex_timeouts += keyed_mutex_timeouts;
+	pthread_mutex_unlock(&enc->output_mutex);
 }
 
 static void d3d11_report_keyed_mutex_failure(struct nvenc_data *enc, const char *operation, HRESULT hr)
@@ -864,7 +886,12 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 		return false;
 	}
 
+	const uint64_t texture_lookup_start_ns = os_gettime_ns();
 	input_tex = get_tex_from_handle(enc, texture, &km, &external_texture_index);
+	const uint64_t texture_lookup_ns = os_gettime_ns() - texture_lookup_start_ns;
+	d3d11_record_timing(enc, &enc->pipeline_stats.external_texture_lookup_ns_total,
+			    &enc->pipeline_stats.external_texture_lookup_ns_max,
+			    &enc->pipeline_stats.external_texture_lookup_ns_samples, texture_lookup_ns, 0);
 	if (!input_tex) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
 		*next_key = lock_key;
@@ -877,7 +904,13 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * this callback is queued; poll rather than letting one encoder worker wait
 	 * indefinitely on a broken keyed-mutex handoff.
 	 */
-	hr = d3d11_acquire_keyed_mutex(km, lock_key);
+	uint32_t keyed_mutex_timeouts = 0;
+	uint64_t keyed_mutex_wait_ns = 0;
+	hr = d3d11_acquire_keyed_mutex(km, lock_key, &keyed_mutex_timeouts, &keyed_mutex_wait_ns);
+	d3d11_record_timing(enc, &enc->pipeline_stats.keyed_mutex_wait_ns_total,
+			    &enc->pipeline_stats.keyed_mutex_wait_ns_max,
+			    &enc->pipeline_stats.keyed_mutex_wait_ns_samples, keyed_mutex_wait_ns,
+			    keyed_mutex_timeouts);
 	if (hr != S_OK) {
 		nvenc_stat_increment(enc, &enc->pipeline_stats.keyed_mutex_failures);
 		nvenc_stat_increment(enc, &enc->pipeline_stats.texture_callback_failures);
@@ -942,8 +975,16 @@ bool d3d11_encode(void *data, struct encoder_texture *texture, int64_t pts, uint
 	 * encoding deliberately keeps the private-copy path: one source frame is
 	 * submitted multiple times while its candidate states are evaluated.
 	 */
-	if (!enc->iterative_enabled && !enc->force_copy_shared_input &&
-	    d3d11_register_external_input(enc, external_texture_index)) {
+	bool direct_input_registered = false;
+	if (!enc->iterative_enabled && !enc->force_copy_shared_input) {
+		const uint64_t registration_start_ns = os_gettime_ns();
+		direct_input_registered = d3d11_register_external_input(enc, external_texture_index);
+		const uint64_t registration_ns = os_gettime_ns() - registration_start_ns;
+		d3d11_record_timing(enc, &enc->pipeline_stats.external_registration_ns_total,
+				    &enc->pipeline_stats.external_registration_ns_max,
+				    &enc->pipeline_stats.external_registration_ns_samples, registration_ns, 0);
+	}
+	if (direct_input_registered) {
 		pthread_mutex_lock(&enc->output_mutex);
 		struct handle_tex *input = &enc->input_textures.array[external_texture_index];
 		const bool available = !input->busy;

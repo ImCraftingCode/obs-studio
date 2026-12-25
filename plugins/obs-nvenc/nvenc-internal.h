@@ -185,6 +185,15 @@ struct nvenc_pipeline_stats {
 	uint64_t external_input_map_call_ns_total;
 	uint64_t external_input_map_call_ns_max;
 	uint64_t external_input_map_call_samples;
+	uint64_t external_texture_lookup_ns_total;
+	uint64_t external_texture_lookup_ns_max;
+	uint64_t external_texture_lookup_ns_samples;
+	uint64_t keyed_mutex_wait_ns_total;
+	uint64_t keyed_mutex_wait_ns_max;
+	uint64_t keyed_mutex_wait_ns_samples;
+	uint64_t external_registration_ns_total;
+	uint64_t external_registration_ns_max;
+	uint64_t external_registration_ns_samples;
 	uint64_t worker_to_submit_ns_total;
 	uint64_t worker_to_submit_ns_max;
 	uint64_t worker_to_submit_samples;
@@ -206,6 +215,12 @@ struct nvenc_pipeline_stats {
 	uint64_t submit_to_completion_ns_total;
 	uint64_t submit_to_completion_ns_max;
 	uint64_t submit_to_completion_samples;
+	uint64_t completion_worker_delay_ns_total;
+	uint64_t completion_worker_delay_ns_max;
+	uint64_t completion_worker_delay_ns_samples;
+	uint64_t completion_event_wait_ns_total;
+	uint64_t completion_event_wait_ns_max;
+	uint64_t completion_event_wait_ns_samples;
 	uint64_t bitstream_lock_call_ns_total;
 	uint64_t bitstream_lock_call_ns_max;
 	uint64_t bitstream_lock_call_samples;
