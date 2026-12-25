@@ -52,6 +52,10 @@ class OBSBasicStats : public QFrame {
 	QLabel *renderTime = nullptr;
 	QLabel *skippedFrames = nullptr;
 	QLabel *missedFrames = nullptr;
+	QLabel *graphicsThreadTime = nullptr;
+	QLabel *graphicsThreadOverruns = nullptr;
+	QLabel *graphicsThreadStages = nullptr;
+	struct obs_video_performance_stats firstPerformanceStats = {};
 
 	QGridLayout *outputLayout = nullptr;
 

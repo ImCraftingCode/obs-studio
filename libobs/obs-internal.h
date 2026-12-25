@@ -573,6 +573,9 @@ struct obs_core_video {
 	uint32_t total_frames;
 	uint32_t lagged_frames;
 	bool thread_initialized;
+	pthread_mutex_t performance_mutex;
+	bool performance_mutex_initialized;
+	struct obs_video_performance_stats performance_stats;
 
 	gs_texture_t *transparent_texture;
 

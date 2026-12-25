@@ -933,6 +933,32 @@ EXPORT void obs_add_raw_audio_callback(size_t mix_idx, const struct audio_conver
 				       audio_output_callback_t callback, void *param);
 EXPORT void obs_remove_raw_audio_callback(size_t mix_idx, audio_output_callback_t callback, void *param);
 
+struct obs_video_performance_stats {
+	uint64_t frame_samples;
+	uint64_t frame_wall_ns_total;
+	uint64_t frame_wall_ns_max;
+	uint64_t frame_cpu_samples;
+	uint64_t frame_cpu_ns_total;
+	uint64_t frame_cpu_ns_max;
+	uint64_t frame_wake_late_frames;
+	uint64_t frame_wake_lateness_ns_total;
+	uint64_t frame_wake_lateness_ns_max;
+	uint64_t frame_deadline_misses;
+	uint64_t frame_cpu_dominated_misses;
+	uint64_t frame_wall_only_misses;
+	uint64_t frame_mixed_misses;
+	uint64_t frame_unknown_attribution_misses;
+	uint64_t tick_ns_total;
+	uint64_t tick_ns_max;
+	uint64_t output_frame_ns_total;
+	uint64_t output_frame_ns_max;
+	uint64_t render_displays_ns_total;
+	uint64_t render_displays_ns_max;
+	uint64_t graphics_tasks_ns_total;
+	uint64_t graphics_tasks_ns_max;
+};
+
+EXPORT void obs_get_video_performance_stats(struct obs_video_performance_stats *stats);
 EXPORT uint64_t obs_get_video_frame_time(void);
 
 EXPORT double obs_get_active_fps(void);

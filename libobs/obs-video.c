@@ -1303,12 +1303,63 @@ static inline bool stop_requested(void)
 	return success;
 }
 
+static bool get_graphics_thread_cpu_time_ns(uint64_t *time_ns)
+{
+	if (!time_ns)
+		return false;
+
+#ifdef _WIN32
+	FILETIME creation_time, exit_time, kernel_time, user_time;
+	if (!GetThreadTimes(GetCurrentThread(), &creation_time, &exit_time, &kernel_time, &user_time))
+		return false;
+
+	ULARGE_INTEGER kernel = {0}, user = {0};
+	kernel.LowPart = kernel_time.dwLowDateTime;
+	kernel.HighPart = kernel_time.dwHighDateTime;
+	user.LowPart = user_time.dwLowDateTime;
+	user.HighPart = user_time.dwHighDateTime;
+	const uint64_t cpu_time_100ns = kernel.QuadPart + user.QuadPart;
+	if (cpu_time_100ns > UINT64_MAX / 100ULL)
+		return false;
+	*time_ns = cpu_time_100ns * 100ULL;
+	return true;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec cpu_time;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time) != 0 || cpu_time.tv_sec < 0)
+		return false;
+	const uint64_t seconds = (uint64_t)cpu_time.tv_sec;
+	if (seconds > (UINT64_MAX - (uint64_t)cpu_time.tv_nsec) / 1000000000ULL)
+		return false;
+	*time_ns = seconds * 1000000000ULL + (uint64_t)cpu_time.tv_nsec;
+	return true;
+#else
+	return false;
+#endif
+}
+
+static void update_video_performance_max(uint64_t *current_max, uint64_t value)
+{
+	if (value > *current_max)
+		*current_max = value;
+}
+
 bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 {
-	uint64_t frame_start = os_gettime_ns();
+	const uint64_t scheduled_frame_start = obs->video.video_time;
+	const uint64_t frame_start = os_gettime_ns();
+	uint64_t cpu_start_ns = 0;
+	const bool cpu_start_valid = get_graphics_thread_cpu_time_ns(&cpu_start_ns);
 	uint64_t frame_time_ns;
+	uint64_t tick_time_ns = 0;
+	uint64_t output_frame_time_ns = 0;
+	uint64_t render_displays_time_ns = 0;
+	uint64_t graphics_tasks_time_ns = 0;
+	uint64_t stage_start_ns;
 
+	stage_start_ns = os_gettime_ns();
 	update_active_states();
+	const uint64_t active_state_time_ns = os_gettime_ns() - stage_start_ns;
+	UNUSED_PARAMETER(active_state_time_ns);
 
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
@@ -1318,30 +1369,92 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	gs_leave_context();
 
 	profile_start(tick_sources_name);
+	stage_start_ns = os_gettime_ns();
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);
+	tick_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(tick_sources_name);
 
 #ifdef _WIN32
 	MSG msg;
+	stage_start_ns = os_gettime_ns();
 	while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
 		TranslateMessage(&msg);
 		DispatchMessage(&msg);
 	}
+	/* Message-pump work is included in total frame wall/CPU time. */
+	UNUSED_PARAMETER(stage_start_ns);
 #endif
 
 	source_profiler_render_begin();
 	profile_start(output_frame_name);
+	stage_start_ns = os_gettime_ns();
 	output_frames();
+	output_frame_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(output_frame_name);
 
 	profile_start(render_displays_name);
+	stage_start_ns = os_gettime_ns();
 	render_displays();
+	render_displays_time_ns = os_gettime_ns() - stage_start_ns;
 	profile_end(render_displays_name);
 	source_profiler_render_end();
 
+	stage_start_ns = os_gettime_ns();
 	execute_graphics_tasks();
+	graphics_tasks_time_ns = os_gettime_ns() - stage_start_ns;
 
-	frame_time_ns = os_gettime_ns() - frame_start;
+	uint64_t cpu_end_ns = 0;
+	const bool cpu_end_valid = get_graphics_thread_cpu_time_ns(&cpu_end_ns);
+	const bool cpu_time_valid = cpu_start_valid && cpu_end_valid && cpu_end_ns >= cpu_start_ns;
+	const uint64_t frame_cpu_time_ns = cpu_time_valid ? cpu_end_ns - cpu_start_ns : 0;
+	const uint64_t frame_end_ns = os_gettime_ns();
+	frame_time_ns = frame_end_ns >= frame_start ? frame_end_ns - frame_start : 0;
+	const uint64_t wake_lateness_ns =
+		frame_start > scheduled_frame_start ? frame_start - scheduled_frame_start : 0;
+	const uint64_t available_work_ns =
+		wake_lateness_ns < context->interval ? context->interval - wake_lateness_ns : 0;
+	const bool frame_deadline_missed = frame_time_ns > available_work_ns;
+
+	pthread_mutex_lock(&obs->video.performance_mutex);
+	struct obs_video_performance_stats *stats = &obs->video.performance_stats;
+	stats->frame_samples++;
+	stats->frame_wall_ns_total += frame_time_ns;
+	update_video_performance_max(&stats->frame_wall_ns_max, frame_time_ns);
+	if (cpu_time_valid) {
+		stats->frame_cpu_samples++;
+		stats->frame_cpu_ns_total += frame_cpu_time_ns;
+		update_video_performance_max(&stats->frame_cpu_ns_max, frame_cpu_time_ns);
+	}
+	if (wake_lateness_ns) {
+		stats->frame_wake_late_frames++;
+		stats->frame_wake_lateness_ns_total += wake_lateness_ns;
+		update_video_performance_max(&stats->frame_wake_lateness_ns_max, wake_lateness_ns);
+	}
+	if (frame_deadline_missed) {
+		stats->frame_deadline_misses++;
+		if (!cpu_time_valid) {
+			stats->frame_unknown_attribution_misses++;
+		} else if (frame_cpu_time_ns > available_work_ns) {
+			/* A millisecond of non-CPU time is material at common video rates. */
+			const uint64_t non_cpu_time_ns =
+				frame_time_ns > frame_cpu_time_ns ? frame_time_ns - frame_cpu_time_ns : 0;
+			if (non_cpu_time_ns >= 1000000ULL)
+				stats->frame_mixed_misses++;
+			else
+				stats->frame_cpu_dominated_misses++;
+		} else {
+			stats->frame_wall_only_misses++;
+		}
+	}
+	stats->tick_ns_total += tick_time_ns;
+	update_video_performance_max(&stats->tick_ns_max, tick_time_ns);
+	stats->output_frame_ns_total += output_frame_time_ns;
+	update_video_performance_max(&stats->output_frame_ns_max, output_frame_time_ns);
+	stats->render_displays_ns_total += render_displays_time_ns;
+	update_video_performance_max(&stats->render_displays_ns_max, render_displays_time_ns);
+	stats->graphics_tasks_ns_total += graphics_tasks_time_ns;
+	update_video_performance_max(&stats->graphics_tasks_ns_max, graphics_tasks_time_ns);
+	pthread_mutex_unlock(&obs->video.performance_mutex);
 
 	source_profiler_frame_collect();
 	profile_end(context->video_thread_name);
@@ -1402,6 +1515,35 @@ void *obs_graphics_thread(void *param)
 	while (obs_graphics_thread_loop(&context))
 #endif
 		;
+
+	struct obs_video_performance_stats stats = {0};
+	obs_get_video_performance_stats(&stats);
+	const uint64_t avg_wall_us = stats.frame_samples ? stats.frame_wall_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_cpu_us = stats.frame_cpu_samples ? stats.frame_cpu_ns_total / stats.frame_cpu_samples / 1000ULL : 0;
+	const uint64_t avg_tick_us = stats.frame_samples ? stats.tick_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_output_us = stats.frame_samples ? stats.output_frame_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_render_us = stats.frame_samples ? stats.render_displays_ns_total / stats.frame_samples / 1000ULL : 0;
+	const uint64_t avg_tasks_us = stats.frame_samples ? stats.graphics_tasks_ns_total / stats.frame_samples / 1000ULL : 0;
+	blog(LOG_INFO,
+	     "Graphics thread summary: frames=%llu wall_us(avg/max)=%llu/%llu cpu_us(avg/max)=%llu/%llu "
+	     "cpu_samples=%llu wake_late=%llu wake_lateness_us(avg/max)=%llu/%llu "
+	     "work_deadline_misses=%llu attribution(cpu/wall_only/mixed/unknown)=%llu/%llu/%llu/%llu "
+	     "stage_avg_us(tick/output/render/tasks)=%llu/%llu/%llu/%llu.",
+	     (unsigned long long)stats.frame_samples, (unsigned long long)avg_wall_us,
+	     (unsigned long long)(stats.frame_wall_ns_max / 1000ULL),
+	     (unsigned long long)avg_cpu_us, (unsigned long long)(stats.frame_cpu_ns_max / 1000ULL),
+	     (unsigned long long)stats.frame_cpu_samples,
+	     (unsigned long long)stats.frame_wake_late_frames,
+	     (unsigned long long)(stats.frame_wake_late_frames
+					  ? stats.frame_wake_lateness_ns_total / stats.frame_wake_late_frames / 1000ULL
+					  : 0),
+	     (unsigned long long)(stats.frame_wake_lateness_ns_max / 1000ULL),
+	     (unsigned long long)stats.frame_deadline_misses,
+	     (unsigned long long)stats.frame_cpu_dominated_misses,
+	     (unsigned long long)stats.frame_wall_only_misses,
+	     (unsigned long long)stats.frame_mixed_misses,
+	     (unsigned long long)stats.frame_unknown_attribution_misses, (unsigned long long)avg_tick_us,
+	     (unsigned long long)avg_output_us, (unsigned long long)avg_render_us, (unsigned long long)avg_tasks_us);
 
 #ifdef _WIN32
 	uninit_winrt_state(&winrt);

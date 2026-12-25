@@ -137,6 +137,9 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	renderTime = new QLabel(this);
 	skippedFrames = new QLabel(this);
 	missedFrames = new QLabel(this);
+	graphicsThreadTime = new QLabel(this);
+	graphicsThreadOverruns = new QLabel(this);
+	graphicsThreadStages = new QLabel(this);
 
 	str = MakeMissedFramesText(999999, 999999, 99.99);
 	textWidth = missedFrames->fontMetrics().boundingRect(str).width();
@@ -148,6 +151,9 @@ OBSBasicStats::OBSBasicStats(QWidget *parent, bool closable)
 	newStat("AverageTimeToRender", renderTime, 2);
 	newStat("MissedFrames", missedFrames, 2);
 	newStat("SkippedFrames", skippedFrames, 2);
+	newStat("GraphicsThreadTime", graphicsThreadTime, 2);
+	newStat("GraphicsThreadOverruns", graphicsThreadOverruns, 2);
+	newStat("GraphicsThreadStages", graphicsThreadStages, 2);
 
 	/* --------------------------------------------- */
 	QPushButton *closeButton = nullptr;
@@ -419,6 +425,7 @@ void OBSBasicStats::InitializeValues()
 	first_skipped = video_output_get_skipped_frames(video);
 	first_rendered = obs_get_total_frames();
 	first_lagged = obs_get_lagged_frames();
+	obs_get_video_performance_stats(&firstPerformanceStats);
 }
 
 void OBSBasicStats::Update()
@@ -519,6 +526,63 @@ void OBSBasicStats::Update()
 	} else {
 		setClasses(renderTime, "");
 	}
+
+	/* ------------------ */
+
+	struct obs_video_performance_stats performance = {};
+	obs_get_video_performance_stats(&performance);
+	if (performance.frame_samples < firstPerformanceStats.frame_samples ||
+	    performance.frame_cpu_samples < firstPerformanceStats.frame_cpu_samples ||
+	    performance.frame_deadline_misses < firstPerformanceStats.frame_deadline_misses) {
+		firstPerformanceStats = performance;
+	}
+	const uint64_t frameSamples = performance.frame_samples - firstPerformanceStats.frame_samples;
+	const uint64_t cpuSamples = performance.frame_cpu_samples - firstPerformanceStats.frame_cpu_samples;
+	const uint64_t wallNs = performance.frame_wall_ns_total - firstPerformanceStats.frame_wall_ns_total;
+	const uint64_t cpuNs = performance.frame_cpu_ns_total - firstPerformanceStats.frame_cpu_ns_total;
+	const uint64_t avgWallMs = frameSamples ? wallNs / frameSamples / 1000000ULL : 0;
+	const uint64_t avgCpuMs = cpuSamples ? cpuNs / cpuSamples / 1000000ULL : 0;
+	const uint64_t avgNonCpuMs = avgWallMs > avgCpuMs ? avgWallMs - avgCpuMs : 0;
+	if (cpuSamples) {
+		graphicsThreadTime->setText(QString("%1 / %2 / %3 ms")
+						    .arg(avgWallMs)
+						    .arg(avgCpuMs)
+						    .arg(avgNonCpuMs));
+	} else {
+		graphicsThreadTime->setText(QString("%1 ms / CPU unavailable").arg(avgWallMs));
+	}
+	const uint64_t cpuDominated = performance.frame_cpu_dominated_misses -
+				      firstPerformanceStats.frame_cpu_dominated_misses;
+	const uint64_t wallOnly = performance.frame_wall_only_misses -
+				  firstPerformanceStats.frame_wall_only_misses;
+	const uint64_t mixed = performance.frame_mixed_misses -
+			       firstPerformanceStats.frame_mixed_misses;
+	const uint64_t unknown = performance.frame_unknown_attribution_misses -
+				 firstPerformanceStats.frame_unknown_attribution_misses;
+	const uint64_t deadlineMisses = performance.frame_deadline_misses -
+					firstPerformanceStats.frame_deadline_misses;
+	graphicsThreadOverruns->setText(QString("%1 (%2 / %3 / %4 / %5)")
+						.arg(deadlineMisses)
+						.arg(cpuDominated)
+						.arg(wallOnly)
+						.arg(mixed)
+						.arg(unknown));
+	const uint64_t avgTickUs =
+		frameSamples ? (performance.tick_ns_total - firstPerformanceStats.tick_ns_total) / frameSamples / 1000ULL : 0;
+	const uint64_t avgOutputUs =
+		frameSamples ? (performance.output_frame_ns_total - firstPerformanceStats.output_frame_ns_total) /
+				       frameSamples / 1000ULL : 0;
+	const uint64_t avgRenderUs =
+		frameSamples ? (performance.render_displays_ns_total - firstPerformanceStats.render_displays_ns_total) /
+				       frameSamples / 1000ULL : 0;
+	const uint64_t avgTasksUs =
+		frameSamples ? (performance.graphics_tasks_ns_total - firstPerformanceStats.graphics_tasks_ns_total) /
+				       frameSamples / 1000ULL : 0;
+	graphicsThreadStages->setText(QString("%1 / %2 / %3 / %4 ms")
+					      .arg(avgTickUs / 1000.0, 0, 'f', 2)
+					      .arg(avgOutputUs / 1000.0, 0, 'f', 2)
+					      .arg(avgRenderUs / 1000.0, 0, 'f', 2)
+					      .arg(avgTasksUs / 1000.0, 0, 'f', 2));
 
 	/* ------------------ */
 

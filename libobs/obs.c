@@ -751,6 +751,15 @@ static int obs_init_video(struct obs_video_info *ovi)
 	video->video_frame_interval_ns = util_mul_div64(1000000000ULL, ovi->fps_den, ovi->fps_num);
 	video->video_half_frame_interval_ns = util_mul_div64(500000000ULL, ovi->fps_den, ovi->fps_num);
 
+	if (!video->performance_mutex_initialized) {
+		if (pthread_mutex_init(&video->performance_mutex, NULL) < 0)
+			return OBS_VIDEO_FAIL;
+		video->performance_mutex_initialized = true;
+	}
+	pthread_mutex_lock(&video->performance_mutex);
+	video->performance_stats = (struct obs_video_performance_stats){0};
+	pthread_mutex_unlock(&video->performance_mutex);
+
 	if (pthread_mutex_init(&video->task_mutex, NULL) < 0)
 		return OBS_VIDEO_FAIL;
 	if (pthread_mutex_init(&video->encoder_group_mutex, NULL) < 0)
@@ -1656,6 +1665,10 @@ void obs_shutdown(void)
 
 	bfree(obs->module_config_path);
 	bfree(obs->locale);
+	if (obs->video.performance_mutex_initialized) {
+		pthread_mutex_destroy(&obs->video.performance_mutex);
+		obs->video.performance_mutex_initialized = false;
+	}
 	bfree(obs);
 	obs = NULL;
 	bfree(cmdline_args.argv);
@@ -3316,6 +3329,20 @@ uint32_t obs_get_total_frames(void)
 uint32_t obs_get_lagged_frames(void)
 {
 	return obs->video.lagged_frames;
+}
+
+void obs_get_video_performance_stats(struct obs_video_performance_stats *stats)
+{
+	if (!stats)
+		return;
+
+	*stats = (struct obs_video_performance_stats){0};
+	if (!obs || !obs->video.performance_mutex_initialized)
+		return;
+
+	pthread_mutex_lock(&obs->video.performance_mutex);
+	*stats = obs->video.performance_stats;
+	pthread_mutex_unlock(&obs->video.performance_mutex);
 }
 
 struct obs_core_video_mix *get_mix_for_video(video_t *v)
