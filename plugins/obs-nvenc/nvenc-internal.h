@@ -209,6 +209,11 @@ struct nvenc_pipeline_stats {
 	uint64_t worker_to_submit_ns_max;
 	uint64_t worker_to_submit_samples;
 	uint64_t worker_to_submit_cycles_at_max_wall;
+	int64_t worker_to_submit_pts_at_max;
+	size_t worker_to_submit_external_texture_at_max;
+	size_t worker_to_submit_output_slot_at_max;
+	size_t worker_to_submit_queue_depth_at_max;
+	int worker_to_submit_buffers_queued_at_max;
 	uint64_t encode_base_pre_api_ns_total;
 	uint64_t encode_base_pre_api_ns_max;
 	uint64_t encode_base_pre_api_ns_samples;
